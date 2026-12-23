@@ -5,6 +5,9 @@ on:
   push:
     tags:
       - "v*"
+      # The fork publishes only the tag, without packages. An exclusion must
+      # come after the pattern that it limits.
+      - "!v*-inverso.*"
 
 permissions:
   contents: write

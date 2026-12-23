@@ -20,6 +20,8 @@ The same spectral integration the original Python project does (RGB → film dye
 Base: [turbasvin/spektrafilm-rs](https://github.com/turbasvin/spektrafilm-rs) version 0.1.2, commit `9dd59b0`.
 Python reference: [andreavolpato/spektrafilm](https://github.com/andreavolpato/spektrafilm) version 0.3.4, commit `3bb2c2d`.
 
+[CHANGELOG.md](CHANGELOG.md) has the changes of each version, and the full list of changes that can break a caller.
+
 - **Licenses.** The license identifier of the crates is now `GPL-3.0-only`. The CC BY-SA 4.0 license of the film and paper profiles is now in `data/`.
 - **Rust version.** The minimum Rust version is now 1.88.
 - **No OpenBLAS on Linux.** The Linux build no longer downloads and compiles OpenBLAS. The CPU path uses the same pure Rust loop as the Windows build. macOS still uses Accelerate.
@@ -27,7 +29,7 @@ Python reference: [andreavolpato/spektrafilm](https://github.com/andreavolpato/s
 - **No glare on direct film scans.** Viewing glare now applies only to prints, as in the Python reference. Before, it made the deep shadows of film scans too bright.
 - **Tungsten and projector light sources.** Kodak Vision3 200T and 500T now use tungsten light for the exposure. Prints on Kodak 2383 and 2393 now use the cinema projector light for viewing. Before, the port used daylight, and the tungsten films had a strong blue cast.
 - **Unknown light sources.** An unknown light source name is now an error. `Pipeline::new` and `Pipeline::with_params` now return a `Result`, as `Pipeline::new_with_spectral` does.
-- **Display P3 and Adobe RGB output.** `io.output_color_space` now accepts `Display P3` and `Adobe RGB (1998)`, also with gamut compression. Set `io.output_cctf_encoding` to `false` for these spaces and encode the image yourself, because the pipeline has only the sRGB curve. With gamut compression on, the fast GPU path does not support these spaces, so the render is slower.
+- **Display P3 and Adobe RGB output.** `io.output_color_space` now accepts `Display P3` and `Adobe RGB (1998)`, also with gamut compression. Set `io.output_cctf_encoding` to `false` for these spaces and encode the image yourself, because the pipeline has only the sRGB curve. With gamut compression on, the CPU makes these images (see [Known limits](#known-limits)).
 - **Unknown color spaces.** An unknown input or output color space name is now an error. Before, the port used ProPhoto RGB for the input and the sRGB matrix for the output, and gave no message.
 - **ProPhoto RGB input.** The ProPhoto RGB input matrix now has the same values as the Python reference. The colors of ProPhoto RGB images change a little.
 - **Display P3 and Adobe RGB input.** `io.input_color_space` now accepts `Display P3` and `Adobe RGB (1998)`. The input must be linear.
@@ -38,6 +40,26 @@ Python reference: [andreavolpato/spektrafilm](https://github.com/andreavolpato/s
 - **GPU failures.** After a GPU failure, the wgpu backend writes a warning and finishes the render on the CPU. Before, the render stopped with a panic.
 - **Data in the binary.** The new Cargo feature `embedded-data` of `spektrafilm-core` puts the profiles, the neutral filter database, and the default spectral table in the binary (about 12.5 MB). Use `EmbeddedSource` with `Pipeline::new_with_source`. The `arctic2026alpha02` method still needs the data folder. The profiles have the license CC BY-SA 4.0, so your application must show this license and the credit to Andrea Volpato.
 - **Profile list and output path.** `list_profiles` lists all films and papers. `ProfileInfo::output_path` tells if a film needs a print, and on which stock, or a direct scan.
+- **Library functions.** Some public functions of the lower-level modules have new parameters, now return a `Result`, or do not exist any more. The changelog lists them.
+- **Tests.** New tests compare 20 color films with the Python reference, and the GPU with the CPU. They run on GitHub for Linux, Windows, and macOS.
+
+### Use as a library
+
+Use the tag, not a branch name, because a branch can change:
+
+```toml
+[dependencies]
+spektrafilm-core = { git = "https://github.com/MedaiP90/spektrafilm-rs", tag = "v0.1.2-inverso.1" }
+```
+
+To put the data in the binary, add `features = ["embedded-data"]`. The fork publishes only the tag. It does not publish packages or programs.
+
+### Known limits
+
+- **Halation on the GPU.** With halation on, the GPU image is different from the CPU image. In a test with hard color edges, the mean difference was 0.17 levels of 255, and the maximum was 22. Use the CPU for the final image.
+- **Display P3 and Adobe RGB on the GPU.** With the gamut compression methods `cam16ucs` (the default), `oklch`, and `oklrab`, the CPU makes the images in these spaces, also if you select the GPU. The render is slower.
+- **Black-and-white stocks.** Kodak Tri-X, Double-X, and 2302 are not compared with the Python reference. A direct scan of Tri-X makes a mid-gray brighter than the other films do (about 195 and 116 of 255).
+- **Effects.** Grain, halation, and glare are not compared with the Python reference. The comparison tests set these effects to off.
 
 ## What it does
 

@@ -1,0 +1,72 @@
+# Changelog
+
+This file lists the changes of this fork. The fork starts from
+[turbasvin/spektrafilm-rs](https://github.com/turbasvin/spektrafilm-rs)
+version 0.1.2, commit `9dd59b0`.
+
+## 0.1.2-inverso.1
+
+The Python reference is
+[andreavolpato/spektrafilm](https://github.com/andreavolpato/spektrafilm)
+version 0.3.4, commit `3bb2c2d`.
+
+### Changes that can break a caller
+
+**Pipeline**
+
+- `Pipeline::new` and `Pipeline::with_params` now return a `Result`.
+- The fields `film`, `print`, and `params` of `Pipeline` are now methods. Use `Pipeline::with_params` to change the parameters.
+- An unknown light source or color space name is now an error. Before, the engine used a different light source or color space and gave no message.
+
+**Command line tool**
+
+- The tool now stops with an error if it cannot build the pipeline, for example if the spectral table is missing. Before, `process` wrote a warning and rendered with a simplified path and default parameters.
+
+**Lower-level functions**
+
+- These functions now return a `Result`:
+  - `enlarger_filtered_illuminant`, `enlarger_filtered_illuminant_f64`, and `compute_preflash_raw`
+  - `stages::filming::process` and `stages::printing::process`
+  - `gaussian_blur_gpu`, `gaussian_blur_multi_gpu`, and `run_film_chain` of `WgpuBackend`
+- These functions now take one structure with the inputs:
+  - `ColorReference::compute` takes `ColorReferenceInputs`.
+  - `stages::filming::expose` takes `ExposeInputs`.
+  - `stages::scanning::scan` and `stages::scanning::process` take `ScanInputs`.
+- Functions that took the name of a color space now take the `ColorSpace` enum. This includes one method of the `ComputeBackend` trait, so a custom backend must change. Use `find_color_space` to get the value from a name.
+- `find_illuminant` replaces `select_illuminant_f64`.
+- `ColorSpace` replaces `colorspace_to_xyz`, `colorspace_white_xyz`, and their `_f64` versions. `metering_matrix` replaces `input_colorspace_to_xyz`.
+
+**Build**
+
+- The minimum Rust version is now 1.88 (before, 1.85).
+- The GPU backend and the GUI now use wgpu 27 (before, wgpu 24).
+
+### Changes in the image
+
+- Fujifilm Provia 100F and Velvia 100 now use their own DIR coupler values. Before, they used the general slide film values.
+- Direct film scans no longer get viewing glare. Before, the glare made the deep shadows too bright. Prints do not change.
+- Kodak Vision3 200T and 500T now use tungsten light for the exposure. Before, they used daylight and had a strong blue cast.
+- Prints on Kodak 2383 and 2393 now use the cinema projector light for viewing.
+- The ProPhoto RGB input matrix now has the same values as the Python reference. The colors of ProPhoto RGB images change a little.
+
+### Added
+
+- `Display P3` and `Adobe RGB (1998)` for the output, also with gamut compression. Set `io.output_cctf_encoding` to `false` and encode the image yourself, because the pipeline has only the sRGB curve.
+- `Display P3` and `Adobe RGB (1998)` for the input. The input must be linear.
+- The Cargo feature `embedded-data` of `spektrafilm-core`. It puts the profiles, the neutral filter database, and the default spectral table in the binary (about 12.5 MB). Use `EmbeddedSource` with `Pipeline::new_with_source`. The `arctic2026alpha02` method still needs the data folder. The profiles have the license CC BY-SA 4.0, so your application must show this license and the credit to Andrea Volpato.
+- `list_profiles` lists all films and papers. `ProfileInfo::output_path` tells if a film needs a print, and on which stock, or a direct scan.
+- Tests that compare 20 color films with the Python reference, and the GPU with the CPU. They run on GitHub for Linux, Windows, and macOS.
+
+### Fixed
+
+- After a GPU failure, the wgpu backend writes a warning and finishes the render on the CPU. Before, the render stopped with a panic.
+- The fast GPU render now works on Windows with DirectX 12. Before, the shaders used more invocations for each workgroup than wgpu permits there.
+
+### Build and licenses
+
+- The Linux build no longer downloads and compiles OpenBLAS. The CPU path uses the same pure Rust loop as on Windows. macOS still uses Accelerate.
+- The license identifier of the crates is now `GPL-3.0-only`. The CC BY-SA 4.0 license of the film and paper profiles is now in `data/`.
+
+### Known limits
+
+See [Known limits](README.md#known-limits) in the README.
