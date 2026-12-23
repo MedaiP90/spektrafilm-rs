@@ -22,6 +22,7 @@ Python reference: [andreavolpato/spektrafilm](https://github.com/andreavolpato/s
 
 - **Licenses.** The license identifier of the crates is now `GPL-3.0-only`. The CC BY-SA 4.0 license of the film and paper profiles is now in `data/`.
 - **Rust version.** The minimum Rust version is now 1.88.
+- **No OpenBLAS on Linux.** The Linux build no longer downloads and compiles OpenBLAS. The CPU path uses the same pure Rust loop as the Windows build. macOS still uses Accelerate.
 
 ## What it does
 
@@ -57,7 +58,7 @@ cargo build --release -p spektrafilm-cli --bin decode_raw_gui
 
 The GUI auto-detects the f64 binary via `$SPEKTRAFILM_F64_CLI`, then `spektrafilm-f64` on `PATH`, then next to its own executable, then `target/release/spektrafilm-f64`.
 
-Windows builds use the WGSL/wgpu backend by default. The CPU fallback path avoids requiring a system OpenBLAS install on Windows, while macOS and Unix-like targets still use native BLAS providers.
+Windows builds use the WGSL/wgpu backend by default. On macOS, the CPU path uses the Accelerate framework, which is part of the system. On Linux and Windows, the CPU path uses a pure Rust loop, so the build needs no native BLAS library.
 
 WGSL is the default GPU backend and can be selected explicitly with `SPEKTRAFILM_BACKEND=wgpu`. An experimental native CUDA backend can be built with `--features spektrafilm-gpu/cuda-backend` and selected with `SPEKTRAFILM_BACKEND=cuda`. It uses CUDA 12 driver/NVRTC bindings through dynamic loading, so the NVIDIA driver and NVRTC runtime DLLs must be available. Set `SPEKTRAFILM_CUDA_DEVICE=1` (or another zero-based index) to pick a non-default CUDA device. Both GPU paths have a resident preview implementation: front pass, highlight boost, camera diffusion, camera lens blur, halation, DIR couplers, grain, density curves, enlarger diffusion, print/scan spectral reductions, glare, output gamut compression, scanner lens blur, unsharp, and one readback.
 
@@ -132,7 +133,7 @@ What gets it there:
 
 - **PCHIP LUTs** for the spectral integrations (enlarger + scanner) — same approximation Python uses, same accuracy budget.
 - **`vForce vvpow`** for `10^x` on the spectral chain — Accelerate's SIMD pow, bit-identical to libm `pow(10, x)`.
-- **Accelerate BLAS dgemm** for the spectral reductions — a single `cblas_dgemm` per contraction, parallelised internally by Accelerate. (It is not safe to call concurrently from multiple threads, so the matmul is never split across rayon.)
+- **Accelerate BLAS dgemm** (macOS only) for the spectral reductions — a single `cblas_dgemm` per contraction, parallelised internally by Accelerate. (It is not safe to call concurrently from multiple threads, so the matmul is never split across rayon.)
 - **Parallelised hot per-pixel loops** in the printing and scanning post-stages.
 
 GPU preview path uses wgpu compute shaders (`crates/spektrafilm-shaders/wgsl/`). All shaders are f32 (WGSL has no f64); the GPU path drives the live preview while the export reaches for f64 CPU. End-to-end preview render: ~250 ms at 6 MP, ~700 ms at 16 MP on Apple Silicon.
@@ -144,7 +145,7 @@ crates/
   spektrafilm-math/    f64 reference math (spectral, interp, PCHIP, RNG, vForce bindings)
   spektrafilm-model/   stochastic + physical models (grain, halation, DIR couplers, glare)
   spektrafilm-core/    pipeline orchestration, profiles, stage definitions
-  spektrafilm-gpu/     ComputeBackend trait + CPU (rayon + BLAS) and wgpu backends
+  spektrafilm-gpu/     ComputeBackend trait + CPU (rayon, plus Accelerate on macOS) and wgpu backends
   spektrafilm-shaders/ WGSL / Metal / CUDA compute shaders
   spektrafilm-cli/     `spektrafilm` (process, list-profiles, gen-lut) + `decode_raw_gui`
   spektrafilm-gui/     egui/eframe preview (wgpu renderer, Metal-backed on macOS)
