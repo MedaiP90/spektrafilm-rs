@@ -5,6 +5,11 @@
 use serde::Deserialize;
 use std::path::Path;
 
+use crate::data_source::{DataError, DataSource, DirSource, profile_path};
+
+/// The print film for negative films that name no print stock (Double-X).
+const DEFAULT_PRINT_STOCK: &str = "kodak_2302";
+
 #[derive(Debug, Clone, Deserialize)]
 pub struct Profile {
     pub metadata: ProfileMetadata,
@@ -343,13 +348,78 @@ impl Profile {
     }
 }
 
+/// The way from a developed film to the final image.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum OutputPath {
+    /// Print the film on the paper or print film with this stock.
+    Print { stock: String },
+    /// Scan the film without a print.
+    DirectScan,
+}
+
+impl ProfileInfo {
+    /// Tell if the profile is a paper or a print film.
+    ///
+    /// `support` alone is not sufficient, because print films have the support `film`.
+    pub fn is_print_material(&self) -> bool {
+        self.support == "paper" || self.stage == "printing"
+    }
+
+    /// Give the correct output path of a film. The result has no meaning for a print material.
+    ///
+    /// A print of a positive film gives an inverted image, so the film type decides first.
+    pub fn output_path(&self) -> OutputPath {
+        if self.film_type == "positive" {
+            return OutputPath::DirectScan;
+        }
+        let stock = self.target_print.as_deref().unwrap_or(DEFAULT_PRINT_STOCK);
+        OutputPath::Print {
+            stock: stock.to_owned(),
+        }
+    }
+}
+
+/// One profile in the list of a data source.
+#[derive(Debug)]
+pub struct ListedProfile {
+    /// The key that loads the profile.
+    pub stock: String,
+    /// The name, the type, and the print stock, or the reason why the profile does not load.
+    pub info: Result<ProfileInfo, ProfileError>,
+}
+
+/// List all films and papers of a data source, in the order of their stocks.
+///
+/// A damaged profile stays in the list with its error.
+/// Use [`ProfileInfo::is_print_material`] to separate the films from the papers.
+///
+/// # Errors
+///
+/// Returns an error if the source cannot list its profiles.
+pub fn list_profiles(source: &dyn DataSource) -> Result<Vec<ListedProfile>, DataError> {
+    let stocks = source.profile_stocks()?;
+    Ok(stocks
+        .into_iter()
+        .map(|stock| ListedProfile {
+            info: load_profile_from(source, &stock).map(|profile| profile.info),
+            stock,
+        })
+        .collect())
+}
+
 /// Load a profile from a JSON file on disk.
 pub fn load_profile(path: &Path) -> Result<Profile, ProfileError> {
-    let file =
-        std::fs::File::open(path).map_err(|e| ProfileError::Io(path.display().to_string(), e))?;
-    let reader = std::io::BufReader::new(file);
-    let mut profile: Profile = serde_json::from_reader(reader)
-        .map_err(|e| ProfileError::Parse(path.display().to_string(), e))?;
+    let path_name = path.display().to_string();
+    match std::fs::read(path) {
+        Ok(bytes) => parse_profile(&bytes, path_name),
+        Err(e) => Err(ProfileError::Io(path_name, e)),
+    }
+}
+
+/// Parse and check the JSON text of a profile. `path_name` is for the error message.
+fn parse_profile(json: &[u8], path_name: String) -> Result<Profile, ProfileError> {
+    let mut profile: Profile =
+        serde_json::from_slice(json).map_err(|e| ProfileError::Parse(path_name, e))?;
     validate_profile(&profile)?;
     // Resolve the default base+fog column so the field is usable straight
     // after load. `resolve_for_render` re-selects it for B&W development-time
@@ -361,8 +431,20 @@ pub fn load_profile(path: &Path) -> Result<Profile, ProfileError> {
 
 /// Load a profile by stock name from a data directory.
 pub fn load_profile_by_name(data_dir: &Path, stock: &str) -> Result<Profile, ProfileError> {
-    let path = data_dir.join("profiles").join(format!("{stock}.json"));
-    load_profile(&path)
+    load_profile_from(&DirSource::new(data_dir), stock)
+}
+
+/// Load a profile by stock name from a data source.
+///
+/// # Errors
+///
+/// Returns an error if the profile is missing, is not valid JSON, or has inconsistent data.
+pub fn load_profile_from(source: &dyn DataSource, stock: &str) -> Result<Profile, ProfileError> {
+    let path = profile_path(stock);
+    let bytes = source
+        .read(&path)
+        .map_err(|e| ProfileError::Io(e.path, e.source))?;
+    parse_profile(&bytes, path)
 }
 
 /// Index into a development-time family: nearest entry to `requested` by
@@ -531,6 +613,103 @@ pub enum ProfileError {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Each film in `data/profiles/` with its print stock. `None` is a direct scan.
+    const FILM_OUTPUTS: &[(&str, Option<&str>)] = &[
+        ("fujifilm_c200", Some("fujifilm_crystal_archive_typeii")),
+        ("fujifilm_pro_400h", Some("fujifilm_crystal_archive_typeii")),
+        ("fujifilm_provia_100f", None),
+        ("fujifilm_velvia_100", None),
+        ("fujifilm_xtra_400", Some("fujifilm_crystal_archive_typeii")),
+        ("kodak_doublex", Some("kodak_2302")),
+        ("kodak_ektachrome_100", None),
+        ("kodak_ektar_100", Some("kodak_portra_endura")),
+        ("kodak_gold_200", Some("kodak_portra_endura")),
+        ("kodak_kodachrome_64", None),
+        ("kodak_portra_160", Some("kodak_portra_endura")),
+        ("kodak_portra_400", Some("kodak_portra_endura")),
+        ("kodak_portra_800", Some("kodak_portra_endura")),
+        ("kodak_portra_800_push1", Some("kodak_portra_endura")),
+        ("kodak_portra_800_push2", Some("kodak_portra_endura")),
+        ("kodak_trix", None),
+        ("kodak_ultramax_400", Some("kodak_portra_endura")),
+        ("kodak_verita_200d", Some("kodak_2383")),
+        ("kodak_vision3_200t", Some("kodak_2383")),
+        ("kodak_vision3_250d", Some("kodak_2383")),
+        ("kodak_vision3_500t", Some("kodak_2383")),
+        ("kodak_vision3_50d", Some("kodak_2383")),
+    ];
+
+    const PRINT_MATERIALS: &[&str] = &[
+        "fujifilm_crystal_archive_typeii",
+        "kodak_2302",
+        "kodak_2383",
+        "kodak_2393",
+        "kodak_ektacolor_edge",
+        "kodak_endura_premier",
+        "kodak_portra_endura",
+        "kodak_supra_endura",
+        "kodak_ultra_endura",
+    ];
+
+    /// The information of all profiles in `data/profiles/`: films, then print materials.
+    fn listed_films_and_prints() -> (Vec<ProfileInfo>, Vec<ProfileInfo>) {
+        let data_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../data");
+        list_profiles(&DirSource::new(data_dir))
+            .unwrap()
+            .into_iter()
+            .map(|listed| listed.info.unwrap())
+            .partition(|info| !info.is_print_material())
+    }
+
+    #[test]
+    fn each_film_has_the_correct_output_path() {
+        let (films, _) = listed_films_and_prints();
+
+        let actual: Vec<_> = films
+            .iter()
+            .map(|film| (film.stock.clone().unwrap(), film.output_path()))
+            .collect();
+
+        let expected: Vec<_> = FILM_OUTPUTS
+            .iter()
+            .map(|(film, print)| {
+                let output_path = match print {
+                    Some(stock) => OutputPath::Print {
+                        stock: (*stock).to_owned(),
+                    },
+                    None => OutputPath::DirectScan,
+                };
+                ((*film).to_owned(), output_path)
+            })
+            .collect();
+        assert_eq!(actual, expected);
+    }
+
+    #[test]
+    fn list_separates_print_materials_from_films() {
+        let (_, prints) = listed_films_and_prints();
+
+        let stocks: Vec<_> = prints
+            .iter()
+            .map(|info| info.stock.as_deref().unwrap())
+            .collect();
+
+        assert_eq!(stocks, PRINT_MATERIALS);
+    }
+
+    #[test]
+    fn missing_profile_gives_an_error_with_its_path() {
+        let error = load_profile_by_name(Path::new("no_such_folder"), "missing").unwrap_err();
+
+        let path = Path::new("no_such_folder")
+            .join("profiles")
+            .join("missing.json");
+        assert!(
+            error.to_string().contains(&path.display().to_string()),
+            "{error}"
+        );
+    }
 
     fn data_profile(name: &str) -> Option<Profile> {
         let path = Path::new(env!("CARGO_MANIFEST_DIR"))

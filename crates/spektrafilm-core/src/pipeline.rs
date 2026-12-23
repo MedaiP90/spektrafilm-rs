@@ -48,6 +48,7 @@ fn print_stage_timing(enabled: bool, stage: &str, start: Instant) {
 }
 
 use crate::color_reference::{ColorReference, ColorReferenceInputs};
+use crate::data_source::{DataSource, DirSource};
 use crate::enlarger;
 use crate::params::RuntimeParams;
 use crate::profile::Profile;
@@ -270,8 +271,22 @@ impl Pipeline {
     pub fn new_with_spectral(
         film: Profile,
         print: Profile,
-        mut params: RuntimeParams,
+        params: RuntimeParams,
         data_dir: &Path,
+    ) -> Result<Self, String> {
+        Self::new_with_source(film, print, params, &DirSource::new(data_dir))
+    }
+
+    /// Create the same pipeline as `new_with_spectral`, with the data files from `source`.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error in the same conditions as `new_with_spectral`.
+    pub fn new_with_source(
+        film: Profile,
+        print: Profile,
+        mut params: RuntimeParams,
+        source: &dyn DataSource,
     ) -> Result<Self, String> {
         // B&W profiles: collapse the development-time family to the selected
         // time and broadcast the single channel onto the 3-channel engine
@@ -294,7 +309,7 @@ impl Pipeline {
         // f32 here costs ~4e-8 precision through the `10^(-cc/100)` step.
         let mut neutral_cmy_f64: Option<[f64; 3]> = None;
         if params.settings.neutral_print_filters_from_database {
-            let db = crate::neutral_filters::NeutralFilters::load(data_dir);
+            let db = crate::neutral_filters::NeutralFilters::load_from(source);
             let print_stock = print.info.stock.as_deref().unwrap_or("");
             let film_stock = film.info.stock.as_deref().unwrap_or("");
             if let Some([c, m, y]) = db.lookup(print_stock, &params.enlarger.illuminant, film_stock)
@@ -338,7 +353,7 @@ impl Pipeline {
         let (tc_lut, mallett_core): (Option<TcLut>, Option<[[f64; 3]; 3]>) =
             match params.settings.rgb_to_raw_method.as_str() {
                 "hanatos2025" => {
-                    let spectra_lut = spectral_service::load_spectra_lut(data_dir)?;
+                    let spectra_lut = spectral_service::load_spectra_lut_from(source)?;
                     let window_params: Vec<f64> =
                         film.data.hanatos2025_adaptation_window_params.clone();
                     let tc_lut = if params.settings.apply_hanatos2025_adaptation_window
@@ -371,7 +386,8 @@ impl Pipeline {
                 }
                 "arctic2026alpha02" => {
                     front_illuminant = find_illuminant("D65")?;
-                    let reflectance_lut = spectral_service::load_arctic2026alpha02_lut(data_dir)?;
+                    let reflectance_lut =
+                        spectral_service::load_arctic2026alpha02_lut_from(source)?;
                     let tc_lut = spectral_service::compute_reflectance_tc_lut(
                         &reflectance_lut,
                         &sensitivity,

@@ -3,9 +3,10 @@ use std::time::Instant;
 
 use anyhow::{Context, Result, anyhow, bail};
 use clap::{Parser, Subcommand};
+use spektrafilm_core::data_source::DirSource;
 use spektrafilm_core::params::RuntimeParams;
 use spektrafilm_core::pipeline::Pipeline;
-use spektrafilm_core::profile;
+use spektrafilm_core::profile::{self, ListedProfile};
 use spektrafilm_math::image::ImageBuf;
 
 #[derive(Parser)]
@@ -304,30 +305,21 @@ fn bytemuck_cast_f64_to_bytes(v: &[f64]) -> &[u8] {
 }
 
 fn cmd_list_profiles(data_dir: &Path) {
-    let profiles_dir = data_dir.join("profiles");
-    let mut names = Vec::new();
-    if let Ok(entries) = std::fs::read_dir(&profiles_dir) {
-        for entry in entries.flatten() {
-            let name = entry.file_name();
-            let name = name.to_string_lossy().to_string();
-            if name.ends_with(".json") {
-                names.push(name.trim_end_matches(".json").to_string());
-            }
-        }
-    } else {
-        eprintln!("Profile directory not found: {}", profiles_dir.display());
+    let Ok(profiles) = profile::list_profiles(&DirSource::new(data_dir)) else {
+        eprintln!(
+            "Profile directory not found: {}",
+            data_dir.join("profiles").display()
+        );
         return;
-    }
-    names.sort();
-    for name in &names {
-        // Try to load and show the human-readable name
-        if let Ok(p) = profile::load_profile_by_name(data_dir, name) {
-            let display_name = p.info.name.as_deref().unwrap_or(name);
-            let film_type = &p.info.film_type;
-            let support = &p.info.support;
-            println!("{name:<40} {display_name:<30} ({film_type}, {support})");
+    };
+    for ListedProfile { stock, info } in &profiles {
+        if let Ok(info) = info {
+            let display_name = info.name.as_deref().unwrap_or(stock);
+            let film_type = &info.film_type;
+            let support = &info.support;
+            println!("{stock:<40} {display_name:<30} ({film_type}, {support})");
         } else {
-            println!("{name}");
+            println!("{stock}");
         }
     }
 }

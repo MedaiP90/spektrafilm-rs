@@ -6,6 +6,10 @@ license.workspace = true
 rust-version.workspace = true
 
 [features]
+# Put the profiles and the default spectral table in the binary (about 12.5 MB).
+# The profiles have the license CC BY-SA 4.0 (Andrea Volpato). The application
+# must show this license and credit. See `EmbeddedSource`.
+embedded-data = []
 precision-f64 = [
     "spektrafilm-math/precision-f64",
     "spektrafilm-gpu/precision-f64",

@@ -8,68 +8,54 @@ use spektrafilm_math::gemm::{Transpose, dgemm};
 use spektrafilm_math::npy;
 use spektrafilm_math::spectral::{self, N_WAVELENGTHS, TcLut};
 
-/// Load the spectra LUT from the .npy file.
+use crate::data_source::{DataSource, DirSource};
+
+const SPECTRA_LUT_PATH: &str = "luts/spectral_upsampling/irradiance_xy_tc.npy";
+const ARCTIC2026ALPHA02_LUT_PATH: &str =
+    "luts/spectral_upsampling/arctic2026alpha02/reflectance_xy_tc.npy";
+
+/// Load the spectra LUT from the .npy file in a data folder.
 /// Shape: (size, size, 81) — maps tc coordinates → 81-wavelength spectra.
 pub fn load_spectra_lut(data_dir: &Path) -> Result<SpectraLut, String> {
-    let path = data_dir
-        .join("luts")
-        .join("spectral_upsampling")
-        .join("irradiance_xy_tc.npy");
-
-    let file = std::fs::File::open(&path)
-        .map_err(|e| format!("opening spectra LUT {}: {e}", path.display()))?;
-    let reader = std::io::BufReader::new(file);
-
-    let (shape, data) =
-        npy::load_npy_f32(reader).map_err(|e| format!("loading spectra LUT: {e}"))?;
-
-    if shape.len() != 3 || shape[2] != N_WAVELENGTHS {
-        return Err(format!(
-            "spectra LUT shape mismatch: expected (N, N, {N_WAVELENGTHS}), got {shape:?}"
-        ));
-    }
-    if shape[0] != shape[1] {
-        return Err(format!(
-            "spectra LUT must be square, got {}x{}",
-            shape[0], shape[1]
-        ));
-    }
-
-    Ok(SpectraLut {
-        size: shape[0],
-        n_wavelengths: shape[2],
-        data,
-    })
+    load_spectra_lut_from(&DirSource::new(data_dir))
 }
 
-/// Load the arctic2026alpha02 effective-reflectance LUT.
+/// Load the same table as `load_spectra_lut` from a data source.
+pub fn load_spectra_lut_from(source: &dyn DataSource) -> Result<SpectraLut, String> {
+    load_square_lut(source, SPECTRA_LUT_PATH, "spectra LUT")
+}
+
+/// Load the arctic2026alpha02 effective-reflectance LUT from a data folder.
 ///
 /// Shape: (size, size, 81). The table is a D65-recovered unit-bright
 /// reflectance surface in triangular coordinates. At render time we relight it
 /// by the film reference illuminant before integrating against film
 /// sensitivity.
 pub fn load_arctic2026alpha02_lut(data_dir: &Path) -> Result<SpectraLut, String> {
-    let path = data_dir
-        .join("luts")
-        .join("spectral_upsampling")
-        .join("arctic2026alpha02")
-        .join("reflectance_xy_tc.npy");
+    load_arctic2026alpha02_lut_from(&DirSource::new(data_dir))
+}
 
-    let file = std::fs::File::open(&path)
-        .map_err(|e| format!("opening arctic2026alpha02 LUT {}: {e}", path.display()))?;
-    let reader = std::io::BufReader::new(file);
+/// Load the same table as `load_arctic2026alpha02_lut` from a data source.
+pub fn load_arctic2026alpha02_lut_from(source: &dyn DataSource) -> Result<SpectraLut, String> {
+    load_square_lut(source, ARCTIC2026ALPHA02_LUT_PATH, "arctic2026alpha02 LUT")
+}
 
+/// Load a table with the shape (N, N, 81). `label` names the table in the errors.
+fn load_square_lut(source: &dyn DataSource, path: &str, label: &str) -> Result<SpectraLut, String> {
+    let bytes = source
+        .read(path)
+        .map_err(|e| format!("opening {label}: {e}"))?;
     let (shape, data) =
-        npy::load_npy_f32(reader).map_err(|e| format!("loading arctic2026alpha02 LUT: {e}"))?;
+        npy::load_npy_f32(bytes.as_ref()).map_err(|e| format!("loading {label}: {e}"))?;
 
     if shape.len() != 3 || shape[2] != N_WAVELENGTHS {
         return Err(format!(
-            "arctic2026alpha02 LUT shape mismatch: expected (N, N, {N_WAVELENGTHS}), got {shape:?}"
+            "{label} shape mismatch: expected (N, N, {N_WAVELENGTHS}), got {shape:?}"
         ));
     }
     if shape[0] != shape[1] {
         return Err(format!(
-            "arctic2026alpha02 LUT must be square, got {}x{}",
+            "{label} must be square, got {}x{}",
             shape[0], shape[1]
         ));
     }

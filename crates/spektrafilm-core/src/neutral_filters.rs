@@ -9,6 +9,10 @@ use std::path::Path;
 
 use serde::Deserialize;
 
+use crate::data_source::{DataSource, DirSource};
+
+const DATABASE_PATH: &str = "filters/neutral_print_filters.json";
+
 /// Nested map: print_stock → illuminant → film_stock → [c, m, y].
 type FilterDb = HashMap<String, HashMap<String, HashMap<String, [f64; 3]>>>;
 
@@ -21,10 +25,16 @@ impl NeutralFilters {
     /// Load the JSON database from `<data_dir>/filters/neutral_print_filters.json`.
     /// Returns an empty database if the file is missing — matches Python's behavior.
     pub fn load(data_dir: &Path) -> Self {
-        let path = data_dir.join("filters").join("neutral_print_filters.json");
-        let db = std::fs::read_to_string(&path)
+        Self::load_from(&DirSource::new(data_dir))
+    }
+
+    /// Load the JSON database from a data source.
+    /// Returns an empty database if the file is missing or damaged, as `load` does.
+    pub fn load_from(source: &dyn DataSource) -> Self {
+        let db = source
+            .read(DATABASE_PATH)
             .ok()
-            .and_then(|s| serde_json::from_str::<RawDb>(&s).ok())
+            .and_then(|bytes| serde_json::from_slice::<RawDb>(&bytes).ok())
             .map(|raw| raw.0)
             .unwrap_or_default();
         Self { db }

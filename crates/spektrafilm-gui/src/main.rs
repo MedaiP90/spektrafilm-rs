@@ -15,9 +15,10 @@ use std::time::{Duration, Instant};
 use anyhow::{Context, Result};
 use eframe::egui;
 use rayon::prelude::*;
+use spektrafilm_core::data_source::DirSource;
 use spektrafilm_core::params::RuntimeParams;
 use spektrafilm_core::pipeline::Pipeline;
-use spektrafilm_core::profile;
+use spektrafilm_core::profile::{self, ListedProfile};
 use spektrafilm_gpu::ComputeBackend;
 use spektrafilm_math::image::ImageBuf;
 use spektrafilm_math::precision::{Scalar, from_f32, srgb_decode, to_f32};
@@ -1607,30 +1608,14 @@ fn pick_data_dir() -> PathBuf {
 /// Each entry carries the filename stem (the unique loader key) plus a
 /// human-readable display label.
 fn scan_profiles(data_dir: &Path) -> (Vec<ProfileEntry>, Vec<ProfileEntry>) {
+    let profiles = profile::list_profiles(&DirSource::new(data_dir)).unwrap_or_default();
     let mut films = Vec::new();
     let mut papers = Vec::new();
-    let dir = data_dir.join("profiles");
-    let Ok(entries) = std::fs::read_dir(&dir) else {
-        return (films, papers);
-    };
-    for entry in entries.flatten() {
-        let name = entry.file_name();
-        let name_lossy = name.to_string_lossy().to_string();
-        let Some(stem) = name_lossy.strip_suffix(".json") else {
-            continue;
-        };
-        let stock = stem.to_string();
-        // Cheap probe: just deserialize the file's `info` field. We
-        // could skip the rest of the profile but `Profile` already does
-        // the right thing — and we pay this once at startup.
-        let (display, is_paper) = match profile::load_profile_by_name(data_dir, &stock) {
-            Ok(p) => {
-                let display = p.info.name.clone().unwrap_or_else(|| stock.clone());
-                let is_paper = p.info.support == "paper" || p.info.stage == "printing";
-                (display, is_paper)
-            }
-            Err(_) => (stock.clone(), false),
-        };
+    for ListedProfile { stock, info } in profiles {
+        // A damaged profile stays visible as a film with its stock id.
+        let info = info.ok();
+        let is_paper = info.as_ref().is_some_and(|i| i.is_print_material());
+        let display = info.and_then(|i| i.name).unwrap_or_else(|| stock.clone());
         let entry = ProfileEntry { stock, display };
         if is_paper {
             papers.push(entry);
