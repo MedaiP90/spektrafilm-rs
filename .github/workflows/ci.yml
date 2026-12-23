@@ -58,5 +58,6 @@ jobs:
           key: ${{ matrix.name }}
 
       # Without --show-output, Cargo hides the message of a skipped GPU test.
+      # With --no-fail-fast, one run shows the failures of all crates.
       - name: Test
-        run: cargo test --locked ${{ matrix.args }} -- --show-output
+        run: cargo test --locked --no-fail-fast ${{ matrix.args }} -- --show-output

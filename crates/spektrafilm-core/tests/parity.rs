@@ -17,6 +17,7 @@ use spektrafilm_gpu::cpu_backend::CpuBackend;
 use spektrafilm_gpu::wgpu_backend::WgpuBackend;
 use spektrafilm_math::image::ImageBuf;
 use spektrafilm_math::precision::{from_f32, to_f64};
+use tracing_subscriber::util::SubscriberInitExt;
 
 const WIDTH: u32 = 64;
 const HEIGHT: u32 = 48;
@@ -172,6 +173,9 @@ fn cpu_matches_python_reference() {
 
 #[test]
 fn gpu_matches_cpu() {
+    // The backend reports the cause of a GPU failure only as a log message.
+    let _log_guard = tracing_subscriber::fmt().with_test_writer().set_default();
+
     let Some(gpu) = WgpuBackend::new() else {
         assert!(
             env::var_os(REQUIRE_GPU_VARIABLE).is_none(),

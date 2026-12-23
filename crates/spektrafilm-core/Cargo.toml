@@ -27,3 +27,6 @@ thiserror.workspace = true
 tracing.workspace = true
 libm.workspace = true
 image.workspace = true
+
+[dev-dependencies]
+tracing-subscriber.workspace = true
