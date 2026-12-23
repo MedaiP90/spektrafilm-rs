@@ -857,182 +857,301 @@ impl WgpuBackend {
     pub fn run_film_chain(&self, p: &crate::FilmChainParams<'_>) -> Result<ImageBuf, GpuError> {
         let errors_before = self.begin_operation()?;
         let t_start = std::time::Instant::now();
-        // Pull all references into locals so the existing body below
-        // doesn't need a rewrite — only the param sources change.
-        let image = p.image;
-        let film_log_exposure = p.film_log_exposure;
-        let film_density_curves_normalized = p.film_density_curves_normalized;
-        let film_gamma = p.film_gamma;
-        let film_channel_density = p.film_channel_density;
-        let film_base_density = p.film_base_density;
-        let print_illuminant = p.print_illuminant;
-        let print_sensitivity = p.print_sensitivity;
-        let print_normalization_factor = p.print_normalization_factor;
-        let print_log_exposure = p.print_log_exposure;
-        let print_density_curves = p.print_density_curves;
-        let print_gamma = p.print_gamma;
-        let preflash = p.preflash;
-        let print_channel_density = p.print_channel_density;
-        let print_base_density = p.print_base_density;
-        let viewing_illuminant = p.viewing_illuminant;
-        let scan_normalization = p.scan_normalization;
-        let scan_xyz_to_rgb = p.scan_xyz_to_rgb;
+        let images = self.upload_chain_images(p.image, errors_before)?;
 
-        let n_pixels = image.pixel_count() as u32;
-        let img_bytes = n_pixels as usize * 3 * 4;
+        // Each stage creates its own buffers. The encoder keeps them alive
+        // until the GPU completes the work.
+        let mut encoder = self.device.create_command_encoder(&Default::default());
+        self.encode_exposure(&mut encoder, p, &images);
+        self.encode_development(&mut encoder, p, &images);
+        // For scan_film, the scan pass consumes the film density already in
+        // buf_a.
+        if !p.scan_film {
+            self.encode_printing(&mut encoder, p, &images);
+        }
+        self.encode_scanning(&mut encoder, p, &images);
+        if let Some(readback) = images.readback.as_ref() {
+            encoder.copy_buffer_to_buffer(&images.buf_b, 0, readback, 0, images.size_bytes());
+        }
+        // Everything since function entry: CPU-side param prep, buffer
+        // creation/uploads, and command encoding.
+        let cpu_setup_ms = t_start.elapsed().as_secs_f32() * 1000.0;
+        self.queue.submit(Some(encoder.finish()));
 
-        // Ping-pong image buffers (each holds H*W*3 f32 values).
-        let make_img_buf = |label: &str| {
-            self.device.create_buffer(&wgpu::BufferDescriptor {
-                label: Some(label),
-                size: img_bytes as u64,
-                usage: wgpu::BufferUsages::STORAGE
-                    | wgpu::BufferUsages::COPY_DST
-                    | wgpu::BufferUsages::COPY_SRC,
-                mapped_at_creation: false,
-            })
-        };
+        // Single sync point at the end. Map buf_b directly on the zero-copy
+        // path, or the staging buffer otherwise.
+        let map_target = images.readback.as_ref().unwrap_or(&images.buf_b);
+        let out_f32 = self.read_back(&[map_target], errors_before)?.remove(0);
+        let gpu_wait_and_readback_ms = t_start.elapsed().as_secs_f32() * 1000.0 - cpu_setup_ms;
+        tracing::debug!(
+            cpu_setup_ms = format!("{cpu_setup_ms:.1}"),
+            gpu_wait_and_readback_ms = format!("{gpu_wait_and_readback_ms:.1}"),
+            "film chain timings"
+        );
+        Ok(ImageBuf::from_data(
+            images.width,
+            images.height,
+            f32_to_scalars(out_f32),
+        ))
+    }
+
+    /// Create the image buffers of the film chain and upload the input to
+    /// `buf_a`.
+    fn upload_chain_images(
+        &self,
+        image: &ImageBuf,
+        errors_before: usize,
+    ) -> Result<ChainImages, GpuError> {
+        // The dominant per-frame cost was the input upload:
+        // `queue.write_buffer` stages CPU→GPU through a slow (~0.5 GB/s) blit
+        // on unified-memory GPUs. With MAPPABLE_PRIMARY_BUFFERS we create
+        // buf_a already mapped (MAP_WRITE) and memcpy the input straight into
+        // its (shared) memory — no staging. buf_b gets MAP_READ, so it can be
+        // mapped directly for a zero-copy readback.
         let mappable = self
             .device
             .features()
             .contains(wgpu::Features::MAPPABLE_PRIMARY_BUFFERS);
-
-        // buf_a is the input/ping-pong buffer. The dominant per-frame cost was
-        // the input upload: `queue.write_buffer` stages CPU→GPU through a slow
-        // (~0.5 GB/s) blit on this unified-memory GPU. With
-        // MAPPABLE_PRIMARY_BUFFERS we create buf_a already mapped (MAP_WRITE)
-        // and memcpy the input straight into its (shared) memory — no staging.
+        let (map_write, map_read) = if mappable {
+            (wgpu::BufferUsages::MAP_WRITE, wgpu::BufferUsages::MAP_READ)
+        } else {
+            (wgpu::BufferUsages::empty(), wgpu::BufferUsages::empty())
+        };
+        let image_usage = wgpu::BufferUsages::STORAGE
+            | wgpu::BufferUsages::COPY_DST
+            | wgpu::BufferUsages::COPY_SRC;
         let input_f32 = scalars_to_f32(&image.data);
-        let buf_a = if mappable {
-            let buf = self.device.create_buffer(&wgpu::BufferDescriptor {
-                label: Some("img_a"),
-                size: img_bytes as u64,
-                usage: wgpu::BufferUsages::STORAGE
-                    | wgpu::BufferUsages::COPY_DST
-                    | wgpu::BufferUsages::COPY_SRC
-                    | wgpu::BufferUsages::MAP_WRITE,
-                mapped_at_creation: true,
-            });
+        let input_bytes: &[u8] = bytemuck::cast_slice(&input_f32);
+        let create_image_buffer = |label, usage, mapped_at_creation| {
+            self.device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some(label),
+                size: input_bytes.len() as u64,
+                usage,
+                mapped_at_creation,
+            })
+        };
+
+        let buf_a = create_image_buffer("img_a", image_usage | map_write, mappable);
+        if mappable {
             // The map below panics if wgpu could not create the buffer.
             self.check_errors(errors_before)?;
-            buf.slice(..)
+            buf_a
+                .slice(..)
                 .get_mapped_range_mut()
-                .copy_from_slice(bytemuck::cast_slice(&input_f32));
-            buf.unmap();
-            buf
+                .copy_from_slice(input_bytes);
+            buf_a.unmap();
         } else {
-            let buf = make_img_buf("img_a");
-            self.queue
-                .write_buffer(&buf, 0, bytemuck::cast_slice(&input_f32));
-            buf
-        };
+            self.queue.write_buffer(&buf_a, 0, input_bytes);
+        }
+        let buf_b = create_image_buffer("img_b", image_usage | map_read, false);
+        // Skipping this on the mappable path also avoids allocating another
+        // full-image buffer per frame.
+        let readback = (!mappable).then(|| {
+            create_image_buffer(
+                "readback",
+                wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
+                false,
+            )
+        });
 
-        // buf_b holds the final RGB. With MAPPABLE_PRIMARY_BUFFERS we add
-        // MAP_READ so it can be mapped directly for a zero-copy readback,
-        // skipping the slow Private→Shared blit on unified memory.
-        let buf_b = {
-            let mut usage = wgpu::BufferUsages::STORAGE
-                | wgpu::BufferUsages::COPY_DST
-                | wgpu::BufferUsages::COPY_SRC;
-            if mappable {
-                usage |= wgpu::BufferUsages::MAP_READ;
-            }
-            self.device.create_buffer(&wgpu::BufferDescriptor {
-                label: Some("img_b"),
-                size: img_bytes as u64,
-                usage,
-                mapped_at_creation: false,
-            })
-        };
+        Ok(ChainImages {
+            width: image.width,
+            height: image.height,
+            buf_a,
+            buf_b,
+            readback,
+        })
+    }
 
-        // Static (LUT) buffers — uploaded once.
-        let mk_storage = |label: &str, bytes: &[u8]| {
-            self.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-                label: Some(label),
-                contents: bytes,
-                usage: wgpu::BufferUsages::STORAGE,
-            })
-        };
-        let mk_uniform = |label: &str, bytes: &[u8]| {
-            self.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-                label: Some(label),
-                contents: bytes,
-                usage: wgpu::BufferUsages::UNIFORM,
-            })
-        };
+    /// Camera stage: buf_a (rgb in) → buf_b (raw film exposure). The optional
+    /// passes follow the CPU filming order.
+    fn encode_exposure(
+        &self,
+        encoder: &mut wgpu::CommandEncoder,
+        p: &crate::FilmChainParams<'_>,
+        images: &ChainImages,
+    ) {
+        let (width, height, n_pixels) = (images.width, images.height, images.n_pixels());
+        self.front_pass(p, images).encode(encoder, n_pixels);
+        if let Some(boost) = p.highlight_boost.as_ref() {
+            build_highlight_boost_state(&self.device, boost, n_pixels, &images.buf_b, self)
+                .encode_passes(encoder);
+        }
+        if let Some(plan) = p.diffusion.as_ref() {
+            build_diffusion_state(&self.device, plan, width, height, &images.buf_b, self)
+                .encode_passes(encoder, &images.buf_b);
+        }
+        self.encode_lens_blur(encoder, images, p.camera_lens_blur_px, "camera_lens");
+        // Uses buf_a as blur scratch (the input RGB image is no longer
+        // needed) and two buffers of its own for the scatter outputs and the
+        // halation accumulator.
+        if let Some(halation) = p.halation.as_ref() {
+            build_halation_state(
+                &self.device,
+                halation,
+                width,
+                height,
+                &images.buf_a,
+                &images.buf_b,
+                self,
+            )
+            .encode_passes(encoder, n_pixels, WORKGROUP_SIZE, images.blur_workgroups());
+        }
+    }
 
-        // ── Pre-compute every static GPU-side buffer ─────────────────────
-        // Filming density curves — already normalized by caller.
-        let film_log_exp_f32: Vec<f32> = film_log_exposure.iter().map(|&v| v as f32).collect();
-        let film_curves_f32: Vec<f32> = film_density_curves_normalized
-            .iter()
-            .flat_map(|r| r.iter().map(|&v| if v.is_nan() { 0.0 } else { v as f32 }))
-            .collect();
-        let film_log_exp_buf = mk_storage("film_log_exp", bytemuck::cast_slice(&film_log_exp_f32));
-        let film_curves_buf = mk_storage("film_curves", bytemuck::cast_slice(&film_curves_f32));
+    /// Film development: buf_b (raw) → buf_a (density_cmy).
+    fn encode_development(
+        &self,
+        encoder: &mut wgpu::CommandEncoder,
+        p: &crate::FilmChainParams<'_>,
+        images: &ChainImages,
+    ) {
+        let n_pixels = images.n_pixels();
+        // The front pass outputs raw (not log_raw), so a small log10 shader
+        // transforms buf_b in place first.
+        self.log10_pass(images).encode(encoder, n_pixels);
+        self.density_curve_pass(
+            "film_density",
+            images,
+            p.film_log_exposure,
+            p.film_density_curves_normalized,
+            p.film_gamma,
+        )
+        .encode(encoder, n_pixels);
+        // Mutates buf_b → log_raw_corrected, then re-interpolates
+        // `density_curves_0` back into buf_a. buf_a can be the blur mid,
+        // because density_cmy is not needed after the matmul.
+        if let Some(couplers) = p.dir_couplers.as_ref() {
+            build_dir_state(
+                &self.device,
+                couplers,
+                images.width,
+                images.height,
+                &images.buf_a,
+                &images.buf_b,
+                self,
+            )
+            .encode_passes(encoder, n_pixels, WORKGROUP_SIZE, images.blur_workgroups());
+        }
+        // In place on buf_a. The optional post-blur uses buf_b as mid,
+        // because log_raw_corrected is not needed after the DIR stage.
+        if let Some(grain) = p.grain.as_ref() {
+            build_grain_state(
+                &self.device,
+                grain,
+                images.width,
+                images.height,
+                &images.buf_a,
+                &images.buf_b,
+                self,
+            )
+            .encode_passes(encoder, n_pixels, WORKGROUP_SIZE, images.blur_workgroups());
+        }
+    }
 
-        // Film spectral data (for printing pass).
-        let (film_cd_f32, mut film_bd_f32) = sanitize_spectral_inputs(
-            film_channel_density,
-            film_base_density,
-            film_channel_density.len(),
-        );
-        film_bd_f32.resize(film_channel_density.len(), 0.0);
-        let film_cd_buf = mk_storage("film_cd", bytemuck::cast_slice(&film_cd_f32));
-        let film_bd_buf = mk_storage("film_bd", bytemuck::cast_slice(&film_bd_f32));
+    /// Print exposure and development: buf_a (film density) → buf_a (print
+    /// density), through buf_b (log_raw_print).
+    fn encode_printing(
+        &self,
+        encoder: &mut wgpu::CommandEncoder,
+        p: &crate::FilmChainParams<'_>,
+        images: &ChainImages,
+    ) {
+        let n_pixels = images.n_pixels();
+        let buf_b = &images.buf_b;
+        self.print_pass(p, images).encode(encoder, n_pixels);
+        // The diffusion filter needs linear raw, not log_raw.
+        if let Some(plan) = p.enlarger_diffusion.as_ref() {
+            let scale = p.print_exposure_scale as f32;
+            build_log_to_linear_state(&self.device, n_pixels, scale, buf_b, self)
+                .encode_passes(encoder, n_pixels);
+            build_diffusion_state(&self.device, plan, images.width, images.height, buf_b, self)
+                .encode_passes(encoder, buf_b);
+            build_linear_to_log_state(&self.device, n_pixels, buf_b, self)
+                .encode_passes(encoder, n_pixels);
+        }
+        // Raw curves: the print path has no normalization.
+        self.density_curve_pass(
+            "print_density",
+            images,
+            p.print_log_exposure,
+            p.print_density_curves,
+            p.print_gamma,
+        )
+        .encode(encoder, n_pixels);
+    }
 
-        let print_illu_f32: Vec<f32> = print_illuminant.iter().map(|&v| v as f32).collect();
-        let print_sens_f32: Vec<f32> = print_sensitivity
-            .iter()
-            .flat_map(|r| r.iter().map(|&v| if v.is_nan() { 0.0 } else { v as f32 }))
-            .collect();
-        let print_illu_buf = mk_storage("print_illu", bytemuck::cast_slice(&print_illu_f32));
-        let print_sens_buf = mk_storage("print_sens", bytemuck::cast_slice(&print_sens_f32));
+    /// Scanner stage: buf_a (density) → buf_b (final rgb). The optional passes
+    /// follow the CPU scanning order.
+    fn encode_scanning(
+        &self,
+        encoder: &mut wgpu::CommandEncoder,
+        p: &crate::FilmChainParams<'_>,
+        images: &ChainImages,
+    ) {
+        let (width, height, n_pixels) = (images.width, images.height, images.n_pixels());
+        let (buf_a, buf_b) = (&images.buf_a, &images.buf_b);
+        self.scan_pass(p, images).encode(encoder, n_pixels);
+        // buf_a is free after the scan pass consumed the density.
+        if let Some(glare) = p.glare.as_ref() {
+            build_glare_state(&self.device, glare, width, height, buf_a, buf_b, self)
+                .encode_passes(encoder, n_pixels, WORKGROUP_SIZE, images.blur_workgroups());
+        }
+        if let Some(gamut) = p.gamut.as_ref() {
+            build_gamut_state(&self.device, gamut, buf_b, n_pixels, self).encode_passes(
+                encoder,
+                n_pixels,
+                WORKGROUP_SIZE,
+            );
+        }
+        self.encode_lens_blur(encoder, images, p.scanner_lens_blur_px, "scanner_lens");
+        if let Some(unsharp) = p.unsharp.as_ref() {
+            build_unsharp_state(&self.device, unsharp, width, height, buf_a, buf_b, self)
+                .encode_passes(
+                    encoder,
+                    n_pixels,
+                    WORKGROUP_SIZE,
+                    images.blur_workgroups(),
+                    buf_b,
+                    images.size_bytes(),
+                );
+        }
+        // Final clamp + optional sRGB encode. This mirrors
+        // Pipeline::apply_post_scan so the resident WGSL path can return
+        // display-ready pixels without a CPU full-frame post pass.
+        build_post_scan_state(&self.device, n_pixels, p.output_cctf_encoding, buf_b, self)
+            .encode_passes(encoder, n_pixels);
+    }
 
-        // Print density curves (RAW, no normalization for print path).
-        let print_log_exp_f32: Vec<f32> = print_log_exposure.iter().map(|&v| v as f32).collect();
-        let print_curves_f32: Vec<f32> = print_density_curves
-            .iter()
-            .flat_map(|r| r.iter().map(|&v| if v.is_nan() { 0.0 } else { v as f32 }))
-            .collect();
-        let print_log_exp_buf =
-            mk_storage("print_log_exp", bytemuck::cast_slice(&print_log_exp_f32));
-        let print_curves_buf = mk_storage("print_curves", bytemuck::cast_slice(&print_curves_f32));
+    /// Lens blur in place on buf_b, with buf_a as blur mid. No-op without a
+    /// positive sigma.
+    fn encode_lens_blur(
+        &self,
+        encoder: &mut wgpu::CommandEncoder,
+        images: &ChainImages,
+        sigma_px: Option<f32>,
+        label: &'static str,
+    ) {
+        if let Some(sigma) = sigma_px.filter(|sigma| *sigma > 0.0) {
+            build_simple_blur_state(
+                &self.device,
+                sigma,
+                images.width,
+                images.height,
+                &images.buf_b,
+                &images.buf_a,
+                label,
+                self,
+            )
+            .encode_passes(encoder, images.blur_workgroups(), &images.buf_b);
+        }
+    }
 
-        // Spectral dye-density data for the scanning pass. For scan_film we
-        // scan the developed film directly, so feed the film's spectral
-        // densities; otherwise the print's. (print_spectral uses
-        // sensitivity, not these — this buffer feeds only scan_spectral.)
-        let (scan_cd_src, scan_bd_src): (&[[f64; 3]], &[f64]) = if p.scan_film {
-            (film_channel_density, film_base_density)
-        } else {
-            (print_channel_density, print_base_density)
-        };
-        let (scan_cd_f32, mut scan_bd_f32) =
-            sanitize_spectral_inputs(scan_cd_src, scan_bd_src, scan_cd_src.len());
-        scan_bd_f32.resize(scan_cd_src.len(), 0.0);
-        let scan_cd_buf = mk_storage("scan_cd", bytemuck::cast_slice(&scan_cd_f32));
-        let scan_bd_buf = mk_storage("scan_bd", bytemuck::cast_slice(&scan_bd_f32));
-
-        let view_illu_f32: Vec<f32> = viewing_illuminant.iter().map(|&v| v as f32).collect();
-        let view_illu_buf = mk_storage("view_illu", bytemuck::cast_slice(&view_illu_f32));
-        let cmf_x_buf = mk_storage(
-            "cmf_x",
-            bytemuck::cast_slice(&spektrafilm_math::spectral::CMF_X),
-        );
-        let cmf_y_buf = mk_storage(
-            "cmf_y",
-            bytemuck::cast_slice(&spektrafilm_math::spectral::CMF_Y),
-        );
-        let cmf_z_buf = mk_storage(
-            "cmf_z",
-            bytemuck::cast_slice(&spektrafilm_math::spectral::CMF_Z),
-        );
-
-        // ── Param structs ────────────────────────────────────────────────
-        // Front pass (hanatos LUT lookup or mallett matmul). Both shaders
-        // share this uniform layout; `lut_size` is hanatos-only (0 for
-        // mallett, where the field is a pad).
+    /// RGB → film raw: buf_a → buf_b, with the hanatos LUT lookup or the
+    /// mallett matmul.
+    fn front_pass(&self, p: &crate::FilmChainParams<'_>, images: &ChainImages) -> ChainPass {
+        // Both shaders share this uniform layout; `lut_size` is hanatos-only
+        // (0 for mallett, where the field is a pad).
         #[repr(C)]
         #[derive(Copy, Clone, bytemuck::Pod, bytemuck::Zeroable)]
         struct FrontParams {
@@ -1040,28 +1159,76 @@ impl WgpuBackend {
             height: u32,
             lut_size: u32,
             _pad: u32,
-            col0: [f32; 4],
-            col1: [f32; 4],
-            col2: [f32; 4],
+            columns: [[f32; 4]; 3],
         }
-        let (m, front_lut_size) = match &p.front {
+        let create_params = |matrix, lut_size| {
+            self.uniform_buffer(
+                "front_params",
+                &FrontParams {
+                    width: images.width,
+                    height: images.height,
+                    lut_size,
+                    _pad: 0,
+                    columns: std140_columns(matrix),
+                },
+            )
+        };
+        match &p.front {
             crate::FrontPass::Hanatos2025 {
                 tc_lut,
                 rgb_to_adapted_xyz,
-            } => (rgb_to_adapted_xyz, tc_lut.size as u32),
-            crate::FrontPass::Mallett2019 { matrix } => (matrix, 0u32),
-        };
-        let front_params = FrontParams {
-            width: image.width,
-            height: image.height,
-            lut_size: front_lut_size,
-            _pad: 0,
-            col0: [m[0][0] as f32, m[1][0] as f32, m[2][0] as f32, 0.0],
-            col1: [m[0][1] as f32, m[1][1] as f32, m[2][1] as f32, 0.0],
-            col2: [m[0][2] as f32, m[1][2] as f32, m[2][2] as f32, 0.0],
-        };
-        let front_params_buf = mk_uniform("front_params", bytemuck::bytes_of(&front_params));
+            } => self.chain_pass(
+                "hanatos",
+                include_str!("../../spektrafilm-shaders/wgsl/hanatos2025_rgb_to_raw.wgsl"),
+                &create_params(rgb_to_adapted_xyz, tc_lut.size as u32),
+                &[
+                    &images.buf_a,
+                    &self.storage_buffer("tc_lut", &narrow_to_f32(&tc_lut.data)),
+                ],
+                &images.buf_b,
+            ),
+            crate::FrontPass::Mallett2019 { matrix } => self.chain_pass(
+                "mallett",
+                include_str!("../../spektrafilm-shaders/wgsl/mallett_rgb_to_raw.wgsl"),
+                &create_params(matrix, 0),
+                &[&images.buf_a],
+                &images.buf_b,
+            ),
+        }
+    }
 
+    /// raw → log_raw in place on buf_b (3 channels per thread).
+    fn log10_pass(&self, images: &ChainImages) -> ChainPass {
+        // WGSL struct: `n: u32 + _pad: vec3<u32>`. vec3 has 16-byte alignment,
+        // so the struct is 32 bytes total. We pad on the Rust side accordingly.
+        #[repr(C)]
+        #[derive(Copy, Clone, bytemuck::Pod, bytemuck::Zeroable)]
+        struct Log10Params {
+            n_pixels: u32,
+            _pad: [u32; 7],
+        }
+        let params = Log10Params {
+            n_pixels: images.n_pixels(),
+            _pad: [0; 7],
+        };
+        self.chain_pass(
+            "log10",
+            include_str!("../../spektrafilm-shaders/wgsl/log10_inplace.wgsl"),
+            &self.uniform_buffer("log10_params", &params),
+            &[],
+            &images.buf_b,
+        )
+    }
+
+    /// Density curve interpolation: buf_b (log_raw) → buf_a (density).
+    fn density_curve_pass(
+        &self,
+        label: &str,
+        images: &ChainImages,
+        log_exposure: &[f64],
+        density_curves: &[[f64; 3]],
+        gamma: f64,
+    ) -> ChainPass {
         #[repr(C)]
         #[derive(Copy, Clone, bytemuck::Pod, bytemuck::Zeroable)]
         struct DensityParams {
@@ -1072,17 +1239,29 @@ impl WgpuBackend {
             gamma_inv: [f32; 3],
             _pad: f32,
         }
-        let film_density_params = DensityParams {
-            width: image.width,
-            height: image.height,
-            k: film_log_exposure.len() as u32,
-            uniform_grid: if is_uniform(film_log_exposure) { 1 } else { 0 },
-            gamma_inv: [(1.0 / film_gamma) as f32; 3],
+        let params = DensityParams {
+            width: images.width,
+            height: images.height,
+            k: log_exposure.len() as u32,
+            uniform_grid: u32::from(is_uniform(log_exposure)),
+            gamma_inv: [(1.0 / gamma) as f32; 3],
             _pad: 0.0,
         };
-        let film_density_params_buf =
-            mk_uniform("film_dens_params", bytemuck::bytes_of(&film_density_params));
+        self.chain_pass(
+            label,
+            include_str!("../../spektrafilm-shaders/wgsl/density_curve_interp.wgsl"),
+            &self.uniform_buffer("density_params", &params),
+            &[
+                &images.buf_b,
+                &self.storage_buffer("log_exposure", &narrow_to_f32(log_exposure)),
+                &self.storage_buffer("density_curves", &flatten_without_nan(density_curves)),
+            ],
+            &images.buf_a,
+        )
+    }
 
+    /// Print exposure: buf_a (film density) → buf_b (log_raw_print).
+    fn print_pass(&self, p: &crate::FilmChainParams<'_>, images: &ChainImages) -> ChainPass {
         #[repr(C)]
         #[derive(Copy, Clone, bytemuck::Pod, bytemuck::Zeroable)]
         struct PrintParams {
@@ -1093,36 +1272,43 @@ impl WgpuBackend {
             preflash: [f32; 3],
             _pad: f32,
         }
-        let has_enlarger_diffusion = p.enlarger_diffusion.is_some();
-        let print_exposure_scale = p.print_exposure_scale as f32;
-        let print_norm_for_shader = if has_enlarger_diffusion && print_exposure_scale != 0.0 {
-            (print_normalization_factor / p.print_exposure_scale) as f32
+        // With enlarger diffusion, the log-to-linear pass applies the scale.
+        let scale_is_separate =
+            p.enlarger_diffusion.is_some() && p.print_exposure_scale as f32 != 0.0;
+        let normalization_factor = if scale_is_separate {
+            p.print_normalization_factor / p.print_exposure_scale
         } else {
-            print_normalization_factor as f32
+            p.print_normalization_factor
         };
-        let print_params = PrintParams {
-            width: image.width,
-            height: image.height,
-            n_wavelengths: film_channel_density.len() as u32,
-            normalization_factor: print_norm_for_shader,
-            preflash: [preflash[0] as f32, preflash[1] as f32, preflash[2] as f32],
+        let n_wavelengths = p.film_channel_density.len();
+        let params = PrintParams {
+            width: images.width,
+            height: images.height,
+            n_wavelengths: n_wavelengths as u32,
+            normalization_factor: normalization_factor as f32,
+            preflash: p.preflash.map(|v| v as f32),
             _pad: 0.0,
         };
-        let print_params_buf = mk_uniform("print_params", bytemuck::bytes_of(&print_params));
+        let (channel_density, mut base_density) =
+            sanitize_spectral_inputs(p.film_channel_density, p.film_base_density, n_wavelengths);
+        base_density.resize(n_wavelengths, 0.0);
+        self.chain_pass(
+            "print",
+            include_str!("../../spektrafilm-shaders/wgsl/print_spectral.wgsl"),
+            &self.uniform_buffer("print_params", &params),
+            &[
+                &images.buf_a,
+                &self.storage_buffer("film_cd", &channel_density),
+                &self.storage_buffer("film_bd", &base_density),
+                &self.storage_buffer("print_illu", &narrow_to_f32(p.print_illuminant)),
+                &self.storage_buffer("print_sens", &flatten_without_nan(p.print_sensitivity)),
+            ],
+            &images.buf_b,
+        )
+    }
 
-        let print_density_params = DensityParams {
-            width: image.width,
-            height: image.height,
-            k: print_log_exposure.len() as u32,
-            uniform_grid: if is_uniform(print_log_exposure) { 1 } else { 0 },
-            gamma_inv: [(1.0 / print_gamma) as f32; 3],
-            _pad: 0.0,
-        };
-        let print_density_params_buf = mk_uniform(
-            "print_dens_params",
-            bytemuck::bytes_of(&print_density_params),
-        );
-
+    /// Scan: buf_a (density) → buf_b (rgb, clamped, NOT sRGB-encoded).
+    fn scan_pass(&self, p: &crate::FilmChainParams<'_>, images: &ChainImages) -> ChainPass {
         #[repr(C)]
         #[derive(Copy, Clone, bytemuck::Pod, bytemuck::Zeroable)]
         struct ScanParams {
@@ -1130,12 +1316,17 @@ impl WgpuBackend {
             height: u32,
             n_wavelengths: u32,
             normalization: f32,
-            col0: [f32; 4],
-            col1: [f32; 4],
-            col2: [f32; 4],
+            columns: [[f32; 4]; 3],
             bw: [f32; 4],
         }
-        let s = scan_xyz_to_rgb;
+        // For scan_film we scan the developed film directly, so feed the
+        // film's spectral densities; otherwise the print's.
+        let (channel_density, base_density) = if p.scan_film {
+            (p.film_channel_density, p.film_base_density)
+        } else {
+            (p.print_channel_density, p.print_base_density)
+        };
+        let n_wavelengths = channel_density.len();
         // B&W/slide luminance remap (m, q); z=1 enables it in the shader.
         // w=1 skips the shader's [0,1] clamp — required when the gamut
         // compression pass follows (it needs the out-of-gamut values).
@@ -1144,613 +1335,87 @@ impl WgpuBackend {
             Some((m, q)) => [m as f32, q as f32, 1.0, skip_clamp],
             None => [1.0, 0.0, 0.0, skip_clamp],
         };
-        let scan_params = ScanParams {
-            width: image.width,
-            height: image.height,
-            n_wavelengths: scan_cd_src.len() as u32,
-            normalization: scan_normalization as f32,
-            col0: [s[0][0] as f32, s[1][0] as f32, s[2][0] as f32, 0.0],
-            col1: [s[0][1] as f32, s[1][1] as f32, s[2][1] as f32, 0.0],
-            col2: [s[0][2] as f32, s[1][2] as f32, s[2][2] as f32, 0.0],
+        let params = ScanParams {
+            width: images.width,
+            height: images.height,
+            n_wavelengths: n_wavelengths as u32,
+            normalization: p.scan_normalization as f32,
+            columns: std140_columns(p.scan_xyz_to_rgb),
             bw,
         };
-        let scan_params_buf = mk_uniform("scan_params", bytemuck::bytes_of(&scan_params));
-
-        // ── Pre-compile pipelines (cached after first call) ──────────────
-        // Each shader's bindings layout is fixed and known here.
-        let density_pipe = self.cached_pipeline(
-            include_str!("../../spektrafilm-shaders/wgsl/density_curve_interp.wgsl"),
-            &[
-                wgpu::BufferBindingType::Uniform,
-                wgpu::BufferBindingType::Storage { read_only: true },
-                wgpu::BufferBindingType::Storage { read_only: true },
-                wgpu::BufferBindingType::Storage { read_only: true },
-                wgpu::BufferBindingType::Storage { read_only: false },
-            ],
-        );
-        let print_pipe = self.cached_pipeline(
-            include_str!("../../spektrafilm-shaders/wgsl/print_spectral.wgsl"),
-            &[
-                wgpu::BufferBindingType::Uniform,
-                wgpu::BufferBindingType::Storage { read_only: true },
-                wgpu::BufferBindingType::Storage { read_only: true },
-                wgpu::BufferBindingType::Storage { read_only: true },
-                wgpu::BufferBindingType::Storage { read_only: true },
-                wgpu::BufferBindingType::Storage { read_only: true },
-                wgpu::BufferBindingType::Storage { read_only: false },
-            ],
-        );
-        let scan_pipe = self.cached_pipeline(
+        let (channel_density, mut base_density) =
+            sanitize_spectral_inputs(channel_density, base_density, n_wavelengths);
+        base_density.resize(n_wavelengths, 0.0);
+        self.chain_pass(
+            "scan",
             include_str!("../../spektrafilm-shaders/wgsl/scan_spectral.wgsl"),
+            &self.uniform_buffer("scan_params", &params),
             &[
-                wgpu::BufferBindingType::Uniform,
-                wgpu::BufferBindingType::Storage { read_only: true },
-                wgpu::BufferBindingType::Storage { read_only: true },
-                wgpu::BufferBindingType::Storage { read_only: true },
-                wgpu::BufferBindingType::Storage { read_only: true },
-                wgpu::BufferBindingType::Storage { read_only: true },
-                wgpu::BufferBindingType::Storage { read_only: true },
-                wgpu::BufferBindingType::Storage { read_only: true },
-                wgpu::BufferBindingType::Storage { read_only: false },
+                &images.buf_a,
+                &self.storage_buffer("scan_cd", &channel_density),
+                &self.storage_buffer("scan_bd", &base_density),
+                &self.storage_buffer("view_illu", &narrow_to_f32(p.viewing_illuminant)),
+                &self.storage_buffer("cmf_x", &spektrafilm_math::spectral::CMF_X),
+                &self.storage_buffer("cmf_y", &spektrafilm_math::spectral::CMF_Y),
+                &self.storage_buffer("cmf_z", &spektrafilm_math::spectral::CMF_Z),
             ],
+            &images.buf_b,
+        )
+    }
+
+    /// Build a pass for a shader that binds, in this order, one uniform
+    /// buffer, the read-only `inputs`, and one read-write `output`.
+    fn chain_pass(
+        &self,
+        label: &str,
+        shader_source: &'static str,
+        params: &wgpu::Buffer,
+        inputs: &[&wgpu::Buffer],
+        output: &wgpu::Buffer,
+    ) -> ChainPass {
+        let mut binding_types = vec![wgpu::BufferBindingType::Uniform];
+        binding_types.resize(
+            1 + inputs.len(),
+            wgpu::BufferBindingType::Storage { read_only: true },
         );
+        binding_types.push(wgpu::BufferBindingType::Storage { read_only: false });
+        let pipe = self.cached_pipeline(shader_source, &binding_types);
 
-        // ── Build bind groups (per dispatch, but no buffer creation) ─────
-        let workgroup_size = 1024u32;
-
-        // Front pass: hanatos (params + rgb_in + tc_lut + raw_out) or mallett
-        // (params + rgb_in + raw_out). The tc_lut buffer rides along in the
-        // tuple to outlive the encoder on the hanatos arm.
-        let (front_pipe, bg_front, _front_tc_lut) = match &p.front {
-            crate::FrontPass::Hanatos2025 { tc_lut, .. } => {
-                let tc_lut_f32: Vec<f32> = tc_lut.data.iter().map(|&v| v as f32).collect();
-                let tc_lut_buf = mk_storage("tc_lut", bytemuck::cast_slice(&tc_lut_f32));
-                let pipe = self.cached_pipeline(
-                    include_str!("../../spektrafilm-shaders/wgsl/hanatos2025_rgb_to_raw.wgsl"),
-                    &[
-                        wgpu::BufferBindingType::Uniform,
-                        wgpu::BufferBindingType::Storage { read_only: true },
-                        wgpu::BufferBindingType::Storage { read_only: true },
-                        wgpu::BufferBindingType::Storage { read_only: false },
-                    ],
-                );
-                let bg = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
-                    label: Some("bg_hanatos"),
-                    layout: &pipe.layout,
-                    entries: &[
-                        wgpu::BindGroupEntry {
-                            binding: 0,
-                            resource: front_params_buf.as_entire_binding(),
-                        },
-                        wgpu::BindGroupEntry {
-                            binding: 1,
-                            resource: buf_a.as_entire_binding(),
-                        }, // rgb_in
-                        wgpu::BindGroupEntry {
-                            binding: 2,
-                            resource: tc_lut_buf.as_entire_binding(),
-                        },
-                        wgpu::BindGroupEntry {
-                            binding: 3,
-                            resource: buf_b.as_entire_binding(),
-                        }, // raw_out
-                    ],
-                });
-                (pipe, bg, Some(tc_lut_buf))
-            }
-            crate::FrontPass::Mallett2019 { .. } => {
-                let pipe = self.cached_pipeline(
-                    include_str!("../../spektrafilm-shaders/wgsl/mallett_rgb_to_raw.wgsl"),
-                    &[
-                        wgpu::BufferBindingType::Uniform,
-                        wgpu::BufferBindingType::Storage { read_only: true },
-                        wgpu::BufferBindingType::Storage { read_only: false },
-                    ],
-                );
-                let bg = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
-                    label: Some("bg_mallett"),
-                    layout: &pipe.layout,
-                    entries: &[
-                        wgpu::BindGroupEntry {
-                            binding: 0,
-                            resource: front_params_buf.as_entire_binding(),
-                        },
-                        wgpu::BindGroupEntry {
-                            binding: 1,
-                            resource: buf_a.as_entire_binding(),
-                        }, // rgb_in
-                        wgpu::BindGroupEntry {
-                            binding: 2,
-                            resource: buf_b.as_entire_binding(),
-                        }, // raw_out
-                    ],
-                });
-                (pipe, bg, None)
-            }
-        };
-        // After the front pass: log10 + density curve interp into normalized
-        // film curves. The front pass outputs raw (not log_raw), so a small
-        // log10 shader transforms buf_b in-place, then density_curve_interp
-        // reads buf_b → buf_a.
-
-        let bg_log10 = {
-            let pipe = self.cached_pipeline(
-                include_str!("../../spektrafilm-shaders/wgsl/log10_inplace.wgsl"),
-                &[
-                    wgpu::BufferBindingType::Uniform,
-                    wgpu::BufferBindingType::Storage { read_only: false },
-                ],
-            );
-            #[repr(C)]
-            #[derive(Copy, Clone, bytemuck::Pod, bytemuck::Zeroable)]
-            struct Log10Params {
-                // WGSL struct: `n: u32 + _pad: vec3<u32>`. vec3 has 16-byte alignment,
-                // so the struct is 32 bytes total. We pad on the Rust side accordingly.
-                n_pixels: u32,
-                _pad: [u32; 7],
-            }
-            let log10_params_buf = mk_uniform(
-                "log10_params",
-                bytemuck::bytes_of(&Log10Params {
-                    n_pixels,
-                    _pad: [0; 7],
-                }),
-            );
-            let bg = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
-                label: Some("bg_log10"),
-                layout: &pipe.layout,
-                entries: &[
-                    wgpu::BindGroupEntry {
-                        binding: 0,
-                        resource: log10_params_buf.as_entire_binding(),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 1,
-                        resource: buf_b.as_entire_binding(),
-                    },
-                ],
-            });
-            // Return both the buffer (to keep it alive) and the bind group.
-            (pipe, bg, log10_params_buf)
-        };
-
-        let bg_density_film = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("bg_density_film"),
-            layout: &density_pipe.layout,
-            entries: &[
-                wgpu::BindGroupEntry {
-                    binding: 0,
-                    resource: film_density_params_buf.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 1,
-                    resource: buf_b.as_entire_binding(),
-                }, // log_raw
-                wgpu::BindGroupEntry {
-                    binding: 2,
-                    resource: film_log_exp_buf.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 3,
-                    resource: film_curves_buf.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 4,
-                    resource: buf_a.as_entire_binding(),
-                }, // density_cmy
-            ],
-        });
-        let bg_print = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("bg_print"),
-            layout: &print_pipe.layout,
-            entries: &[
-                wgpu::BindGroupEntry {
-                    binding: 0,
-                    resource: print_params_buf.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 1,
-                    resource: buf_a.as_entire_binding(),
-                }, // density_cmy
-                wgpu::BindGroupEntry {
-                    binding: 2,
-                    resource: film_cd_buf.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 3,
-                    resource: film_bd_buf.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 4,
-                    resource: print_illu_buf.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 5,
-                    resource: print_sens_buf.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 6,
-                    resource: buf_b.as_entire_binding(),
-                }, // log_raw_print
-            ],
-        });
-        let bg_density_print = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("bg_density_print"),
-            layout: &density_pipe.layout,
-            entries: &[
-                wgpu::BindGroupEntry {
-                    binding: 0,
-                    resource: print_density_params_buf.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 1,
-                    resource: buf_b.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 2,
-                    resource: print_log_exp_buf.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 3,
-                    resource: print_curves_buf.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 4,
-                    resource: buf_a.as_entire_binding(),
-                },
-            ],
-        });
-        let bg_scan = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("bg_scan"),
-            layout: &scan_pipe.layout,
-            entries: &[
-                wgpu::BindGroupEntry {
-                    binding: 0,
-                    resource: scan_params_buf.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 1,
-                    resource: buf_a.as_entire_binding(),
-                }, // density_print
-                wgpu::BindGroupEntry {
-                    binding: 2,
-                    resource: scan_cd_buf.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 3,
-                    resource: scan_bd_buf.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 4,
-                    resource: view_illu_buf.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 5,
-                    resource: cmf_x_buf.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 6,
-                    resource: cmf_y_buf.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 7,
-                    resource: cmf_z_buf.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 8,
-                    resource: buf_b.as_entire_binding(),
-                }, // final rgb
-            ],
-        });
-
-        // Readback buffer (for the final image only) — only needed when we
-        // can't map buf_b directly. Skipping it on the mappable path also
-        // avoids allocating a second full-image buffer per frame.
-        let readback = (!mappable).then(|| {
-            self.device.create_buffer(&wgpu::BufferDescriptor {
-                label: Some("readback"),
-                size: img_bytes as u64,
-                usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
-                mapped_at_creation: false,
+        let buffers = std::iter::once(params)
+            .chain(inputs.iter().copied())
+            .chain(std::iter::once(output));
+        let entries: Vec<_> = buffers
+            .enumerate()
+            .map(|(i, buffer)| wgpu::BindGroupEntry {
+                binding: i as u32,
+                resource: buffer.as_entire_binding(),
             })
+            .collect();
+        let bind_group = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some(label),
+            layout: &pipe.layout,
+            entries: &entries,
         });
-
-        // ── Halation auxiliary buffers + bind groups (only if active) ────
-        // Allocated up-front so they live for the encoder. The two ping-pong
-        // buffers `buf_a` / `buf_b` are reused as blur input/mid; the new
-        // `buf_c` and `buf_d` hold the scatter outputs and the halation
-        // accumulator. None of this is touched when `p.halation` is `None`.
-        let halation_state = p.halation.as_ref().map(|hp| {
-            build_halation_state(
-                &self.device,
-                hp,
-                image.width,
-                image.height,
-                &buf_a,
-                &buf_b,
-                self,
-            )
-        });
-
-        // ── Highlight boost state ────────────────────────────────────────
-        // Runs on raw film exposure immediately after the front pass.
-        let highlight_state = p
-            .highlight_boost
-            .as_ref()
-            .map(|hp| build_highlight_boost_state(&self.device, hp, n_pixels, &buf_b, self));
-
-        // ── Camera diffusion filter state ────────────────────────────────
-        // Applied on the raw film exposure (buf_b) right after hanatos and
-        // before halation, matching the CPU filming order. Owns its own
-        // downsampled scratch buffers.
-        let diffusion_state = p.diffusion.as_ref().map(|plan| {
-            build_diffusion_state(&self.device, plan, image.width, image.height, &buf_b, self)
-        });
-
-        let camera_lens_blur_state = p.camera_lens_blur_px.and_then(|sigma| {
-            (sigma > 0.0).then(|| {
-                build_simple_blur_state(
-                    &self.device,
-                    sigma,
-                    image.width,
-                    image.height,
-                    &buf_b,
-                    &buf_a,
-                    "camera_lens",
-                    self,
-                )
-            })
-        });
-
-        // ── Unsharp mask state ───────────────────────────────────────────
-        // Last pass before readback. Blurs buf_b → buf_c (via buf_a mid),
-        // then combines: buf_b_out = (1+amount)*buf_b - amount*buf_c.
-        // Since the combine writes back to buf_b in-place we need to
-        // route via a temporary buffer to satisfy wgpu aliasing rules.
-        let unsharp_state = p.unsharp.as_ref().map(|up| {
-            build_unsharp_state(
-                &self.device,
-                up,
-                image.width,
-                image.height,
-                &buf_a,
-                &buf_b,
-                self,
-            )
-        });
-
-        // ── Output gamut compression state ───────────────────────────────
-        // Single per-pixel dispatch in place on buf_b, after glare and
-        // before unsharp (the CPU scanning order). The C_max table is
-        // baked once at pipeline construction; only the upload happens here.
-        let gamut_state = p
-            .gamut
-            .as_ref()
-            .map(|gp| build_gamut_state(&self.device, gp, &buf_b, n_pixels, self));
-
-        // ── Glare state ──────────────────────────────────────────────────
-        // Applied in place on buf_b (the scan_spectral output) just before
-        // readback. Generates per-pixel lognormal noise into a scratch
-        // buffer, optionally blurs it, then adds `g * rgb_offset[c]` to
-        // the image. Uses buf_a (free after scan_spectral consumed
-        // density_cmy) and one fresh scratch buffer.
-        let glare_state = p.glare.as_ref().map(|gp| {
-            build_glare_state(
-                &self.device,
-                gp,
-                image.width,
-                image.height,
-                &buf_a,
-                &buf_b,
-                self,
-            )
-        });
-
-        let scanner_lens_blur_state = p.scanner_lens_blur_px.and_then(|sigma| {
-            (sigma > 0.0).then(|| {
-                build_simple_blur_state(
-                    &self.device,
-                    sigma,
-                    image.width,
-                    image.height,
-                    &buf_b,
-                    &buf_a,
-                    "scanner_lens",
-                    self,
-                )
-            })
-        });
-
-        // ── Grain state ──────────────────────────────────────────────────
-        // Applied in place on buf_a (density_cmy) after DIR couplers,
-        // before print_spectral. Optionally followed by a Gaussian
-        // post-blur (uses buf_b as mid, since log_raw_corrected in buf_b
-        // is no longer needed after DIR's final density_curve_0).
-        let grain_state = p.grain.as_ref().map(|gp| {
-            build_grain_state(
-                &self.device,
-                gp,
-                image.width,
-                image.height,
-                &buf_a,
-                &buf_b,
-                self,
-            )
-        });
-
-        // ── DIR couplers state ────────────────────────────────────────────
-        // Allocated lazily when the DIR stage is active. Reads buf_a
-        // (density_cmy from film density curve) and buf_b (log_raw),
-        // produces a corrected buf_a via re-interpolation of
-        // `density_curves_0` against `log_raw - correction`. Uses three
-        // owned scratch buffers (correction, mid, accumulator). buf_a is
-        // reused as blur mid since density_cmy is no longer needed once
-        // the matmul has consumed it (the final density_curve_interp
-        // overwrites buf_a anyway).
-        let dir_state = p.dir_couplers.as_ref().map(|dp| {
-            build_dir_state(
-                &self.device,
-                dp,
-                image.width,
-                image.height,
-                &buf_a,
-                &buf_b,
-                self,
-            )
-        });
-
-        let enlarger_log_to_linear_state = p.enlarger_diffusion.as_ref().map(|_| {
-            build_log_to_linear_state(&self.device, n_pixels, print_exposure_scale, &buf_b, self)
-        });
-        let enlarger_diffusion_state = p.enlarger_diffusion.as_ref().map(|plan| {
-            build_diffusion_state(&self.device, plan, image.width, image.height, &buf_b, self)
-        });
-        let enlarger_linear_to_log_state = p
-            .enlarger_diffusion
-            .as_ref()
-            .map(|_| build_linear_to_log_state(&self.device, n_pixels, &buf_b, self));
-        let post_scan_state =
-            build_post_scan_state(&self.device, n_pixels, p.output_cctf_encoding, &buf_b, self);
-
-        // ── Single command buffer chaining everything ────────────────────
-        let mut encoder = self.device.create_command_encoder(&Default::default());
-        let dispatch = |encoder: &mut wgpu::CommandEncoder,
-                        pipe: &wgpu::ComputePipeline,
-                        bg: &wgpu::BindGroup,
-                        n: u32| {
-            let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
-                label: None,
-                timestamp_writes: None,
-            });
-            pass.set_pipeline(pipe);
-            pass.set_bind_group(0, bg, &[]);
-            pass.dispatch_workgroups((n + workgroup_size - 1) / workgroup_size, 1, 1);
-        };
-
-        // 1. Front pass (hanatos or mallett): buf_a (rgb in) → buf_b (raw)
-        dispatch(&mut encoder, &front_pipe.pipeline, &bg_front, n_pixels);
-        // 1a. Highlight boost on raw, before optical scatter.
-        if let Some(hs) = highlight_state.as_ref() {
-            hs.encode_passes(&mut encoder);
+        ChainPass {
+            pipeline: pipe.pipeline,
+            bind_group,
         }
-        // 1a. Camera diffusion filter in-place on buf_b (raw), before
-        //     halation — mirrors the CPU filming order.
-        if let Some(ds) = diffusion_state.as_ref() {
-            ds.encode_passes(&mut encoder, &buf_b);
-        }
-        // 1b. Camera lens blur on raw, after camera diffusion and before halation.
-        if let Some(bs) = camera_lens_blur_state.as_ref() {
-            let wg_xy = (image.width.div_ceil(16), image.height.div_ceil(16));
-            bs.encode_passes(&mut encoder, wg_xy, &buf_b);
-        }
-        // 1b. Halation in-place on buf_b. Uses buf_a as blur scratch (the
-        //     input RGB image is no longer needed), buf_c / buf_d for the
-        //     scatter outputs and halation accumulator.
-        if let Some(hs) = halation_state.as_ref() {
-            let wg_xy = (image.width.div_ceil(16), image.height.div_ceil(16));
-            hs.encode_passes(&mut encoder, n_pixels, workgroup_size, wg_xy);
-        }
-        // 2. log10 in-place on buf_b: raw → log_raw (3 channels per thread).
-        let (log10_pipe, log10_bg, _keepalive) = &bg_log10;
-        dispatch(&mut encoder, &log10_pipe.pipeline, log10_bg, n_pixels);
-        // 3. Density curve (film, normalized): buf_b (log_raw) → buf_a (density_cmy)
-        dispatch(
-            &mut encoder,
-            &density_pipe.pipeline,
-            &bg_density_film,
-            n_pixels,
-        );
-        // 3b. DIR couplers (operates on buf_a, mutates buf_b → log_raw_corrected,
-        //     re-interps density curve back into buf_a).
-        if let Some(ds) = dir_state.as_ref() {
-            let wg_xy = (image.width.div_ceil(16), image.height.div_ceil(16));
-            ds.encode_passes(&mut encoder, n_pixels, workgroup_size, wg_xy);
-        }
-        // 3c. Grain (in-place on buf_a, optional post-blur via buf_b mid).
-        if let Some(gs) = grain_state.as_ref() {
-            let wg_xy = (image.width.div_ceil(16), image.height.div_ceil(16));
-            gs.encode_passes(&mut encoder, n_pixels, workgroup_size, wg_xy);
-        }
-        // 4 + 5. Printing: print_spectral (buf_a → buf_b) then the print
-        //     density curve (buf_b → buf_a). Skipped for scan_film — the
-        //     scan pass consumes the film density already in buf_a.
-        if !p.scan_film {
-            // 4. Print spectral: buf_a → buf_b (log_raw_print)
-            dispatch(&mut encoder, &print_pipe.pipeline, &bg_print, n_pixels);
-            if let (Some(l2l), Some(ds), Some(l2g)) = (
-                enlarger_log_to_linear_state.as_ref(),
-                enlarger_diffusion_state.as_ref(),
-                enlarger_linear_to_log_state.as_ref(),
-            ) {
-                l2l.encode_passes(&mut encoder, n_pixels);
-                ds.encode_passes(&mut encoder, &buf_b);
-                l2g.encode_passes(&mut encoder, n_pixels);
-            }
-            // 5. Density curve (print, raw curves): buf_b → buf_a (density_print)
-            dispatch(
-                &mut encoder,
-                &density_pipe.pipeline,
-                &bg_density_print,
-                n_pixels,
-            );
-        }
-        // 6. Scan spectral: buf_a → buf_b (final rgb, clamped, NOT sRGB-encoded)
-        dispatch(&mut encoder, &scan_pipe.pipeline, &bg_scan, n_pixels);
-        // 6b. Glare (in place on buf_b).
-        if let Some(gs) = glare_state.as_ref() {
-            let wg_xy = (image.width.div_ceil(16), image.height.div_ceil(16));
-            gs.encode_passes(&mut encoder, n_pixels, workgroup_size, wg_xy);
-        }
-        // 6c. Output gamut compression (in place on buf_b) — after glare,
-        //     before unsharp, mirroring the CPU scanning order.
-        if let Some(gs) = gamut_state.as_ref() {
-            gs.encode_passes(&mut encoder, n_pixels, workgroup_size);
-        }
-        // 6d. Scanner lens blur — after glare/gamut, before unsharp.
-        if let Some(bs) = scanner_lens_blur_state.as_ref() {
-            let wg_xy = (image.width.div_ceil(16), image.height.div_ceil(16));
-            bs.encode_passes(&mut encoder, wg_xy, &buf_b);
-        }
-        // 6d. Unsharp mask — last in-flight pass. Writes the final image
-        //     back to buf_b so the readback path below is unchanged.
-        if let Some(us) = unsharp_state.as_ref() {
-            let wg_xy = (image.width.div_ceil(16), image.height.div_ceil(16));
-            us.encode_passes(
-                &mut encoder,
-                n_pixels,
-                workgroup_size,
-                wg_xy,
-                &buf_b,
-                img_bytes as u64,
-            );
-        }
-        // 6e. Final clamp + optional sRGB encode. This mirrors
-        // Pipeline::apply_post_scan so the resident WGSL path can return
-        // display-ready pixels without a CPU full-frame post pass.
-        post_scan_state.encode_passes(&mut encoder, n_pixels);
+    }
 
-        // Zero-copy path: when buf_b is mappable, skip the blit and map it
-        // directly below. Otherwise stage it into the MAP_READ readback buffer.
-        if let Some(rb) = readback.as_ref() {
-            encoder.copy_buffer_to_buffer(&buf_b, 0, rb, 0, img_bytes as u64);
-        }
-        // Everything since function entry: CPU-side param prep, buffer
-        // creation/uploads, and command encoding.
-        let cpu_setup_ms = t_start.elapsed().as_secs_f32() * 1000.0;
-        self.queue.submit(Some(encoder.finish()));
+    fn storage_buffer(&self, label: &str, data: &[f32]) -> wgpu::Buffer {
+        self.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some(label),
+            contents: bytemuck::cast_slice(data),
+            usage: wgpu::BufferUsages::STORAGE,
+        })
+    }
 
-        // Single sync point at the end. Map buf_b directly on the zero-copy
-        // path, or the staging buffer otherwise.
-        let map_target = readback.as_ref().unwrap_or(&buf_b);
-        let out_f32 = self.read_back(&[map_target], errors_before)?.remove(0);
-        let gpu_wait_and_readback_ms = t_start.elapsed().as_secs_f32() * 1000.0 - cpu_setup_ms;
-        let out = ImageBuf::from_data(image.width, image.height, f32_to_scalars(out_f32));
-        tracing::debug!(
-            cpu_setup_ms = format!("{cpu_setup_ms:.1}"),
-            gpu_wait_and_readback_ms = format!("{gpu_wait_and_readback_ms:.1}"),
-            "film chain timings"
-        );
-        Ok(out)
+    fn uniform_buffer<T: bytemuck::Pod>(&self, label: &str, params: &T) -> wgpu::Buffer {
+        self.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some(label),
+            contents: bytemuck::bytes_of(params),
+            usage: wgpu::BufferUsages::UNIFORM,
+        })
     }
 
     /// Get-or-compile a pipeline by shader source + binding layout. Cached by
@@ -1830,6 +1495,79 @@ impl WgpuBackend {
 struct CachedPipelineRef {
     pipeline: wgpu::ComputePipeline,
     layout: wgpu::BindGroupLayout,
+}
+
+/// Invocations per workgroup of the per-pixel shaders in the film chain.
+#[cfg(feature = "wgpu-backend")]
+const WORKGROUP_SIZE: u32 = 1024;
+
+/// The ping-pong image buffers of the film chain (H*W*3 f32 values each).
+/// `readback` is `None` when `buf_b` can be mapped directly.
+#[cfg(feature = "wgpu-backend")]
+struct ChainImages {
+    width: u32,
+    height: u32,
+    buf_a: wgpu::Buffer,
+    buf_b: wgpu::Buffer,
+    readback: Option<wgpu::Buffer>,
+}
+
+#[cfg(feature = "wgpu-backend")]
+impl ChainImages {
+    fn n_pixels(&self) -> u32 {
+        self.width * self.height
+    }
+
+    fn size_bytes(&self) -> u64 {
+        self.buf_b.size()
+    }
+
+    /// Dispatch grid of the blur shaders, which use 16×16 workgroups.
+    fn blur_workgroups(&self) -> (u32, u32) {
+        (self.width.div_ceil(16), self.height.div_ceil(16))
+    }
+}
+
+/// One per-pixel compute pass of the film chain.
+#[cfg(feature = "wgpu-backend")]
+struct ChainPass {
+    pipeline: wgpu::ComputePipeline,
+    bind_group: wgpu::BindGroup,
+}
+
+#[cfg(feature = "wgpu-backend")]
+impl ChainPass {
+    fn encode(&self, encoder: &mut wgpu::CommandEncoder, n_pixels: u32) {
+        let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+            label: None,
+            timestamp_writes: None,
+        });
+        pass.set_pipeline(&self.pipeline);
+        pass.set_bind_group(0, &self.bind_group, &[]);
+        pass.dispatch_workgroups(n_pixels.div_ceil(WORKGROUP_SIZE), 1, 1);
+    }
+}
+
+#[cfg(feature = "wgpu-backend")]
+fn narrow_to_f32(values: &[f64]) -> Vec<f32> {
+    values.iter().map(|&v| v as f32).collect()
+}
+
+/// Flatten per-channel rows to f32. NaN becomes 0, because Metal compiles
+/// shaders without NaN support.
+#[cfg(feature = "wgpu-backend")]
+fn flatten_without_nan(rows: &[[f64; 3]]) -> Vec<f32> {
+    rows.iter()
+        .flatten()
+        .map(|&v| if v.is_nan() { 0.0 } else { v as f32 })
+        .collect()
+}
+
+/// Convert a row-major matrix to the std140 layout of a WGSL `mat3x3`: three
+/// columns, each padded to a vec4.
+#[cfg(feature = "wgpu-backend")]
+fn std140_columns(m: &[[f64; 3]; 3]) -> [[f32; 4]; 3] {
+    [0, 1, 2].map(|c| [m[0][c] as f32, m[1][c] as f32, m[2][c] as f32, 0.0])
 }
 
 #[cfg(feature = "wgpu-backend")]
