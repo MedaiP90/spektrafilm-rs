@@ -282,7 +282,7 @@ Inverso can use the CPU for the export. Thus this task does not stop the Inverso
 `WgpuBackend::new` opens its own GPU device. Inverso already has one.
 
 1. Add a function `WgpuBackend::from_device(device, queue)`.
-2. Make sure that the device of Inverso has the necessary limits. The shaders use a workgroup size of 1024, and the default limit is 256.
+2. Make sure that the device of Inverso has the necessary limits. The per-pixel shaders use up to 1024 invocations for each workgroup, and fewer if the device limit is lower (768 on DirectX 12). The default limit is 256.
 3. If a limit is too low, return an error. Do not stop the program.
 
 Do this task only if the CPU preview of Inverso is too slow.

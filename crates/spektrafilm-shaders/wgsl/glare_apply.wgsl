@@ -18,7 +18,10 @@ struct Params {
 @group(0) @binding(1) var<storage, read> glare_amount: array<f32>;
 @group(0) @binding(2) var<storage, read_write> image: array<f32>;
 
-@compute @workgroup_size(1024)
+// The backend lowers this value when the device allows fewer invocations.
+override WORKGROUP_SIZE: u32 = 1024u;
+
+@compute @workgroup_size(WORKGROUP_SIZE)
 fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     let idx = gid.x;
     if idx >= params.n_pixels { return; }

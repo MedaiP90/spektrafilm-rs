@@ -32,7 +32,10 @@ struct Params {
 @group(0) @binding(7) var<storage, read> cmf_z: array<f32>;             // [N_WL]
 @group(0) @binding(8) var<storage, read_write> output_rgb: array<f32>;  // [H*W*3]
 
-@compute @workgroup_size(1024)
+// The backend lowers this value when the device allows fewer invocations.
+override WORKGROUP_SIZE: u32 = 1024u;
+
+@compute @workgroup_size(WORKGROUP_SIZE)
 fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     let pixel_idx = gid.x;
     let total_pixels = params.width * params.height;

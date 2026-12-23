@@ -18,7 +18,10 @@ struct Params {
 @group(0) @binding(1) var<storage, read> rgb_in: array<f32>;        // [H*W*3]
 @group(0) @binding(2) var<storage, read_write> raw_out: array<f32>; // [H*W*3]
 
-@compute @workgroup_size(1024)
+// The backend lowers this value when the device allows fewer invocations.
+override WORKGROUP_SIZE: u32 = 1024u;
+
+@compute @workgroup_size(WORKGROUP_SIZE)
 fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     let pixel_idx = gid.x;
     if pixel_idx >= params.width * params.height {

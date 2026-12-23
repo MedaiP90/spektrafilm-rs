@@ -120,6 +120,8 @@ fn f32_to_scalars(v: Vec<f32>) -> Vec<spektrafilm_math::precision::Scalar> {
 pub struct WgpuBackend {
     device: wgpu::Device,
     queue: wgpu::Queue,
+    /// Invocations per workgroup of the per-pixel shaders on this device.
+    workgroup_size: u32,
     /// Cache compiled compute pipelines keyed by shader source pointer.
     /// `&'static str` is fine because all our shader sources come from `include_str!`.
     pipeline_cache: std::sync::Mutex<std::collections::HashMap<usize, CachedPipeline>>,
@@ -160,15 +162,18 @@ impl WgpuBackend {
         limits.max_compute_workgroups_per_dimension =
             adapter_limits.max_compute_workgroups_per_dimension;
         limits.max_bind_groups = adapter_limits.max_bind_groups.max(limits.max_bind_groups);
-        // Our per-pixel shaders use `@workgroup_size(1024)` so the
-        // dispatch grid stays under the 65535-per-dimension limit even
-        // for 30+ MP images. The default Limits cap workgroup
-        // invocations at 256, so we have to lift that here too.
+        // Our per-pixel shaders use large workgroups so the dispatch grid
+        // stays under the 65535-per-dimension limit even for 30+ MP images.
+        // The default Limits cap workgroup invocations at 256, so we have to
+        // lift that here too. DirectX 12 allows only 768 in wgpu.
         limits.max_compute_invocations_per_workgroup =
             adapter_limits.max_compute_invocations_per_workgroup;
         limits.max_compute_workgroup_size_x = adapter_limits.max_compute_workgroup_size_x;
         limits.max_compute_workgroup_size_y = adapter_limits.max_compute_workgroup_size_y;
         limits.max_compute_workgroup_size_z = adapter_limits.max_compute_workgroup_size_z;
+        let workgroup_size = MAX_WORKGROUP_SIZE
+            .min(limits.max_compute_invocations_per_workgroup)
+            .min(limits.max_compute_workgroup_size_x);
         // MAPPABLE_PRIMARY_BUFFERS lets the input/output STORAGE buffers also
         // be MAP_WRITE / MAP_READ, so they map directly for a zero-copy
         // upload/readback. On unified-memory GPUs this skips the slow
@@ -214,6 +219,7 @@ impl WgpuBackend {
         Some(Self {
             device,
             queue,
+            workgroup_size,
             pipeline_cache: std::sync::Mutex::new(std::collections::HashMap::new()),
             errors,
         })
@@ -315,6 +321,16 @@ impl WgpuBackend {
         }
     }
 
+    /// Values for the `override` declarations of a shader. The blur and reduce
+    /// shaders have a fixed workgroup size and no declaration.
+    fn shader_constants(&self, shader_source: &str) -> Vec<(&'static str, f64)> {
+        if shader_source.contains("override WORKGROUP_SIZE") {
+            vec![("WORKGROUP_SIZE", f64::from(self.workgroup_size))]
+        } else {
+            Vec::new()
+        }
+    }
+
     /// Get or compile + cache a pipeline keyed by shader source pointer.
     /// All shader sources come from `include_str!` so the pointer is stable.
     fn get_or_compile_pipeline<F>(
@@ -355,7 +371,10 @@ impl WgpuBackend {
                     layout: Some(&pipeline_layout),
                     module: &shader,
                     entry_point: Some("main"),
-                    compilation_options: Default::default(),
+                    compilation_options: wgpu::PipelineCompilationOptions {
+                        constants: &self.shader_constants(shader_source),
+                        ..Default::default()
+                    },
                     cache: None,
                 });
             cache.insert(
@@ -441,8 +460,7 @@ impl WgpuBackend {
         });
 
         // Dispatch
-        let workgroup_size = 1024u32;
-        let num_workgroups = (n_pixels + workgroup_size - 1) / workgroup_size;
+        let num_workgroups = n_pixels.div_ceil(self.workgroup_size);
 
         let mut encoder = self.device.create_command_encoder(&Default::default());
         {
@@ -975,11 +993,11 @@ impl WgpuBackend {
         self.front_pass(p, images).encode(encoder, n_pixels);
         if let Some(boost) = p.highlight_boost.as_ref() {
             build_highlight_boost_state(&self.device, boost, n_pixels, &images.buf_b, self)
-                .encode_passes(encoder);
+                .encode_passes(encoder, self.workgroup_size);
         }
         if let Some(plan) = p.diffusion.as_ref() {
             build_diffusion_state(&self.device, plan, width, height, &images.buf_b, self)
-                .encode_passes(encoder, &images.buf_b);
+                .encode_passes(encoder, self.workgroup_size, &images.buf_b);
         }
         self.encode_lens_blur(encoder, images, p.camera_lens_blur_px, "camera_lens");
         // Uses buf_a as blur scratch (the input RGB image is no longer
@@ -995,7 +1013,7 @@ impl WgpuBackend {
                 &images.buf_b,
                 self,
             )
-            .encode_passes(encoder, n_pixels, WORKGROUP_SIZE, images.blur_workgroups());
+            .encode_passes(encoder, n_pixels, self.workgroup_size, images.blur_workgroups());
         }
     }
 
@@ -1031,7 +1049,7 @@ impl WgpuBackend {
                 &images.buf_b,
                 self,
             )
-            .encode_passes(encoder, n_pixels, WORKGROUP_SIZE, images.blur_workgroups());
+            .encode_passes(encoder, n_pixels, self.workgroup_size, images.blur_workgroups());
         }
         // In place on buf_a. The optional post-blur uses buf_b as mid,
         // because log_raw_corrected is not needed after the DIR stage.
@@ -1045,7 +1063,7 @@ impl WgpuBackend {
                 &images.buf_b,
                 self,
             )
-            .encode_passes(encoder, n_pixels, WORKGROUP_SIZE, images.blur_workgroups());
+            .encode_passes(encoder, n_pixels, self.workgroup_size, images.blur_workgroups());
         }
     }
 
@@ -1064,11 +1082,11 @@ impl WgpuBackend {
         if let Some(plan) = p.enlarger_diffusion.as_ref() {
             let scale = p.print_exposure_scale as f32;
             build_log_to_linear_state(&self.device, n_pixels, scale, buf_b, self)
-                .encode_passes(encoder, n_pixels);
+                .encode_passes(encoder, n_pixels, self.workgroup_size);
             build_diffusion_state(&self.device, plan, images.width, images.height, buf_b, self)
-                .encode_passes(encoder, buf_b);
+                .encode_passes(encoder, self.workgroup_size, buf_b);
             build_linear_to_log_state(&self.device, n_pixels, buf_b, self)
-                .encode_passes(encoder, n_pixels);
+                .encode_passes(encoder, n_pixels, self.workgroup_size);
         }
         // Raw curves: the print path has no normalization.
         self.density_curve_pass(
@@ -1095,13 +1113,13 @@ impl WgpuBackend {
         // buf_a is free after the scan pass consumed the density.
         if let Some(glare) = p.glare.as_ref() {
             build_glare_state(&self.device, glare, width, height, buf_a, buf_b, self)
-                .encode_passes(encoder, n_pixels, WORKGROUP_SIZE, images.blur_workgroups());
+                .encode_passes(encoder, n_pixels, self.workgroup_size, images.blur_workgroups());
         }
         if let Some(gamut) = p.gamut.as_ref() {
             build_gamut_state(&self.device, gamut, buf_b, n_pixels, self).encode_passes(
                 encoder,
                 n_pixels,
-                WORKGROUP_SIZE,
+                self.workgroup_size,
             );
         }
         self.encode_lens_blur(encoder, images, p.scanner_lens_blur_px, "scanner_lens");
@@ -1110,7 +1128,7 @@ impl WgpuBackend {
                 .encode_passes(
                     encoder,
                     n_pixels,
-                    WORKGROUP_SIZE,
+                    self.workgroup_size,
                     images.blur_workgroups(),
                     buf_b,
                     images.size_bytes(),
@@ -1120,7 +1138,7 @@ impl WgpuBackend {
         // Pipeline::apply_post_scan so the resident WGSL path can return
         // display-ready pixels without a CPU full-frame post pass.
         build_post_scan_state(&self.device, n_pixels, p.output_cctf_encoding, buf_b, self)
-            .encode_passes(encoder, n_pixels);
+            .encode_passes(encoder, n_pixels, self.workgroup_size);
     }
 
     /// Lens blur in place on buf_b, with buf_a as blur mid. No-op without a
@@ -1399,6 +1417,7 @@ impl WgpuBackend {
         ChainPass {
             pipeline: pipe.pipeline,
             bind_group,
+            workgroup_size: self.workgroup_size,
         }
     }
 
@@ -1469,7 +1488,10 @@ impl WgpuBackend {
                     layout: Some(&pipeline_layout),
                     module: &shader,
                     entry_point: Some("main"),
-                    compilation_options: Default::default(),
+                    compilation_options: wgpu::PipelineCompilationOptions {
+                        constants: &self.shader_constants(shader_source),
+                        ..Default::default()
+                    },
                     cache: None,
                 });
             cache.insert(
@@ -1497,9 +1519,9 @@ struct CachedPipelineRef {
     layout: wgpu::BindGroupLayout,
 }
 
-/// Invocations per workgroup of the per-pixel shaders in the film chain.
+/// Largest number of invocations per workgroup of the per-pixel shaders.
 #[cfg(feature = "wgpu-backend")]
-const WORKGROUP_SIZE: u32 = 1024;
+const MAX_WORKGROUP_SIZE: u32 = 1024;
 
 /// The ping-pong image buffers of the film chain (H*W*3 f32 values each).
 /// `readback` is `None` when `buf_b` can be mapped directly.
@@ -1533,6 +1555,7 @@ impl ChainImages {
 struct ChainPass {
     pipeline: wgpu::ComputePipeline,
     bind_group: wgpu::BindGroup,
+    workgroup_size: u32,
 }
 
 #[cfg(feature = "wgpu-backend")]
@@ -1544,7 +1567,7 @@ impl ChainPass {
         });
         pass.set_pipeline(&self.pipeline);
         pass.set_bind_group(0, &self.bind_group, &[]);
-        pass.dispatch_workgroups(n_pixels.div_ceil(WORKGROUP_SIZE), 1, 1);
+        pass.dispatch_workgroups(n_pixels.div_ceil(self.workgroup_size), 1, 1);
     }
 }
 
@@ -2948,7 +2971,12 @@ fn build_diffusion_state(
 #[cfg(feature = "wgpu-backend")]
 impl DiffusionState {
     /// Encode the diffusion onto `buf_b` (in place: result copied back).
-    fn encode_passes(&self, encoder: &mut wgpu::CommandEncoder, buf_b: &wgpu::Buffer) {
+    fn encode_passes(
+        &self,
+        encoder: &mut wgpu::CommandEncoder,
+        workgroup_size: u32,
+        buf_b: &wgpu::Buffer,
+    ) {
         let grid = |g: &GridJob, enc: &mut wgpu::CommandEncoder| {
             let mut pass = enc.begin_compute_pass(&wgpu::ComputePassDescriptor {
                 label: Some("diff_grid"),
@@ -2986,7 +3014,7 @@ impl DiffusionState {
             });
             pass.set_pipeline(&job.pipeline.pipeline);
             pass.set_bind_group(0, &job.bg, &[]);
-            pass.dispatch_workgroups(n.div_ceil(1024), 1, 1);
+            pass.dispatch_workgroups(n.div_ceil(workgroup_size), 1, 1);
         };
 
         // Zero the accumulator (add_scaled_per_channel has no clear).
@@ -3328,7 +3356,7 @@ fn build_highlight_boost_state(
 
 #[cfg(feature = "wgpu-backend")]
 impl HighlightBoostState {
-    fn encode_passes(&self, encoder: &mut wgpu::CommandEncoder) {
+    fn encode_passes(&self, encoder: &mut wgpu::CommandEncoder, workgroup_size: u32) {
         for (job, blocks) in &self.reductions {
             let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
                 label: Some("highlight_reduce"),
@@ -3344,7 +3372,7 @@ impl HighlightBoostState {
         });
         pass.set_pipeline(&self.boost.pipeline.pipeline);
         pass.set_bind_group(0, &self.boost.bg, &[]);
-        pass.dispatch_workgroups(self.n_values.div_ceil(1024), 1, 1);
+        pass.dispatch_workgroups(self.n_values.div_ceil(workgroup_size), 1, 1);
     }
 }
 
@@ -3355,14 +3383,19 @@ struct InplaceUnaryState {
 
 #[cfg(feature = "wgpu-backend")]
 impl InplaceUnaryState {
-    fn encode_passes(&self, encoder: &mut wgpu::CommandEncoder, n_pixels: u32) {
+    fn encode_passes(
+        &self,
+        encoder: &mut wgpu::CommandEncoder,
+        n_pixels: u32,
+        workgroup_size: u32,
+    ) {
         let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
             label: Some("inplace_unary"),
             timestamp_writes: None,
         });
         pass.set_pipeline(&self.job.pipeline.pipeline);
         pass.set_bind_group(0, &self.job.bg, &[]);
-        pass.dispatch_workgroups(n_pixels.div_ceil(1024), 1, 1);
+        pass.dispatch_workgroups(n_pixels.div_ceil(workgroup_size), 1, 1);
     }
 }
 
@@ -5073,6 +5106,30 @@ mod tests {
             cpu.density_curve_interp(&image, &exposure, &curves, 1.0)
                 .data
         );
+    }
+
+    /// DirectX 12 allows only 768 invocations. The image has more pixels than
+    /// one workgroup, so a wrong dispatch count leaves pixels without a result.
+    #[test]
+    fn smaller_workgroups_give_the_same_result() {
+        let Some(mut backend) = WgpuBackend::new() else {
+            eprintln!("no GPU adapter available; skipping");
+            return;
+        };
+        let data = (0..100 * 70 * 3)
+            .map(|i| from_f32((i % 97) as f32 / 97.0))
+            .collect();
+        let image = ImageBuf::from_data(100, 70, data);
+        let (exposure, curves) = ([0.0, 0.5, 1.0], [[0.1; 3], [0.4; 3], [2.0; 3]]);
+        let expected = backend.density_curve_interp(&image, &exposure, &curves, 1.0);
+
+        backend.workgroup_size = 256;
+        backend.pipeline_cache.lock().unwrap().clear();
+        let errors_before = backend.begin_operation().unwrap();
+        let output = backend.density_curve_interp(&image, &exposure, &curves, 1.0);
+
+        assert!(backend.check_errors(errors_before).is_ok());
+        assert_eq!(output.data, expected.data);
     }
 
     #[test]

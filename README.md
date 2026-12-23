@@ -34,6 +34,7 @@ Python reference: [andreavolpato/spektrafilm](https://github.com/andreavolpato/s
 - **Read-only pipeline fields.** The `film`, `print`, and `params` fields of `Pipeline` are now methods. Use `Pipeline::with_params` to change the parameters.
 - **Command line errors.** The command line tool now stops with an error if it cannot build the pipeline. Before, it rendered with a simplified path and default parameters.
 - **wgpu 27.** The GPU backend and the GUI now use wgpu 27 (before, wgpu 24).
+- **GPU on DirectX 12.** The fast GPU render now works on Windows with DirectX 12. Before, the shaders used more invocations for each workgroup than wgpu permits there. Vulkan and Metal do not change.
 - **GPU failures.** After a GPU failure, the wgpu backend writes a warning and finishes the render on the CPU. Before, the render stopped with a panic.
 - **Data in the binary.** The new Cargo feature `embedded-data` of `spektrafilm-core` puts the profiles, the neutral filter database, and the default spectral table in the binary (about 12.5 MB). Use `EmbeddedSource` with `Pipeline::new_with_source`. The `arctic2026alpha02` method still needs the data folder. The profiles have the license CC BY-SA 4.0, so your application must show this license and the credit to Andrea Volpato.
 - **Profile list and output path.** `list_profiles` lists all films and papers. `ProfileInfo::output_path` tells if a film needs a print, and on which stock, or a direct scan.
