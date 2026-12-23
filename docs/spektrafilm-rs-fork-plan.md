@@ -54,14 +54,17 @@ The patch does not contain `Cargo.lock`, because Cargo updates that file automat
 ### F-01 Prepare the fork
 
 1. Fork the repository on GitHub.
-2. Make a branch with the name `inverso` from commit `9dd59b0`.
+2. Make a branch with the name `inverso` from `develop`. `develop` is commit `9dd59b0` plus documents, with no code change.
 3. Add the original repository as the remote `upstream`.
 4. In the root `Cargo.toml`, change the license to `GPL-3.0-only`. The present value `GPL-3.0` is an obsolete SPDX identifier. The license checks of Inverso accept only `GPL-3.0-only` and `GPL-3.0-or-later`.
 5. In the root `Cargo.toml`, set `rust-version = "1.88"`. The new `eframe` version in F-05 needs Rust 1.88.
 6. Copy `SPEKTRAFILM_LICENSE.txt` from the Python repository into `data/`. The profiles have the license CC BY-SA 4.0, not GPL-3.0.
-7. Add a "Fork changes" section to `README.md`. List each change of this plan.
+7. Edit the main `README.md` to show that this is a patched fork:
+   - Put a notice immediately below the title. It says that this repository is a patched fork, links to the original `turbasvin/spektrafilm-rs`, and gives the base commit.
+   - Add a "Fork changes" section. List each change of this plan when it is in the code.
+   - Keep the credits of the original project and of the Python project.
 
-**Done when:** `cargo metadata` runs with no error, and the two licenses are clear in the README.
+**Done when:** `cargo metadata` runs with no error, the two licenses are clear in the README, and the first lines of the README say that this is a patched fork.
 
 ### F-02 Remove OpenBLAS on Linux
 
@@ -174,7 +177,7 @@ The values come from `_apply_film_specifics` in the Python file `runtime/params_
    | `device.poll` (4 locations) | Change `wgpu::Maintain::Wait` to `wgpu::PollType::wait_indefinitely()`. The function now returns a `Result`. |
 
 3. In `crates/spektrafilm-gui/src/main.rs`, add the same two fields to `eframe::wgpu::DeviceDescriptor`.
-4. Handle the `Result` of `device.poll`. The test used `.expect("GPU device poll")`. For Inverso, a GPU failure must not stop the application. Return an error and let the caller use the CPU.
+4. Handle the `Result` of `device.poll`. The test used `.expect("GPU device poll")`. For Inverso, a GPU failure must not stop the application. **Decision:** write a warning and finish the render on the CPU. Also remove the `unwrap` calls on the results of the buffer mapping, because they can panic after the same failure.
 5. Run `cargo tree -d` and make sure that only one version of `wgpu` and `naga` is in the tree.
 
 The WGSL shaders needed no change in the test.
@@ -188,7 +191,7 @@ The WGSL shaders needed no change in the test.
 
 The parity scripts of upstream contain a path to the computer of its author. They do not run in CI.
 
-1. Make a small test image: 480 × 320 pixels, a gray ramp, and random color patches.
+1. Make a small test image: 64 × 48 pixels, a gray ramp, and random colors. **Decision:** a size of 480 × 320 adds approximately 110 MB to Git and tests nothing more, because each pixel is independent.
 2. Render it one time with Python for each film. Use these settings:
    - Input: linear sRGB. Output: linear sRGB, Display P3, and Adobe RGB.
    - Auto exposure off.
@@ -239,15 +242,14 @@ Do not make reference files for Tri-X, Double-X, and Kodak 2302. Their profiles 
 
 ### F-08 Add continuous integration
 
-Upstream has only a release workflow for Windows.
+Upstream has only a release workflow, for Windows and macOS.
 
 1. Add `ci.yml` with these jobs:
-   - `cargo fmt --all --check`
    - `cargo test --workspace` on Linux, Windows, and macOS
    - `cargo check` for the target `x86_64-apple-darwin`, because Inverso makes a universal macOS binary
 2. On Linux, install `mesa-vulkan-drivers`. This package gives a software GPU, and the GPU tests can run.
 3. Do not make Clippy warnings an error at first. `spektrafilm-core` alone has 219 warnings.
-4. Do not reformat the full code. A reformat makes later merges from upstream difficult.
+4. Do not reformat the full code. A reformat makes later merges from upstream difficult. **Decision:** do not add a `cargo fmt` job, because the present code fails that check.
 
 **Done when:** all jobs pass on the `inverso` branch.
 
@@ -255,8 +257,9 @@ Upstream has only a release workflow for Windows.
 
 1. Set the version to `0.1.2-inverso.1`.
 2. Write the changes in `CHANGELOG.md`.
-3. Make the tag `v0.1.2-inverso.1`.
-4. In Inverso, use this tag. Do not use a branch name, because a branch can change:
+3. In `release.yml`, exclude the tags `v*-inverso.*`. If not, the tag publishes a GitHub release with packages. **Decision:** publish only the tag.
+4. Make the tag `v0.1.2-inverso.1`.
+5. In Inverso, use this tag. Do not use a branch name, because a branch can change:
 
    ```toml
    spektrafilm-core = { git = "https://github.com/MedaiP90/spektrafilm-rs", tag = "v0.1.2-inverso.1" }
@@ -300,7 +303,8 @@ Do this task only if the CPU preview of Inverso is too slow.
    - `select_illuminant` in `stages/filming.rs`
    - the viewing light source of the GPU path in `pipeline.rs`
 3. Replace these functions with one function in `spectral.rs`. The patch does not do this step.
-4. Return an error for an unknown name. Never use a different light source silently. The patch does not do this step.
+4. Return an error for an unknown name. Never use a different light source silently. This includes `enlarger_filtered_illuminant_f64` in `enlarger.rs`. The patch does not do this step. **Decision:** `Pipeline::new`, `Pipeline::with_params`, and `Pipeline::new_with_spectral` all return a `Result`.
+5. In the command line tool, stop with an error if the pipeline cannot be built. Now it renders with a simplified path and default parameters. The patch does not do this step.
 
 **Done when:** a neutral gray input gives a neutral gray output for each color film on its default path.
 
@@ -313,7 +317,7 @@ Do this task only if the CPU preview of Inverso is too slow.
 3. In `gamut_compression.rs`, add an enum for the output color space. It selects the matrices. The table cache must use the color space as a part of its key.
 4. Keep the output linear for these spaces. The port encodes only with the sRGB curve. Set `output_cctf_encoding` to `false`, and let Inverso encode the image.
 5. In the GPU path, return `None` for these spaces. The CPU then does the work, because the GPU shader contains only the sRGB matrices.
-6. Return an error for an unknown output color space. The patch does not do this step.
+6. Return an error for an unknown output color space, in the same way as F-12. The patch does not do this step.
 
 **Possible improvement:** send the matrices to `gamut_compress.wgsl` as parameters. Then the GPU can also make these spaces.
 
