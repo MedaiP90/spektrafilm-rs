@@ -25,6 +25,8 @@ Python reference: [andreavolpato/spektrafilm](https://github.com/andreavolpato/s
 - **No OpenBLAS on Linux.** The Linux build no longer downloads and compiles OpenBLAS. The CPU path uses the same pure Rust loop as the Windows build. macOS still uses Accelerate.
 - **Provia and Velvia.** Fujifilm Provia 100F and Velvia 100 now use their own DIR coupler values, as in the Python reference. Before, they used the general slide film values.
 - **No glare on direct film scans.** Viewing glare now applies only to prints, as in the Python reference. Before, it made the deep shadows of film scans too bright.
+- **wgpu 27.** The GPU backend and the GUI now use wgpu 27 (before, wgpu 24).
+- **GPU failures.** After a GPU failure, the wgpu backend writes a warning and finishes the render on the CPU. Before, the render stopped with a panic.
 
 ## What it does
 

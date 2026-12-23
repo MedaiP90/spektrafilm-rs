@@ -70,6 +70,8 @@ fn main() -> eframe::Result<()> {
                             ..base_limits
                         },
                         memory_hints: eframe::wgpu::MemoryHints::default(),
+                        experimental_features: eframe::wgpu::ExperimentalFeatures::disabled(),
+                        trace: eframe::wgpu::Trace::Off,
                     }
                 }),
                 ..Default::default()

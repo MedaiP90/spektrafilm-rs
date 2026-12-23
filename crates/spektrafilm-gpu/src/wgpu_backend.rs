@@ -9,6 +9,32 @@ use spektrafilm_math::image::ImageBuf;
 #[cfg(feature = "wgpu-backend")]
 use crate::{ComputeBackend, Lut3D, cpu_backend};
 
+/// A GPU failure. The caller then does the same work on the CPU.
+#[cfg(feature = "wgpu-backend")]
+#[derive(Debug, thiserror::Error)]
+#[non_exhaustive]
+pub enum GpuError {
+    #[error("wgpu reported an error: {0}")]
+    Device(String),
+    #[error("failed to wait for the GPU")]
+    Poll(#[from] wgpu::PollError),
+    #[error("wgpu panicked while it waited for the GPU")]
+    PollPanic,
+    #[error("failed to map the readback buffer")]
+    Map(#[from] wgpu::BufferAsyncError),
+    #[error("wgpu dropped the readback callback")]
+    CallbackDropped(#[from] std::sync::mpsc::RecvError),
+}
+
+/// Errors that wgpu gives to callbacks and not to the function that failed.
+#[cfg(feature = "wgpu-backend")]
+#[derive(Default)]
+struct DeviceErrors {
+    /// shortcut: this list only grows, add a limit if failures become frequent.
+    messages: Vec<String>,
+    is_lost: bool,
+}
+
 /// Borrow a `&[Scalar]` as `&[f32]` for GPU upload.
 /// Zero-copy in f32 mode; allocates a converted Vec in f64 mode.
 #[cfg(all(feature = "wgpu-backend", not(feature = "precision-f64")))]
@@ -97,6 +123,7 @@ pub struct WgpuBackend {
     /// Cache compiled compute pipelines keyed by shader source pointer.
     /// `&'static str` is fine because all our shader sources come from `include_str!`.
     pipeline_cache: std::sync::Mutex<std::collections::HashMap<usize, CachedPipeline>>,
+    errors: std::sync::Arc<std::sync::Mutex<DeviceErrors>>,
 }
 
 #[cfg(feature = "wgpu-backend")]
@@ -117,7 +144,8 @@ impl WgpuBackend {
             power_preference: wgpu::PowerPreference::HighPerformance,
             compatible_surface: None,
             force_fallback_adapter: false,
-        }))?;
+        }))
+        .ok()?;
 
         // The default `Limits` cap storage buffer bindings at 128 MB,
         // which a 6-channel ≥ 14 MP image exceeds (image_bytes =
@@ -151,16 +179,31 @@ impl WgpuBackend {
         } else {
             wgpu::Features::empty()
         };
-        let (device, queue) = pollster::block_on(adapter.request_device(
-            &wgpu::DeviceDescriptor {
-                label: Some("spektrafilm"),
-                required_features: opt_feats,
-                required_limits: limits,
-                memory_hints: wgpu::MemoryHints::Performance,
-            },
-            None,
-        ))
+        let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
+            label: Some("spektrafilm"),
+            required_features: opt_feats,
+            required_limits: limits,
+            memory_hints: wgpu::MemoryHints::Performance,
+            experimental_features: wgpu::ExperimentalFeatures::disabled(),
+            trace: wgpu::Trace::Off,
+        }))
         .ok()?;
+
+        // Without these callbacks, wgpu panics on an error and does not report
+        // a lost device.
+        let errors = std::sync::Arc::new(std::sync::Mutex::new(DeviceErrors::default()));
+        let uncaptured = errors.clone();
+        device.on_uncaptured_error(std::sync::Arc::new(move |error: wgpu::Error| {
+            uncaptured.lock().unwrap().messages.push(error.to_string());
+        }));
+        let lost = errors.clone();
+        device.set_device_lost_callback(move |reason, message| {
+            let mut errors = lost.lock().unwrap();
+            errors.is_lost = true;
+            errors
+                .messages
+                .push(format!("device lost ({reason:?}): {message}"));
+        });
 
         tracing::info!(
             adapter = adapter_info.name,
@@ -172,7 +215,104 @@ impl WgpuBackend {
             device,
             queue,
             pipeline_cache: std::sync::Mutex::new(std::collections::HashMap::new()),
+            errors,
         })
+    }
+
+    /// Start a GPU operation. Give the returned error count to `check_errors`
+    /// and `read_back`.
+    fn begin_operation(&self) -> Result<usize, GpuError> {
+        let errors = self.errors.lock().unwrap();
+        if errors.is_lost {
+            return Err(GpuError::Device("the device is lost".into()));
+        }
+        Ok(errors.messages.len())
+    }
+
+    /// Return the first error that wgpu reported after `begin_operation`.
+    /// A parallel operation can also cause it. Then both operations go to the
+    /// CPU, which is slower but correct.
+    fn check_errors(&self, errors_before: usize) -> Result<(), GpuError> {
+        match self.errors.lock().unwrap().messages.get(errors_before) {
+            Some(message) => Err(GpuError::Device(message.clone())),
+            None => Ok(()),
+        }
+    }
+
+    /// Create a buffer and upload its contents. The wgpu function with the
+    /// same name maps the buffer, and that panics if wgpu could not create it.
+    fn create_buffer_init(&self, desc: &wgpu::util::BufferInitDescriptor<'_>) -> wgpu::Buffer {
+        let buffer = self.device.create_buffer(&wgpu::BufferDescriptor {
+            label: desc.label,
+            size: desc.contents.len() as u64,
+            usage: desc.usage | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        self.queue.write_buffer(&buffer, 0, desc.contents);
+        buffer
+    }
+
+    /// Wait until the GPU completes the submitted work.
+    fn wait_for_gpu(&self) -> Result<(), GpuError> {
+        // wgpu 27 panics here if the device is lost during the wait. It holds
+        // no lock at that point, so it is safe to continue after the panic.
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            self.device.poll(wgpu::PollType::wait_indefinitely())
+        }))
+        .map_err(|_| GpuError::PollPanic)??;
+        Ok(())
+    }
+
+    /// Map the buffers after a submit, wait one time, and copy their contents.
+    fn read_back(
+        &self,
+        buffers: &[&wgpu::Buffer],
+        errors_before: usize,
+    ) -> Result<Vec<Vec<f32>>, GpuError> {
+        self.check_errors(errors_before)?;
+        let (tx, rx) = std::sync::mpsc::channel();
+        for buffer in buffers {
+            let tx = tx.clone();
+            buffer.map_async(wgpu::MapMode::Read, .., move |result| {
+                // The receiver is gone only if this function returned early.
+                let _ = tx.send(result);
+            });
+        }
+        // Without this, `recv` would block if wgpu dropped a callback.
+        drop(tx);
+        self.wait_for_gpu()?;
+        for _ in buffers {
+            rx.recv()??;
+        }
+        self.check_errors(errors_before)?;
+
+        let contents = buffers
+            .iter()
+            .map(|buffer| {
+                let contents = bytemuck::cast_slice(&buffer.get_mapped_range(..)).to_vec();
+                buffer.unmap();
+                contents
+            })
+            .collect();
+        Ok(contents)
+    }
+
+    /// Write a warning if `result` is a failure. `None` tells the caller to
+    /// use the CPU.
+    fn ok_or_warn<T>(&self, operation: &str, result: Result<T, GpuError>) -> Option<T> {
+        match result {
+            Ok(value) => Some(value),
+            Err(error) => {
+                tracing::warn!(
+                    operation,
+                    error = &error as &dyn std::error::Error,
+                    "GPU operation failed, continuing on the CPU"
+                );
+                // The cache can hold a pipeline that wgpu failed to compile.
+                self.pipeline_cache.lock().unwrap().clear();
+                None
+            }
+        }
     }
 
     /// Get or compile + cache a pipeline keyed by shader source pointer.
@@ -239,7 +379,8 @@ impl WgpuBackend {
         bindings: &[GpuBuffer],
         n_pixels: u32,
         output_idx: usize,
-    ) -> Vec<f32> {
+    ) -> Result<Vec<f32>, GpuError> {
+        let errors_before = self.begin_operation()?;
         let t_start = std::time::Instant::now();
         let layout_entries: Vec<wgpu::BindGroupLayoutEntry> = bindings
             .iter()
@@ -267,13 +408,11 @@ impl WgpuBackend {
         let gpu_buffers: Vec<wgpu::Buffer> = bindings
             .iter()
             .map(|b| {
-                use wgpu::util::DeviceExt;
-                self.device
-                    .create_buffer_init(&wgpu::util::BufferInitDescriptor {
-                        label: Some("buffer"),
-                        contents: &b.data,
-                        usage: b.usage,
-                    })
+                self.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                    label: Some("buffer"),
+                    contents: &b.data,
+                    usage: b.usage,
+                })
             })
             .collect();
 
@@ -318,29 +457,17 @@ impl WgpuBackend {
         encoder.copy_buffer_to_buffer(&gpu_buffers[output_idx], 0, &readback, 0, output_size);
         self.queue.submit(Some(encoder.finish()));
 
-        // Read back
-        let slice = readback.slice(..);
-        let (tx, rx) = std::sync::mpsc::channel();
-        slice.map_async(wgpu::MapMode::Read, move |r| {
-            tx.send(r).unwrap();
-        });
-        self.device.poll(wgpu::Maintain::Wait);
-        rx.recv().unwrap().unwrap();
-
-        let data = slice.get_mapped_range();
-        let result: Vec<f32> = bytemuck::cast_slice(&data).to_vec();
-        drop(data);
-        readback.unmap();
+        let result = self.read_back(&[&readback], errors_before)?.remove(0);
         let _t_total = t_start.elapsed();
         let _ = t_compile;
-        result
+        Ok(result)
     }
 
     /// GPU separable Gaussian blur via two FIR passes (horizontal then vertical).
     /// Kernel weights are computed on CPU and uploaded as a storage buffer.
     /// Two ping-pong image buffers minimize allocations.
-    pub fn gaussian_blur_gpu(&self, img: &ImageBuf, sigma: f32) -> ImageBuf {
-        use wgpu::util::DeviceExt;
+    pub fn gaussian_blur_gpu(&self, img: &ImageBuf, sigma: f32) -> Result<ImageBuf, GpuError> {
+        let errors_before = self.begin_operation()?;
         let radius = fir_blur_radius(sigma);
         let kernel_size = (2 * radius + 1) as usize;
 
@@ -379,13 +506,11 @@ impl WgpuBackend {
         self.queue
             .write_buffer(&buf_in, 0, bytemuck::cast_slice(&input_f32));
 
-        let kernel_buf = self
-            .device
-            .create_buffer_init(&wgpu::util::BufferInitDescriptor {
-                label: Some("gaussian_kernel"),
-                contents: bytemuck::cast_slice(&kernel_f32),
-                usage: wgpu::BufferUsages::STORAGE,
-            });
+        let kernel_buf = self.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("gaussian_kernel"),
+            contents: bytemuck::cast_slice(&kernel_f32),
+            usage: wgpu::BufferUsages::STORAGE,
+        });
 
         #[repr(C)]
         #[derive(Copy, Clone, bytemuck::Pod, bytemuck::Zeroable)]
@@ -401,13 +526,11 @@ impl WgpuBackend {
             radius,
             _pad: 0,
         };
-        let params_buf = self
-            .device
-            .create_buffer_init(&wgpu::util::BufferInitDescriptor {
-                label: Some("gaussian_params"),
-                contents: bytemuck::bytes_of(&params),
-                usage: wgpu::BufferUsages::UNIFORM,
-            });
+        let params_buf = self.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("gaussian_params"),
+            contents: bytemuck::bytes_of(&params),
+            usage: wgpu::BufferUsages::UNIFORM,
+        });
 
         let layout = &[
             wgpu::BufferBindingType::Uniform,
@@ -500,19 +623,9 @@ impl WgpuBackend {
         encoder.copy_buffer_to_buffer(&buf_out, 0, &readback, 0, img_bytes as u64);
         self.queue.submit(Some(encoder.finish()));
 
-        let slice = readback.slice(..);
-        let (tx, rx) = std::sync::mpsc::channel();
-        slice.map_async(wgpu::MapMode::Read, move |r| {
-            tx.send(r).unwrap();
-        });
-        self.device.poll(wgpu::Maintain::Wait);
-        rx.recv().unwrap().unwrap();
-        let data = slice.get_mapped_range();
-        let out_f32: Vec<f32> = bytemuck::cast_slice(&data).to_vec();
-        drop(data);
-        readback.unmap();
+        let out_f32 = self.read_back(&[&readback], errors_before)?.remove(0);
 
-        ImageBuf::from_data(w, h, f32_to_scalars(out_f32))
+        Ok(ImageBuf::from_data(w, h, f32_to_scalars(out_f32)))
     }
 
     /// Blur `img` with every sigma in `sigmas`, all within a single command
@@ -521,9 +634,13 @@ impl WgpuBackend {
     ///
     /// Used by halation (multi-bounce blurs of the same source) and any
     /// caller that needs the same input at several radii.
-    pub fn gaussian_blur_multi_gpu(&self, img: &ImageBuf, sigmas: &[f32]) -> Vec<ImageBuf> {
-        use wgpu::util::DeviceExt;
+    pub fn gaussian_blur_multi_gpu(
+        &self,
+        img: &ImageBuf,
+        sigmas: &[f32],
+    ) -> Result<Vec<ImageBuf>, GpuError> {
         assert!(!sigmas.is_empty(), "gaussian_blur_multi_gpu: empty sigmas");
+        let errors_before = self.begin_operation()?;
 
         let w = img.width;
         let h = img.height;
@@ -608,13 +725,11 @@ impl WgpuBackend {
                 let sum: f64 = kernel.iter().sum();
                 let kernel_f32: Vec<f32> = kernel.into_iter().map(|v| (v / sum) as f32).collect();
 
-                let kernel_buf =
-                    self.device
-                        .create_buffer_init(&wgpu::util::BufferInitDescriptor {
-                            label: Some(&format!("blur_multi_kernel_{i}")),
-                            contents: bytemuck::cast_slice(&kernel_f32),
-                            usage: wgpu::BufferUsages::STORAGE,
-                        });
+                let kernel_buf = self.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                    label: Some(&format!("blur_multi_kernel_{i}")),
+                    contents: bytemuck::cast_slice(&kernel_f32),
+                    usage: wgpu::BufferUsages::STORAGE,
+                });
 
                 let params = Params {
                     width: w,
@@ -622,13 +737,11 @@ impl WgpuBackend {
                     radius,
                     _pad: 0,
                 };
-                let params_buf =
-                    self.device
-                        .create_buffer_init(&wgpu::util::BufferInitDescriptor {
-                            label: Some(&format!("blur_multi_params_{i}")),
-                            contents: bytemuck::bytes_of(&params),
-                            usage: wgpu::BufferUsages::UNIFORM,
-                        });
+                let params_buf = self.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                    label: Some(&format!("blur_multi_params_{i}")),
+                    contents: bytemuck::bytes_of(&params),
+                    usage: wgpu::BufferUsages::UNIFORM,
+                });
 
                 let bg_h = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
                     label: Some(&format!("bg_blur_multi_h_{i}")),
@@ -727,24 +840,12 @@ impl WgpuBackend {
         // valid for the encoded work.
         self.queue.submit(Some(encoder.finish()));
 
-        // Map every readback, then poll once.
-        for rb in &readbacks {
-            let slice = rb.slice(..);
-            slice.map_async(wgpu::MapMode::Read, |r| r.unwrap());
-        }
-        self.device.poll(wgpu::Maintain::Wait);
-
-        let mut out_imgs = Vec::with_capacity(sigmas.len());
-        for rb in &readbacks {
-            let slice = rb.slice(..);
-            let data = slice.get_mapped_range();
-            let chunk: Vec<f32> = bytemuck::cast_slice(&data).to_vec();
-            out_imgs.push(ImageBuf::from_data(w, h, f32_to_scalars(chunk)));
-            drop(data);
-            rb.unmap();
-        }
-
-        out_imgs
+        let readback_refs: Vec<_> = readbacks.iter().collect();
+        let blurred = self.read_back(&readback_refs, errors_before)?;
+        Ok(blurred
+            .into_iter()
+            .map(|data| ImageBuf::from_data(w, h, f32_to_scalars(data)))
+            .collect())
     }
 
     /// GPU-resident pipeline: runs the front pass (hanatos LUT lookup or
@@ -753,8 +854,8 @@ impl WgpuBackend {
     /// diffusion, scan spectral, glare, gamut compression, scanner lens blur,
     /// and unsharp as a single command buffer with ping-pong image storage.
     /// Only one upload at the start and one readback at the end.
-    pub fn run_film_chain(&self, p: &crate::FilmChainParams<'_>) -> ImageBuf {
-        use wgpu::util::DeviceExt;
+    pub fn run_film_chain(&self, p: &crate::FilmChainParams<'_>) -> Result<ImageBuf, GpuError> {
+        let errors_before = self.begin_operation()?;
         let t_start = std::time::Instant::now();
         // Pull all references into locals so the existing body below
         // doesn't need a rewrite — only the param sources change.
@@ -812,6 +913,8 @@ impl WgpuBackend {
                     | wgpu::BufferUsages::MAP_WRITE,
                 mapped_at_creation: true,
             });
+            // The map below panics if wgpu could not create the buffer.
+            self.check_errors(errors_before)?;
             buf.slice(..)
                 .get_mapped_range_mut()
                 .copy_from_slice(bytemuck::cast_slice(&input_f32));
@@ -844,20 +947,18 @@ impl WgpuBackend {
 
         // Static (LUT) buffers — uploaded once.
         let mk_storage = |label: &str, bytes: &[u8]| {
-            self.device
-                .create_buffer_init(&wgpu::util::BufferInitDescriptor {
-                    label: Some(label),
-                    contents: bytes,
-                    usage: wgpu::BufferUsages::STORAGE,
-                })
+            self.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                label: Some(label),
+                contents: bytes,
+                usage: wgpu::BufferUsages::STORAGE,
+            })
         };
         let mk_uniform = |label: &str, bytes: &[u8]| {
-            self.device
-                .create_buffer_init(&wgpu::util::BufferInitDescriptor {
-                    label: Some(label),
-                    contents: bytes,
-                    usage: wgpu::BufferUsages::UNIFORM,
-                })
+            self.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                label: Some(label),
+                contents: bytes,
+                usage: wgpu::BufferUsages::UNIFORM,
+            })
         };
 
         // ── Pre-compute every static GPU-side buffer ─────────────────────
@@ -1373,9 +1474,10 @@ impl WgpuBackend {
 
         // ── Highlight boost state ────────────────────────────────────────
         // Runs on raw film exposure immediately after the front pass.
-        let highlight_state = p.highlight_boost.as_ref().map(|hp| {
-            build_highlight_boost_state(&self.device, hp, n_pixels, &buf_b, self)
-        });
+        let highlight_state = p
+            .highlight_boost
+            .as_ref()
+            .map(|hp| build_highlight_boost_state(&self.device, hp, n_pixels, &buf_b, self));
 
         // ── Camera diffusion filter state ────────────────────────────────
         // Applied on the raw film exposure (buf_b) right after hanatos and
@@ -1640,30 +1742,15 @@ impl WgpuBackend {
         // Single sync point at the end. Map buf_b directly on the zero-copy
         // path, or the staging buffer otherwise.
         let map_target = readback.as_ref().unwrap_or(&buf_b);
-        let slice = map_target.slice(..);
-        let (tx, rx) = std::sync::mpsc::channel();
-        slice.map_async(wgpu::MapMode::Read, move |r| {
-            tx.send(r).unwrap();
-        });
-        self.device.poll(wgpu::Maintain::Wait);
-        rx.recv().unwrap().unwrap();
-        let gpu_wait_ms = t_start.elapsed().as_secs_f32() * 1000.0 - cpu_setup_ms;
-        let data = slice.get_mapped_range();
-        let out_f32: Vec<f32> = bytemuck::cast_slice(&data).to_vec();
-        drop(data);
-        map_target.unmap();
-
+        let out_f32 = self.read_back(&[map_target], errors_before)?.remove(0);
+        let gpu_wait_and_readback_ms = t_start.elapsed().as_secs_f32() * 1000.0 - cpu_setup_ms;
         let out = ImageBuf::from_data(image.width, image.height, f32_to_scalars(out_f32));
         tracing::debug!(
             cpu_setup_ms = format!("{cpu_setup_ms:.1}"),
-            gpu_wait_ms = format!("{gpu_wait_ms:.1}"),
-            readback_ms = format!(
-                "{:.1}",
-                t_start.elapsed().as_secs_f32() * 1000.0 - cpu_setup_ms - gpu_wait_ms
-            ),
+            gpu_wait_and_readback_ms = format!("{gpu_wait_and_readback_ms:.1}"),
             "film chain timings"
         );
-        out
+        Ok(out)
     }
 
     /// Get-or-compile a pipeline by shader source + binding layout. Cached by
@@ -1794,13 +1881,18 @@ impl ComputeBackend for WgpuBackend {
         }
         // For very small sigmas the FIR overhead dominates; CPU path is fine.
         // For practical halation/glare sigmas (1-40 pixels) the GPU is much faster.
-        self.gaussian_blur_gpu(img, sigma)
+        self.ok_or_warn("gaussian_blur", self.gaussian_blur_gpu(img, sigma))
+            .unwrap_or_else(|| cpu_backend::CpuBackend.gaussian_blur(img, sigma))
     }
     fn gaussian_blur_multi(&self, img: &ImageBuf, sigmas: &[f32]) -> Vec<ImageBuf> {
         if sigmas.is_empty() {
             return Vec::new();
         }
-        self.gaussian_blur_multi_gpu(img, sigmas)
+        self.ok_or_warn(
+            "gaussian_blur_multi",
+            self.gaussian_blur_multi_gpu(img, sigmas),
+        )
+        .unwrap_or_else(|| cpu_backend::CpuBackend.gaussian_blur_multi(img, sigmas))
     }
     fn table_lookup(&self, img: &ImageBuf, table_x: &[f32], table_y: &[[f32; 3]]) -> ImageBuf {
         cpu_backend::CpuBackend.table_lookup(img, table_x, table_y)
@@ -1833,6 +1925,7 @@ impl ComputeBackend for WgpuBackend {
             }
             out
         };
+        let cpu_xyz_to_rgb = xyz_to_rgb;
         let xyz_to_rgb = &combined;
         let n_wl = channel_density.len();
         let n_pixels = density_cmy.pixel_count() as u32;
@@ -1912,11 +2005,20 @@ impl ComputeBackend for WgpuBackend {
             8, // output buffer index
         );
 
-        ImageBuf::from_data(
-            density_cmy.width,
-            density_cmy.height,
-            f32_to_scalars(result),
-        )
+        match self.ok_or_warn("scan_spectral", result) {
+            Some(data) => {
+                ImageBuf::from_data(density_cmy.width, density_cmy.height, f32_to_scalars(data))
+            }
+            None => cpu_backend::CpuBackend.scan_spectral(
+                density_cmy,
+                channel_density,
+                base_density,
+                illuminant,
+                normalization,
+                cat,
+                cpu_xyz_to_rgb,
+            ),
+        }
     }
 
     fn print_spectral(
@@ -1979,11 +2081,20 @@ impl ComputeBackend for WgpuBackend {
             6, // output buffer index
         );
 
-        ImageBuf::from_data(
-            density_cmy.width,
-            density_cmy.height,
-            f32_to_scalars(result),
-        )
+        match self.ok_or_warn("print_spectral", result) {
+            Some(data) => {
+                ImageBuf::from_data(density_cmy.width, density_cmy.height, f32_to_scalars(data))
+            }
+            None => cpu_backend::CpuBackend.print_spectral(
+                density_cmy,
+                channel_density,
+                base_density,
+                illuminant,
+                sensitivity,
+                normalization_factor,
+                preflash,
+            ),
+        }
     }
 
     fn hanatos2025_rgb_to_raw(
@@ -2050,7 +2161,16 @@ impl ComputeBackend for WgpuBackend {
             3, // output buffer index
         );
 
-        ImageBuf::from_data(image.width, image.height, f32_to_scalars(result))
+        match self.ok_or_warn("hanatos2025_rgb_to_raw", result) {
+            Some(data) => ImageBuf::from_data(image.width, image.height, f32_to_scalars(data)),
+            None => cpu_backend::CpuBackend.hanatos2025_rgb_to_raw(
+                image,
+                tc_lut,
+                color_space,
+                ref_illuminant,
+                cat16,
+            ),
+        }
     }
 
     fn density_curve_interp(
@@ -2110,11 +2230,19 @@ impl ComputeBackend for WgpuBackend {
             4, // output buffer index
         );
 
-        ImageBuf::from_data(log_raw.width, log_raw.height, f32_to_scalars(result))
+        match self.ok_or_warn("density_curve_interp", result) {
+            Some(data) => ImageBuf::from_data(log_raw.width, log_raw.height, f32_to_scalars(data)),
+            None => cpu_backend::CpuBackend.density_curve_interp(
+                log_raw,
+                log_exposure,
+                density_curves,
+                gamma_factor,
+            ),
+        }
     }
 
     fn try_run_film_chain(&self, params: &crate::FilmChainParams<'_>) -> Option<ImageBuf> {
-        Some(self.run_film_chain(params))
+        self.ok_or_warn("film_chain", self.run_film_chain(params))
     }
 
     fn resident_chain_applies_post_scan(&self) -> bool {
@@ -2178,7 +2306,6 @@ fn build_halation_state(
     buf_b: &wgpu::Buffer,
     backend: &WgpuBackend,
 ) -> HalationState {
-    use wgpu::util::DeviceExt;
     let n_pixels = (width as usize) * (height as usize);
     let img_bytes = (n_pixels * 3 * 4) as u64;
 
@@ -2228,7 +2355,7 @@ fn build_halation_state(
             let sum: f64 = kernel.iter().sum();
             let kernel_f32: Vec<f32> = kernel.into_iter().map(|v| (v / sum) as f32).collect();
 
-            let kernel_buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            let kernel_buf = backend.create_buffer_init(&wgpu::util::BufferInitDescriptor {
                 label: Some(&format!("halation_blur_kernel_{label}")),
                 contents: bytemuck::cast_slice(&kernel_f32),
                 usage: wgpu::BufferUsages::STORAGE,
@@ -2247,7 +2374,7 @@ fn build_halation_state(
                 radius,
                 _pad: 0,
             };
-            let params_buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            let params_buf = backend.create_buffer_init(&wgpu::util::BufferInitDescriptor {
                 label: Some(&format!("halation_blur_params_{label}")),
                 contents: bytemuck::bytes_of(&params),
                 usage: wgpu::BufferUsages::UNIFORM,
@@ -2330,7 +2457,7 @@ fn build_halation_state(
         // vec4<f32>: per-channel tail weights, .w padding for 16-byte alignment
         tail_weight: [f32; 4],
     }
-    let scatter_mix_params = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+    let scatter_mix_params = backend.create_buffer_init(&wgpu::util::BufferInitDescriptor {
         label: Some("halation_scatter_mix_params"),
         contents: bytemuck::bytes_of(&ScatterMixParams {
             n_pixels: n_pixels as u32,
@@ -2419,7 +2546,7 @@ fn build_halation_state(
             &format!("bounce_{k}"),
         ));
 
-        let acc_params = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+        let acc_params = backend.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some(&format!("halation_acc_params_{k}")),
             contents: bytemuck::bytes_of(&AddScaledParams {
                 n_pixels: n_pixels as u32,
@@ -2475,7 +2602,7 @@ fn build_halation_state(
         _pad2: u32,
         scale: [f32; 4],
     }
-    let final_add_params = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+    let final_add_params = backend.create_buffer_init(&wgpu::util::BufferInitDescriptor {
         label: Some("halation_final_add_params"),
         contents: bytemuck::bytes_of(&AddScaledPerChannelParams {
             n_pixels: n_pixels as u32,
@@ -2542,7 +2669,7 @@ fn build_halation_state(
             1.0 / (1.0 + hp.halation_a_tot[2]),
             0.0,
         ];
-        let renorm_params = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+        let renorm_params = backend.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some("halation_renorm_params"),
             contents: bytemuck::bytes_of(&RenormParams {
                 n_pixels: n_pixels as u32,
@@ -2703,7 +2830,6 @@ fn build_diffusion_state(
     buf_b: &wgpu::Buffer,
     backend: &WgpuBackend,
 ) -> DiffusionState {
-    use wgpu::util::DeviceExt;
     let small_w = plan.small_w;
     let small_h = plan.small_h;
     let n_full = (width as usize) * (height as usize);
@@ -2762,7 +2888,7 @@ fn build_diffusion_state(
         include_str!("../../spektrafilm-shaders/wgsl/downsample_area.wgsl"),
         grid_layout,
     );
-    let down_params = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+    let down_params = backend.create_buffer_init(&wgpu::util::BufferInitDescriptor {
         label: Some("diff_down_params"),
         contents: bytemuck::bytes_of(&DownParams {
             in_w: width,
@@ -2857,12 +2983,12 @@ fn build_diffusion_state(
         }
         let ksum: f64 = kernel.iter().sum();
         let kernel_f32: Vec<f32> = kernel.into_iter().map(|v| (v / ksum) as f32).collect();
-        let kernel_buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+        let kernel_buf = backend.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some(&format!("diff_kernel_{i}")),
             contents: bytemuck::cast_slice(&kernel_f32),
             usage: wgpu::BufferUsages::STORAGE,
         });
-        let bp = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+        let bp = backend.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some(&format!("diff_blur_params_{i}")),
             contents: bytemuck::bytes_of(&BlurParams {
                 width: small_w,
@@ -2924,7 +3050,7 @@ fn build_diffusion_state(
         });
 
         // Accumulate small_out (per-channel coeff) → small_acc.
-        let ap = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+        let ap = backend.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some(&format!("diff_acc_params_{i}")),
             contents: bytemuck::bytes_of(&AddPcParams {
                 n_pixels: n_small as u32,
@@ -2965,7 +3091,7 @@ fn build_diffusion_state(
         include_str!("../../spektrafilm-shaders/wgsl/upsample_bilinear.wgsl"),
         grid_layout,
     );
-    let up_params = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+    let up_params = backend.create_buffer_init(&wgpu::util::BufferInitDescriptor {
         label: Some("diff_up_params"),
         contents: bytemuck::bytes_of(&UpParams {
             in_w: small_w,
@@ -3022,7 +3148,7 @@ fn build_diffusion_state(
         _pad: u32,
     }
     let mk_add = |label: &str, src: &wgpu::Buffer, scale: f32, clear: u32| -> DispatchJob {
-        let pb = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+        let pb = backend.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some(label),
             contents: bytemuck::bytes_of(&AddScaledParams {
                 n_pixels: n_full as u32,
@@ -3159,7 +3285,6 @@ fn build_simple_blur_state(
     label: &str,
     backend: &WgpuBackend,
 ) -> SimpleBlurState {
-    use wgpu::util::DeviceExt;
     let n_bytes = (width as u64) * (height as u64) * 3 * 4;
     let dst = device.create_buffer(&wgpu::BufferDescriptor {
         label: Some(&format!("{label}_blur_dst")),
@@ -3203,12 +3328,12 @@ fn build_simple_blur_state(
     }
     let ksum: f64 = kernel.iter().sum();
     let kernel_f32: Vec<f32> = kernel.into_iter().map(|v| (v / ksum) as f32).collect();
-    let kernel_buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+    let kernel_buf = backend.create_buffer_init(&wgpu::util::BufferInitDescriptor {
         label: Some(&format!("{label}_blur_kernel")),
         contents: bytemuck::cast_slice(&kernel_f32),
         usage: wgpu::BufferUsages::STORAGE,
     });
-    let params_buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+    let params_buf = backend.create_buffer_init(&wgpu::util::BufferInitDescriptor {
         label: Some(&format!("{label}_blur_params")),
         contents: bytemuck::bytes_of(&BlurParams {
             width,
@@ -3323,7 +3448,6 @@ fn build_highlight_boost_state(
     img: &wgpu::Buffer,
     backend: &WgpuBackend,
 ) -> HighlightBoostState {
-    use wgpu::util::DeviceExt;
     let n_values = n_pixels * 3;
     let mut counts = Vec::new();
     let mut values = n_values;
@@ -3376,7 +3500,7 @@ fn build_highlight_boost_state(
     let mut reductions = Vec::with_capacity(counts.len());
     for (i, &blocks) in counts.iter().enumerate() {
         let pass_values = if i == 0 { n_values } else { counts[i - 1] };
-        let params_buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+        let params_buf = backend.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some(&format!("highlight_reduce_params_{i}")),
             contents: bytemuck::bytes_of(&ReduceParams {
                 n_values: pass_values,
@@ -3422,7 +3546,7 @@ fn build_highlight_boost_state(
         boost_range: f32,
         protect_ev: f32,
     }
-    let boost_params = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+    let boost_params = backend.create_buffer_init(&wgpu::util::BufferInitDescriptor {
         label: Some("highlight_boost_params"),
         contents: bytemuck::bytes_of(&BoostParams {
             n_values,
@@ -3512,7 +3636,6 @@ fn build_log_to_linear_state(
     img: &wgpu::Buffer,
     backend: &WgpuBackend,
 ) -> InplaceUnaryState {
-    use wgpu::util::DeviceExt;
     #[repr(C)]
     #[derive(Copy, Clone, bytemuck::Pod, bytemuck::Zeroable)]
     struct Params {
@@ -3527,7 +3650,7 @@ fn build_log_to_linear_state(
             wgpu::BufferBindingType::Storage { read_only: false },
         ],
     );
-    let params_buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+    let params_buf = backend.create_buffer_init(&wgpu::util::BufferInitDescriptor {
         label: Some("print_log_to_linear_params"),
         contents: bytemuck::bytes_of(&Params {
             n_pixels,
@@ -3566,7 +3689,6 @@ fn build_linear_to_log_state(
     img: &wgpu::Buffer,
     backend: &WgpuBackend,
 ) -> InplaceUnaryState {
-    use wgpu::util::DeviceExt;
     #[repr(C)]
     #[derive(Copy, Clone, bytemuck::Pod, bytemuck::Zeroable)]
     struct Params {
@@ -3580,7 +3702,7 @@ fn build_linear_to_log_state(
             wgpu::BufferBindingType::Storage { read_only: false },
         ],
     );
-    let params_buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+    let params_buf = backend.create_buffer_init(&wgpu::util::BufferInitDescriptor {
         label: Some("print_linear_to_log_params"),
         contents: bytemuck::bytes_of(&Params {
             n_pixels,
@@ -3619,7 +3741,6 @@ fn build_post_scan_state(
     img: &wgpu::Buffer,
     backend: &WgpuBackend,
 ) -> InplaceUnaryState {
-    use wgpu::util::DeviceExt;
     #[repr(C)]
     #[derive(Copy, Clone, bytemuck::Pod, bytemuck::Zeroable)]
     struct Params {
@@ -3634,7 +3755,7 @@ fn build_post_scan_state(
             wgpu::BufferBindingType::Storage { read_only: false },
         ],
     );
-    let params_buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+    let params_buf = backend.create_buffer_init(&wgpu::util::BufferInitDescriptor {
         label: Some("post_scan_params"),
         contents: bytemuck::bytes_of(&Params {
             n_pixels,
@@ -3702,7 +3823,6 @@ fn build_dir_state(
     buf_b: &wgpu::Buffer,
     backend: &WgpuBackend,
 ) -> DirState {
-    use wgpu::util::DeviceExt;
     let n_pixels = (width as usize) * (height as usize);
     let img_bytes = (n_pixels * 3 * 4) as u64;
 
@@ -3758,7 +3878,7 @@ fn build_dir_state(
         m_row1: [m[1][0], m[1][1], m[1][2], 0.0],
         m_row2: [m[2][0], m[2][1], m[2][2], 0.0],
     };
-    let matmul_params_buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+    let matmul_params_buf = backend.create_buffer_init(&wgpu::util::BufferInitDescriptor {
         label: Some("dir_matmul_params"),
         contents: bytemuck::bytes_of(&matmul_params),
         usage: wgpu::BufferUsages::UNIFORM,
@@ -3836,7 +3956,7 @@ fn build_dir_state(
             let sum: f64 = kernel.iter().sum();
             let kernel_f32: Vec<f32> = kernel.into_iter().map(|v| (v / sum) as f32).collect();
 
-            let kernel_buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            let kernel_buf = backend.create_buffer_init(&wgpu::util::BufferInitDescriptor {
                 label: Some(&format!("dir_blur_kernel_{label}")),
                 contents: bytemuck::cast_slice(&kernel_f32),
                 usage: wgpu::BufferUsages::STORAGE,
@@ -3855,7 +3975,7 @@ fn build_dir_state(
                 radius,
                 _pad: 0,
             };
-            let params_buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            let params_buf = backend.create_buffer_init(&wgpu::util::BufferInitDescriptor {
                 label: Some(&format!("dir_blur_params_{label}")),
                 contents: bytemuck::bytes_of(&params),
                 usage: wgpu::BufferUsages::UNIFORM,
@@ -3948,7 +4068,7 @@ fn build_dir_state(
         _pad: u32,
     }
     let w = dp.diffusion_tail_weight;
-    let lerp_clear_params = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+    let lerp_clear_params = backend.create_buffer_init(&wgpu::util::BufferInitDescriptor {
         label: Some("dir_lerp_clear_params"),
         contents: bytemuck::bytes_of(&AddScaledParams {
             n_pixels: n_pixels as u32,
@@ -3985,7 +4105,7 @@ fn build_dir_state(
         bg: lerp_clear_bg,
     };
 
-    let lerp_acc_params = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+    let lerp_acc_params = backend.create_buffer_init(&wgpu::util::BufferInitDescriptor {
         label: Some("dir_lerp_acc_params"),
         contents: bytemuck::bytes_of(&AddScaledParams {
             n_pixels: n_pixels as u32,
@@ -4020,7 +4140,7 @@ fn build_dir_state(
     };
 
     // ── 4. Subtract: buf_b -= buf_mix ────────────────────────────────
-    let subtract_params = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+    let subtract_params = backend.create_buffer_init(&wgpu::util::BufferInitDescriptor {
         label: Some("dir_subtract_params"),
         contents: bytemuck::bytes_of(&AddScaledParams {
             n_pixels: n_pixels as u32,
@@ -4071,12 +4191,12 @@ fn build_dir_state(
         .iter()
         .flat_map(|r| r.iter().map(|&v| if v.is_nan() { 0.0 } else { v as f32 }))
         .collect();
-    let log_exp_buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+    let log_exp_buf = backend.create_buffer_init(&wgpu::util::BufferInitDescriptor {
         label: Some("dir_density_log_exp"),
         contents: bytemuck::cast_slice(&log_exp_f32),
         usage: wgpu::BufferUsages::STORAGE,
     });
-    let curves_buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+    let curves_buf = backend.create_buffer_init(&wgpu::util::BufferInitDescriptor {
         label: Some("dir_density_curves_0"),
         contents: bytemuck::cast_slice(&curves_f32),
         usage: wgpu::BufferUsages::STORAGE,
@@ -4099,7 +4219,7 @@ fn build_dir_state(
         gamma_inv: [(1.0 / dp.gamma_factor) as f32; 3],
         _pad: 0.0,
     };
-    let density_params_buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+    let density_params_buf = backend.create_buffer_init(&wgpu::util::BufferInitDescriptor {
         label: Some("dir_density_params"),
         contents: bytemuck::bytes_of(&density_params),
         usage: wgpu::BufferUsages::UNIFORM,
@@ -4233,7 +4353,6 @@ fn build_unsharp_state(
     buf_b: &wgpu::Buffer,
     backend: &WgpuBackend,
 ) -> UnsharpState {
-    use wgpu::util::DeviceExt;
     let n_pixels = (width as usize) * (height as usize);
     let img_bytes = (n_pixels * 3 * 4) as u64;
 
@@ -4281,7 +4400,7 @@ fn build_unsharp_state(
     let sum: f64 = kernel.iter().sum();
     let kernel_f32: Vec<f32> = kernel.into_iter().map(|v| (v / sum) as f32).collect();
 
-    let kernel_buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+    let kernel_buf = backend.create_buffer_init(&wgpu::util::BufferInitDescriptor {
         label: Some("unsharp_blur_kernel"),
         contents: bytemuck::cast_slice(&kernel_f32),
         usage: wgpu::BufferUsages::STORAGE,
@@ -4300,7 +4419,7 @@ fn build_unsharp_state(
         radius,
         _pad: 0,
     };
-    let params_buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+    let params_buf = backend.create_buffer_init(&wgpu::util::BufferInitDescriptor {
         label: Some("unsharp_blur_params"),
         contents: bytemuck::bytes_of(&params),
         usage: wgpu::BufferUsages::UNIFORM,
@@ -4382,7 +4501,7 @@ fn build_unsharp_state(
         _pad0: u32,
         _pad1: u32,
     }
-    let combine_params = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+    let combine_params = backend.create_buffer_init(&wgpu::util::BufferInitDescriptor {
         label: Some("unsharp_combine_params"),
         contents: bytemuck::bytes_of(&CombineParams {
             n_pixels: n_pixels as u32,
@@ -4517,7 +4636,6 @@ fn build_glare_state(
     buf_b: &wgpu::Buffer,
     backend: &WgpuBackend,
 ) -> GlareState {
-    use wgpu::util::DeviceExt;
     let n_pixels = (width as usize) * (height as usize);
     let img_bytes = (n_pixels * 3 * 4) as u64;
 
@@ -4546,7 +4664,7 @@ fn build_glare_state(
         mu: f32,
         sigma: f32,
     }
-    let gen_params = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+    let gen_params = backend.create_buffer_init(&wgpu::util::BufferInitDescriptor {
         label: Some("glare_gen_params"),
         contents: bytemuck::bytes_of(&GenParams {
             n_pixels: n_pixels as u32,
@@ -4606,7 +4724,7 @@ fn build_glare_state(
         let sum: f64 = kernel.iter().sum();
         let kernel_f32: Vec<f32> = kernel.into_iter().map(|v| (v / sum) as f32).collect();
 
-        let kernel_buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+        let kernel_buf = backend.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some("glare_blur_kernel"),
             contents: bytemuck::cast_slice(&kernel_f32),
             usage: wgpu::BufferUsages::STORAGE,
@@ -4625,7 +4743,7 @@ fn build_glare_state(
             radius,
             _pad: 0,
         };
-        let params_buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+        let params_buf = backend.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some("glare_blur_params"),
             contents: bytemuck::bytes_of(&params),
             usage: wgpu::BufferUsages::UNIFORM,
@@ -4702,7 +4820,7 @@ fn build_glare_state(
         _pad2: u32,
         offset: [f32; 4],
     }
-    let apply_params = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+    let apply_params = backend.create_buffer_init(&wgpu::util::BufferInitDescriptor {
         label: Some("glare_apply_params"),
         contents: bytemuck::bytes_of(&ApplyParams {
             n_pixels: n_pixels as u32,
@@ -4820,7 +4938,6 @@ fn build_gamut_state(
     n_pixels: u32,
     backend: &WgpuBackend,
 ) -> GamutState {
-    use wgpu::util::DeviceExt;
     let pipe = backend.cached_pipeline(
         include_str!("../../spektrafilm-shaders/wgsl/gamut_compress.wgsl"),
         &[
@@ -4844,7 +4961,7 @@ fn build_gamut_state(
         Some([t, l, p]) => [t, l, p, 1.0],
         None => [0.0, 1.0, 1.0, 0.0],
     };
-    let params_buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+    let params_buf = backend.create_buffer_init(&wgpu::util::BufferInitDescriptor {
         label: Some("gamut_params"),
         contents: bytemuck::bytes_of(&GamutParams {
             n_pixels,
@@ -4864,7 +4981,7 @@ fn build_gamut_state(
     } else {
         gp.cmax.iter().map(|&v| v as f32).collect()
     };
-    let cmax_buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+    let cmax_buf = backend.create_buffer_init(&wgpu::util::BufferInitDescriptor {
         label: Some("gamut_cmax"),
         contents: bytemuck::cast_slice(&cmax_f32),
         usage: wgpu::BufferUsages::STORAGE,
@@ -4941,7 +5058,6 @@ fn build_grain_state(
     buf_b: &wgpu::Buffer,
     backend: &WgpuBackend,
 ) -> GrainState {
-    use wgpu::util::DeviceExt;
     let n_pixels = (width as usize) * (height as usize);
 
     let grain_pipe = backend.cached_pipeline(
@@ -4983,7 +5099,7 @@ fn build_grain_state(
             0.0,
         ],
     };
-    let params_buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+    let params_buf = backend.create_buffer_init(&wgpu::util::BufferInitDescriptor {
         label: Some("grain_params"),
         contents: bytemuck::bytes_of(&params),
         usage: wgpu::BufferUsages::UNIFORM,
@@ -5039,7 +5155,7 @@ fn build_grain_state(
         let sum: f64 = kernel.iter().sum();
         let kernel_f32: Vec<f32> = kernel.into_iter().map(|v| (v / sum) as f32).collect();
 
-        let kernel_buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+        let kernel_buf = backend.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some("grain_blur_kernel"),
             contents: bytemuck::cast_slice(&kernel_f32),
             usage: wgpu::BufferUsages::STORAGE,
@@ -5058,7 +5174,7 @@ fn build_grain_state(
             radius,
             _pad: 0,
         };
-        let params_buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+        let params_buf = backend.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some("grain_blur_params"),
             contents: bytemuck::bytes_of(&params),
             usage: wgpu::BufferUsages::UNIFORM,
@@ -5183,4 +5299,75 @@ fn is_uniform(xs: &[f64]) -> bool {
         }
     }
     true
+}
+
+#[cfg(all(test, feature = "wgpu-backend"))]
+mod tests {
+    use super::*;
+    use spektrafilm_math::precision::from_f32;
+
+    fn test_image() -> ImageBuf {
+        let data = (0..16 * 16 * 3)
+            .map(|i| from_f32((i % 7) as f32 / 7.0))
+            .collect();
+        ImageBuf::from_data(16, 16, data)
+    }
+
+    fn assert_operations_match_cpu(backend: &WgpuBackend) {
+        let image = test_image();
+        let cpu = cpu_backend::CpuBackend;
+        let (exposure, curves) = ([0.0, 0.5, 1.0], [[0.0; 3], [0.4; 3], [2.0; 3]]);
+
+        assert_eq!(
+            backend.gaussian_blur(&image, 2.0).data,
+            cpu.gaussian_blur(&image, 2.0).data
+        );
+        let blurred = backend.gaussian_blur_multi(&image, &[1.0, 2.0]);
+        let expected = cpu.gaussian_blur_multi(&image, &[1.0, 2.0]);
+        assert_eq!(blurred.len(), expected.len());
+        for (blurred, expected) in blurred.iter().zip(&expected) {
+            assert_eq!(blurred.data, expected.data);
+        }
+        assert_eq!(
+            backend
+                .density_curve_interp(&image, &exposure, &curves, 1.0)
+                .data,
+            cpu.density_curve_interp(&image, &exposure, &curves, 1.0)
+                .data
+        );
+    }
+
+    #[test]
+    fn lost_device_falls_back_to_cpu() {
+        let Some(backend) = WgpuBackend::new() else {
+            eprintln!("no GPU adapter available; skipping");
+            return;
+        };
+        backend.device.destroy();
+
+        assert!(backend.gaussian_blur_gpu(&test_image(), 2.0).is_err());
+        assert_operations_match_cpu(&backend);
+    }
+
+    #[test]
+    fn uncaptured_error_fails_only_the_current_operation() {
+        let Some(backend) = WgpuBackend::new() else {
+            eprintln!("no GPU adapter available; skipping");
+            return;
+        };
+        let errors_before = backend.begin_operation().unwrap();
+        let too_large = backend.device.limits().max_buffer_size + 4;
+        let buffer = backend.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("too_large"),
+            size: too_large,
+            usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+
+        assert!(matches!(
+            backend.read_back(&[&buffer], errors_before),
+            Err(GpuError::Device(_))
+        ));
+        assert!(backend.gaussian_blur_gpu(&test_image(), 2.0).is_ok());
+    }
 }
