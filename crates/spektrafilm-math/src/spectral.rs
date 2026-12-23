@@ -1,4 +1,4 @@
-use crate::colorspace;
+use crate::colorspace::{self, ColorSpace};
 use crate::image::ImageBuf;
 use crate::lut;
 use byteorder::{LittleEndian, ReadBytesExt};
@@ -1051,55 +1051,6 @@ const D50_ILLUMINANT_XYZ_F64: [f64; 3] = [0.96419686124892201, 1.0, 0.8251225920
 const D55_ILLUMINANT_XYZ_F64: [f64; 3] = [0.9567908993343901, 1.0, 0.92136745658606822];
 const D65_ILLUMINANT_XYZ_F64: [f64; 3] = [0.95042966940215057, 1.0, 1.0888005470297513];
 
-/// Get the native white point XYZ for a named colorspace.
-/// Uses xy chromaticity → XYZ conversion to match Python colour-science exactly.
-pub fn colorspace_white_xyz(name: &str) -> [f32; 3] {
-    match name {
-        // sRGB: whitepoint xy = (0.3127, 0.329) per colour-science
-        "sRGB" => colorspace::xy_to_xyz(0.3127, 0.329),
-        // ProPhoto: whitepoint = D50 xy = (0.3457, 0.3585)
-        "ProPhoto RGB" => colorspace::xy_to_xyz(0.3457, 0.3585),
-        // Rec.2020: whitepoint = D65 xy = (0.3127, 0.329)
-        "Rec. 2020" | "Rec2020" | "ITU-R BT.2020" => colorspace::xy_to_xyz(0.3127, 0.329),
-        // ACES: whitepoint xy = (0.32168, 0.33767)
-        "ACES2065-1" => colorspace::xy_to_xyz(0.32168, 0.33767),
-        _ => colorspace::xy_to_xyz(0.3457, 0.3585), // ProPhoto default
-    }
-}
-
-/// f64 variant: native white point XYZ for a named colorspace.
-pub fn colorspace_white_xyz_f64(name: &str) -> [f64; 3] {
-    match name {
-        "sRGB" => colorspace::xy_to_xyz_f64(0.3127, 0.329),
-        "ProPhoto RGB" => colorspace::xy_to_xyz_f64(0.3457, 0.3585),
-        "Rec. 2020" | "Rec2020" | "ITU-R BT.2020" => colorspace::xy_to_xyz_f64(0.3127, 0.329),
-        "ACES2065-1" => colorspace::xy_to_xyz_f64(0.32168, 0.33767),
-        _ => colorspace::xy_to_xyz_f64(0.3457, 0.3585),
-    }
-}
-
-/// Get the RGB→XYZ matrix for a named colorspace.
-pub fn colorspace_to_xyz(name: &str) -> [[f32; 3]; 3] {
-    match name {
-        "sRGB" => colorspace::SRGB_TO_XYZ,
-        "ProPhoto RGB" => colorspace::PROPHOTO_TO_XYZ,
-        "Rec. 2020" | "Rec2020" | "ITU-R BT.2020" => colorspace::REC2020_TO_XYZ,
-        "ACES2065-1" => colorspace::ACES_TO_XYZ,
-        _ => colorspace::PROPHOTO_TO_XYZ,
-    }
-}
-
-/// f64 variant: RGB→XYZ matrix for a named colorspace.
-pub fn colorspace_to_xyz_f64(name: &str) -> [[f64; 3]; 3] {
-    match name {
-        "sRGB" => colorspace::SRGB_TO_XYZ_F64,
-        "ProPhoto RGB" => colorspace::PROPHOTO_TO_XYZ_F64,
-        "Rec. 2020" | "Rec2020" | "ITU-R BT.2020" => colorspace::REC2020_TO_XYZ_F64,
-        "ACES2065-1" => colorspace::ACES_TO_XYZ_F64,
-        _ => colorspace::PROPHOTO_TO_XYZ_F64,
-    }
-}
-
 /// Compute the reference illuminant's XYZ (for CAT02 target white).
 /// Uses f64 accumulation. Illuminant values are upcast from f32 source.
 /// For maximum precision, the illuminant constants should be stored at full
@@ -1197,12 +1148,12 @@ pub fn xyz_to_xy_f64(xyz: [f64; 3]) -> (f64, f64) {
 /// shader compute the equivalent of `_rgb_to_tc_b` with no string lookups,
 /// no per-pixel matrix construction, and no chromatic-adaptation arithmetic.
 pub fn build_rgb_to_adapted_xyz(
-    color_space: &str,
+    color_space: ColorSpace,
     ref_illuminant: &[f32],
     cat16: bool,
 ) -> [[f64; 3]; 3] {
-    let rgb_to_xyz = colorspace_to_xyz_f64(color_space);
-    let src_white = colorspace_white_xyz_f64(color_space);
+    let rgb_to_xyz = color_space.rgb_to_xyz();
+    let src_white = color_space.white_xyz();
     let dst_white = illuminant_xyz_f64(ref_illuminant);
     let adapt = if cat16 {
         colorspace::chromatic_adaptation_matrix_cat16_f64(src_white, dst_white)
@@ -1229,12 +1180,12 @@ pub fn build_rgb_to_adapted_xyz(
 ///   3. XYZ → xy → tc, b = sum(XYZ)
 pub fn rgb_to_tc_b(
     rgb: [crate::precision::Scalar; 3],
-    color_space: &str,
+    color_space: ColorSpace,
     ref_illuminant: &[f32],
     cat16: bool,
 ) -> ((f64, f64), f64) {
-    let rgb_to_xyz = colorspace_to_xyz_f64(color_space);
-    let src_white = colorspace_white_xyz_f64(color_space);
+    let rgb_to_xyz = color_space.rgb_to_xyz();
+    let src_white = color_space.white_xyz();
     let dst_white = illuminant_xyz_f64(ref_illuminant);
 
     // Step 1: RGB → XYZ (in colorspace's native white) — f64 throughout
@@ -1334,12 +1285,12 @@ pub fn hanatos2025_rgb_to_raw_with_matrix(
 pub fn hanatos2025_rgb_to_raw(
     image: &ImageBuf,
     tc_lut: &TcLut,
-    color_space: &str,
+    color_space: ColorSpace,
     ref_illuminant: &[f32],
     cat16: bool,
 ) -> ImageBuf {
-    let rgb_to_xyz = colorspace_to_xyz_f64(color_space);
-    let src_white = colorspace_white_xyz_f64(color_space);
+    let rgb_to_xyz = color_space.rgb_to_xyz();
+    let src_white = color_space.white_xyz();
     let dst_white = illuminant_xyz_f64(ref_illuminant);
     let adapt = if cat16 {
         colorspace::chromatic_adaptation_matrix_cat16_f64(src_white, dst_white)
@@ -1464,7 +1415,7 @@ mod tests {
         use crate::precision::from_f64;
         // 18% gray in sRGB with D55 ref should produce balanced tc near center
         let gray = [from_f64(0.184), from_f64(0.184), from_f64(0.184)];
-        let (tc, b) = rgb_to_tc_b(gray, "sRGB", &ILLUMINANT_D55, false);
+        let (tc, b) = rgb_to_tc_b(gray, ColorSpace::Srgb, &ILLUMINANT_D55, false);
         assert!(b > 0.0, "brightness should be positive: {b}");
         // tc should be near the D55 chromaticity mapped to tc space
         let d55_xy = illuminant_to_xy(&ILLUMINANT_D55);

@@ -365,7 +365,7 @@ pub fn midgray_raw_hanatos(
     let raw = spektrafilm_math::spectral::hanatos2025_rgb_to_raw(
         &img,
         tc_lut,
-        "sRGB",
+        spektrafilm_math::colorspace::ColorSpace::Srgb,
         ref_illuminant,
         use_cat16,
     );

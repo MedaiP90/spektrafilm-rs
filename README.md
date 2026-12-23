@@ -27,6 +27,10 @@ Python reference: [andreavolpato/spektrafilm](https://github.com/andreavolpato/s
 - **No glare on direct film scans.** Viewing glare now applies only to prints, as in the Python reference. Before, it made the deep shadows of film scans too bright.
 - **Tungsten and projector light sources.** Kodak Vision3 200T and 500T now use tungsten light for the exposure. Prints on Kodak 2383 and 2393 now use the cinema projector light for viewing. Before, the port used daylight, and the tungsten films had a strong blue cast.
 - **Unknown light sources.** An unknown light source name is now an error. `Pipeline::new` and `Pipeline::with_params` now return a `Result`, as `Pipeline::new_with_spectral` does.
+- **Display P3 and Adobe RGB output.** `io.output_color_space` now accepts `Display P3` and `Adobe RGB (1998)`, also with gamut compression. Set `io.output_cctf_encoding` to `false` for these spaces and encode the image yourself, because the pipeline has only the sRGB curve. With gamut compression on, the fast GPU path does not support these spaces, so the render is slower.
+- **Unknown color spaces.** An unknown input or output color space name is now an error. Before, the port used ProPhoto RGB for the input and the sRGB matrix for the output, and gave no message.
+- **ProPhoto RGB input.** The ProPhoto RGB input matrix now has the same values as the Python reference. The colors of ProPhoto RGB images change a little.
+- **Display P3 and Adobe RGB input.** `io.input_color_space` now accepts `Display P3` and `Adobe RGB (1998)`. The input must be linear.
 - **Read-only pipeline fields.** The `film`, `print`, and `params` fields of `Pipeline` are now methods. Use `Pipeline::with_params` to change the parameters.
 - **Command line errors.** The command line tool now stops with an error if it cannot build the pipeline. Before, it rendered with a simplified path and default parameters.
 - **wgpu 27.** The GPU backend and the GUI now use wgpu 27 (before, wgpu 24).

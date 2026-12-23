@@ -540,6 +540,9 @@ pub struct IoParams {
     pub input_cctf_decoding: bool,
     #[serde(default = "default_srgb")]
     pub output_color_space: String,
+    /// Encode the output with the sRGB curve. This is the only curve that the
+    /// pipeline has, and it is not correct for Adobe RGB. For `Display P3` and
+    /// `Adobe RGB (1998)`, the caller must set this to `false` and encode the image.
     #[serde(default = "default_true")]
     pub output_cctf_encoding: bool,
     #[serde(default)]

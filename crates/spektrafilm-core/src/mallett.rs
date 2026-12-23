@@ -21,6 +21,8 @@
 //! An alternative to the default `hanatos2025` spectral LUT path; selected by
 //! `settings.rgb_to_raw_method == "mallett2019"`.
 
+use spektrafilm_math::colorspace::ColorSpace;
+
 /// sRGB Mallett2019 reflectance basis functions, aligned to 380–780 nm step 5.
 /// Baked from `colour.recovery.MSDS_BASIS_FUNCTIONS_sRGB_MALLETT2019`.
 pub const MALLETT2019_BASIS: [[f64; 3]; 81] = [
@@ -513,19 +515,22 @@ const M_CS_ACES2065_1: [[f64; 3]; 3] = [
     ],
 ];
 
-/// Input colour space → linear sRGB (colour's `RGB_to_RGB` with CAT02). The
-/// space names and the ProPhoto default mirror `colorspace_to_xyz_f64`.
-pub fn input_cs_to_srgb(color_space: &str) -> [[f64; 3]; 3] {
+/// Input colour space → linear sRGB (colour's `RGB_to_RGB` with CAT02).
+pub fn input_cs_to_srgb(color_space: ColorSpace) -> [[f64; 3]; 3] {
     match color_space {
-        "sRGB" => M_CS_SRGB,
-        "Rec. 2020" | "Rec2020" | "ITU-R BT.2020" => M_CS_REC2020,
-        "ACES2065-1" => M_CS_ACES2065_1,
-        _ => M_CS_PROPHOTO,
+        ColorSpace::Srgb => M_CS_SRGB,
+        ColorSpace::ProPhotoRgb => M_CS_PROPHOTO,
+        ColorSpace::Rec2020 => M_CS_REC2020,
+        ColorSpace::Aces2065_1 => M_CS_ACES2065_1,
+        // These two have the sRGB white, so CAT02 is the identity.
+        ColorSpace::DisplayP3 | ColorSpace::AdobeRgb => {
+            matmul3(ColorSpace::Srgb.xyz_to_rgb(), color_space.rgb_to_xyz())
+        }
     }
 }
 
 /// Full per-pixel matrix `core · M_cs` mapping input-colour-space RGB to raw.
-pub fn film_matrix(core: &[[f64; 3]; 3], color_space: &str) -> [[f64; 3]; 3] {
+pub fn film_matrix(core: &[[f64; 3]; 3], color_space: ColorSpace) -> [[f64; 3]; 3] {
     matmul3(*core, input_cs_to_srgb(color_space))
 }
 
@@ -567,6 +572,57 @@ mod parity_tests {
             .collect()
     }
 
+    /// A white input must stay white in linear sRGB, for each input space.
+    #[test]
+    fn input_white_stays_white_in_linear_srgb() {
+        for color_space in [
+            ColorSpace::Srgb,
+            ColorSpace::DisplayP3,
+            ColorSpace::AdobeRgb,
+            ColorSpace::ProPhotoRgb,
+            ColorSpace::Rec2020,
+            ColorSpace::Aces2065_1,
+        ] {
+            let white = apply(&input_cs_to_srgb(color_space), [1.0; 3]);
+            for value in white {
+                // The stored matrices are rounded to 4 or 5 decimals.
+                assert!((value - 1.0).abs() < 1e-3, "{color_space:?}: {white:?}");
+            }
+        }
+    }
+
+    /// The stored conversion matrices come from Python. The matrices and white
+    /// points of the color spaces must give the same values.
+    #[test]
+    fn color_space_matrices_agree_with_python() {
+        use spektrafilm_math::colorspace::chromatic_adaptation_matrix_f64;
+
+        let srgb = ColorSpace::Srgb;
+        for color_space in [
+            srgb,
+            ColorSpace::ProPhotoRgb,
+            ColorSpace::Rec2020,
+            ColorSpace::Aces2065_1,
+        ] {
+            let adapt = chromatic_adaptation_matrix_f64(color_space.white_xyz(), srgb.white_xyz());
+            let calculated = matmul3(
+                srgb.xyz_to_rgb(),
+                matmul3(adapt, color_space.rgb_to_xyz()),
+            );
+            let python = input_cs_to_srgb(color_space);
+            for i in 0..3 {
+                for j in 0..3 {
+                    assert!(
+                        (calculated[i][j] - python[i][j]).abs() < 1e-12,
+                        "{color_space:?} [{i}][{j}]: {} vs {}",
+                        calculated[i][j],
+                        python[i][j]
+                    );
+                }
+            }
+        }
+    }
+
     /// Mallett2019 RGB→raw regression guard. Cross-checked against upstream
     /// `rgb_to_raw_mallett2019` (colour-science basis + `RGB_to_RGB`) on the
     /// kodak_portra_400 sensitivity with its D55 reference illuminant, for both
@@ -581,7 +637,7 @@ mod parity_tests {
         let illu = &spektrafilm_math::spectral::ILLUMINANT_D55_F64;
         let core = compute_core_matrix(&sens, illu);
 
-        let srgb = film_matrix(&core, "sRGB");
+        let srgb = film_matrix(&core, ColorSpace::Srgb);
         let srgb_cases: [([f64; 3], [f64; 3]); 4] = [
             (
                 [0.184, 0.184, 0.184],
@@ -612,7 +668,7 @@ mod parity_tests {
             }
         }
 
-        let pp = film_matrix(&core, "ProPhoto RGB");
+        let pp = film_matrix(&core, ColorSpace::ProPhotoRgb);
         let pp_cases: [([f64; 3], [f64; 3]); 4] = [
             (
                 [0.184, 0.184, 0.184],

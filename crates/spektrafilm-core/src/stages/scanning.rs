@@ -3,7 +3,7 @@
 /// Dispatches the spectral integration to the GPU backend when available.
 use rayon::prelude::*;
 use spektrafilm_gpu::ComputeBackend;
-use spektrafilm_math::colorspace;
+use spektrafilm_math::colorspace::{self, ColorSpace};
 use spektrafilm_math::image::ImageBuf;
 use spektrafilm_math::pchip3d::{pchip_interp, prepare_pchip_3d};
 use spektrafilm_math::precision::{Scalar, from_f64};
@@ -166,6 +166,7 @@ pub struct ScanInputs<'a> {
     /// Viewing light source of `profile`. It must have full f64 precision:
     /// f32 values cause a drift of ~5e-6 after the sum over 81 wavelengths.
     pub illuminant: &'a [f64],
+    pub output_color_space: ColorSpace,
 }
 
 /// Scan a developed film or print.
@@ -180,6 +181,7 @@ pub fn scan(
         color_ref,
         gamut,
         illuminant,
+        output_color_space,
     } = *inputs;
     // Python parity — channel_density / base_density are f64 in the JSON profile.
     let channel_density: Vec<[f64; 3]> = profile
@@ -237,9 +239,9 @@ pub fn scan(
     let vx = illu_xyz_runtime[0] / sum_xyz;
     let vy = illu_xyz_runtime[1] / sum_xyz;
     let viewing_white = [vx / vy, 1.0f64, (1.0 - vx - vy) / vy];
-    let output_white = spectral::colorspace_white_xyz_f64(&params.io.output_color_space);
-    let adapt = colorspace::chromatic_adaptation_matrix_f64(viewing_white, output_white);
-    let base_xyz_to_rgb = output_colorspace_from_xyz_f64(&params.io.output_color_space);
+    let adapt =
+        colorspace::chromatic_adaptation_matrix_f64(viewing_white, output_color_space.white_xyz());
+    let base_xyz_to_rgb = output_color_space.xyz_to_rgb();
 
     // Dispatch spectral integration to backend (GPU or CPU). The backend
     // applies the two matrices in sequence — we pass them separately.
@@ -380,7 +382,7 @@ pub fn scan(
     let zero = from_f64(0.0);
     let one = from_f64(1.0);
     if params.io.output_cctf_encoding {
-        let m = rgb_to_rgb_identity_matrix(&params.io.output_color_space);
+        let m = rgb_to_rgb_identity_matrix(output_color_space);
         rgb.data.par_chunks_exact_mut(3).for_each(|px| {
             let r = px[0] as f64;
             let g = px[1] as f64;
@@ -407,15 +409,9 @@ pub fn scan(
 /// (CAT02 collapses to identity when src/dst whites match), but the
 /// product of 4-decimal-rounded sRGB matrices isn't exactly the
 /// identity in f64.
-fn rgb_to_rgb_identity_matrix(name: &str) -> [[f64; 3]; 3] {
-    let xyz_to_rgb = output_colorspace_from_xyz_f64(name);
-    let rgb_to_xyz = match name {
-        "sRGB" => colorspace::SRGB_TO_XYZ_F64,
-        "ProPhoto RGB" => colorspace::PROPHOTO_TO_XYZ_F64,
-        "Rec. 2020" | "Rec2020" | "ITU-R BT.2020" => colorspace::REC2020_TO_XYZ_F64,
-        "ACES2065-1" => colorspace::ACES_TO_XYZ_F64,
-        _ => colorspace::SRGB_TO_XYZ_F64,
-    };
+fn rgb_to_rgb_identity_matrix(color_space: ColorSpace) -> [[f64; 3]; 3] {
+    let xyz_to_rgb = color_space.xyz_to_rgb();
+    let rgb_to_xyz = color_space.rgb_to_xyz();
     let mut m = [[0.0f64; 3]; 3];
     for i in 0..3 {
         for j in 0..3 {
@@ -433,14 +429,4 @@ pub fn process(
     backend: &dyn ComputeBackend,
 ) -> ImageBuf {
     scan(density_cmy, inputs, backend)
-}
-
-fn output_colorspace_from_xyz_f64(name: &str) -> [[f64; 3]; 3] {
-    match name {
-        "sRGB" => colorspace::XYZ_TO_SRGB_F64,
-        "ProPhoto RGB" => colorspace::XYZ_TO_PROPHOTO_F64,
-        "Rec. 2020" | "Rec2020" | "ITU-R BT.2020" => colorspace::XYZ_TO_REC2020_F64,
-        "ACES2065-1" => colorspace::XYZ_TO_ACES_F64,
-        _ => colorspace::XYZ_TO_SRGB_F64,
-    }
 }

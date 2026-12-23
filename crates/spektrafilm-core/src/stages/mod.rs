@@ -365,8 +365,18 @@ mod debug_tests {
         eprintln!("Input: {:?}", img.get(0, 0));
 
         let ref_illuminant = &spektrafilm_math::spectral::ILLUMINANT_D55;
-        let log_raw =
-            stages::filming::expose(&img, &film, &params, &backend, None, None, ref_illuminant, 1.0);
+        let log_raw = stages::filming::expose(
+            &img,
+            &stages::filming::ExposeInputs {
+                params: &params,
+                tc_lut: None,
+                mallett_core: None,
+                front_illuminant: ref_illuminant,
+                input_color_space: spektrafilm_math::colorspace::ColorSpace::Srgb,
+                exposure_correction: 1.0,
+            },
+            &backend,
+        );
         eprintln!("log_raw: {:?}", log_raw.get(0, 0));
 
         let density_cmy = stages::filming::develop(&log_raw, &film, &params, &backend);
@@ -384,6 +394,7 @@ mod debug_tests {
                 color_ref: &crate::color_reference::ColorReference::identity(),
                 gamut: &crate::gamut_compression::OutputGamutCompress::identity(),
                 illuminant: &spektrafilm_math::spectral::ILLUMINANT_D50_F64,
+                output_color_space: spektrafilm_math::colorspace::ColorSpace::Srgb,
             },
             &backend,
         );

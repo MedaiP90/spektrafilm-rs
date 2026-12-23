@@ -4,7 +4,7 @@
 /// 2D LUT lookup (spectra × sensitivity) → per-channel film raw exposure.
 use rayon::prelude::*;
 use spektrafilm_gpu::ComputeBackend;
-use spektrafilm_math::colorspace;
+use spektrafilm_math::colorspace::{ColorSpace, find_color_space};
 use spektrafilm_math::image::ImageBuf;
 use spektrafilm_math::precision::{from_f32, from_f64, to_f32};
 use spektrafilm_math::spectral::{self, TcLut};
@@ -272,24 +272,42 @@ fn apply_mallett_matrix(image: &ImageBuf, m: &[[f64; 3]; 3]) -> ImageBuf {
     out
 }
 
+/// What the film exposure needs, in addition to the image and the backend.
+#[derive(Clone, Copy)]
+pub struct ExposeInputs<'a> {
+    pub params: &'a RuntimeParams,
+    /// Table of the Hanatos2025 upsampler.
+    pub tc_lut: Option<&'a TcLut>,
+    /// Matrix of the Mallett2019 upsampler. It has priority over `tc_lut`.
+    pub mallett_core: Option<&'a [[f64; 3]; 3]>,
+    /// Light source of the Hanatos2025 upsampler.
+    pub front_illuminant: &'a [f32],
+    pub input_color_space: ColorSpace,
+    /// Exposure factor of the scanner correction for B&W and slide film. 1.0 is
+    /// no correction.
+    pub exposure_correction: f64,
+}
+
 /// Expose: convert RGB to film raw exposure.
 ///
 /// Dispatches on the configured upsampler: the Mallett2019 per-pixel matrix
 /// (when `mallett_core` is set), the full Hanatos2025 spectral path (when a
 /// TC LUT is provided), or a simplified RGB → log10 fallback.
-#[allow(clippy::too_many_arguments)]
 pub fn expose(
     image: &ImageBuf,
-    _film: &Profile,
-    params: &RuntimeParams,
+    inputs: &ExposeInputs<'_>,
     backend: &dyn ComputeBackend,
-    tc_lut: Option<&TcLut>,
-    mallett_core: Option<&[[f64; 3]; 3]>,
-    front_illuminant: &[f32],
-    bw_filming_correction: f64,
 ) -> ImageBuf {
+    let ExposeInputs {
+        params,
+        tc_lut,
+        mallett_core,
+        front_illuminant,
+        input_color_space,
+        exposure_correction,
+    } = *inputs;
     let pix_um = pixel_size_um(params.camera.film_format_mm, image.width, image.height);
-    let rgb_to_xyz = input_colorspace_to_xyz(&params.io.input_color_space);
+    let rgb_to_xyz = metering_matrix(input_color_space);
 
     // Auto-exposure
     let mut rgb = image.clone();
@@ -307,14 +325,14 @@ pub fn expose(
     let mut raw = if let Some(core) = mallett_core {
         // Mallett2019: per-pixel `raw = (core · M_cs) · rgb`, a single 3×3
         // matrix folding the input-colour-space → linear-sRGB conversion.
-        let m = crate::mallett::film_matrix(core, &params.io.input_color_space);
+        let m = crate::mallett::film_matrix(core, input_color_space);
         apply_mallett_matrix(&rgb, &m)
     } else if let Some(lut) = tc_lut {
         // Full Hanatos2025 spectral upsampling with CAT02 adaptation.
         backend.hanatos2025_rgb_to_raw(
             &rgb,
             lut,
-            &params.io.input_color_space,
+            input_color_space,
             front_illuminant,
             params.settings.use_cat16,
         )
@@ -389,8 +407,8 @@ pub fn expose(
 
     // B&W / slide scanner exposure correction (Python applies this last,
     // before the log10). No-op at factor 1.0.
-    if bw_filming_correction != 1.0 {
-        let f = from_f64(bw_filming_correction);
+    if exposure_correction != 1.0 {
+        let f = from_f64(exposure_correction);
         raw.data.par_iter_mut().for_each(|v| *v *= f);
     }
 
@@ -498,7 +516,8 @@ pub fn develop(
 ///
 /// # Errors
 ///
-/// Returns an error if the reference light source of `film` is unknown.
+/// Returns an error if the reference light source of `film` or the input color
+/// space is unknown.
 pub fn process(
     image: &ImageBuf,
     film: &Profile,
@@ -506,19 +525,21 @@ pub fn process(
     backend: &dyn ComputeBackend,
     tc_lut: Option<&TcLut>,
 ) -> Result<ImageBuf, String> {
-    let ref_illuminant = spectral::find_illuminant(&film.info.reference_illuminant)?.spd;
-    let log_raw = expose(image, film, params, backend, tc_lut, None, ref_illuminant, 1.0);
+    let inputs = ExposeInputs {
+        params,
+        tc_lut,
+        mallett_core: None,
+        front_illuminant: spectral::find_illuminant(&film.info.reference_illuminant)?.spd,
+        input_color_space: find_color_space(&params.io.input_color_space)?,
+        exposure_correction: 1.0,
+    };
+    let log_raw = expose(image, &inputs, backend);
     Ok(develop(&log_raw, film, params, backend))
 }
 
-pub fn input_colorspace_to_xyz(name: &str) -> [[f32; 3]; 3] {
-    match name {
-        "sRGB" => colorspace::SRGB_TO_XYZ,
-        "ProPhoto RGB" => colorspace::PROPHOTO_TO_XYZ,
-        "Rec. 2020" | "Rec2020" | "ITU-R BT.2020" => colorspace::REC2020_TO_XYZ,
-        "ACES2065-1" => colorspace::ACES_TO_XYZ,
-        _ => colorspace::PROPHOTO_TO_XYZ,
-    }
+/// The RGB → XYZ matrix of `color_space`, in the precision of the exposure meter.
+pub fn metering_matrix(color_space: ColorSpace) -> [[f32; 3]; 3] {
+    color_space.rgb_to_xyz().map(|row| row.map(|value| value as f32))
 }
 
 #[cfg(test)]
@@ -556,7 +577,7 @@ mod tests {
     #[test]
     fn autoexposure_methods_match_python_reference() {
         let img = synthetic_image();
-        let rgb_to_xyz = input_colorspace_to_xyz("sRGB");
+        let rgb_to_xyz = metering_matrix(ColorSpace::Srgb);
         let cases = [
             ("average", -1.427705567203),
             ("median", -1.308011314552),
@@ -580,7 +601,7 @@ mod tests {
     #[test]
     fn autoexposure_unknown_method_is_zero_ev() {
         let img = synthetic_image();
-        let rgb_to_xyz = input_colorspace_to_xyz("sRGB");
+        let rgb_to_xyz = metering_matrix(ColorSpace::Srgb);
         let ev = measure_autoexposure_ev(&img, &rgb_to_xyz, "bogus");
         assert_eq!(ev, 0.0);
     }

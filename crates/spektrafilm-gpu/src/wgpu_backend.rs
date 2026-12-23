@@ -1839,7 +1839,7 @@ impl ComputeBackend for WgpuBackend {
         &self,
         image: &ImageBuf,
         tc_lut: &spektrafilm_math::spectral::TcLut,
-        color_space: &str,
+        color_space: spektrafilm_math::colorspace::ColorSpace,
         ref_illuminant: &[f32],
         cat16: bool,
     ) -> ImageBuf {

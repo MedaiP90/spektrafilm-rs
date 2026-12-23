@@ -17,10 +17,12 @@ pub const SRGB_TO_XYZ_F64: [[f64; 3]; 3] = [
     [0.2126, 0.7152, 0.0722],
     [0.0193, 0.1192, 0.9505],
 ];
+// The 4-decimal ROMM RGB values, as in colour-science. Values with more
+// decimals from other sources do not agree with Python.
 pub const PROPHOTO_TO_XYZ_F64: [[f64; 3]; 3] = [
-    [0.7976749, 0.1351917, 0.0313534],
-    [0.2880402, 0.7118741, 0.0000857],
-    [0.0000000, 0.0000000, 0.8252100],
+    [0.7977, 0.1352, 0.0313],
+    [0.2880, 0.7119, 0.0001],
+    [0.0, 0.0, 0.8249],
 ];
 pub const REC2020_TO_XYZ_F64: [[f64; 3]; 3] = [
     [
@@ -338,10 +340,164 @@ fn mat3_mul3(a: &[[f32; 3]; 3], b: &[[f32; 3]; 3], out: &mut [[f32; 3]; 3]) {
     }
 }
 
+pub const DISPLAY_P3_TO_XYZ_F64: [[f64; 3]; 3] = [
+    [0.486570948648216, 0.2656676931690931, 0.1982172852343625],
+    [0.2289745640697487, 0.6917385218365064, 0.079286914093745],
+    [
+        -3.9720755169334855e-17,
+        0.04511338185890264,
+        1.0439443689009757,
+    ],
+];
+pub const XYZ_TO_DISPLAY_P3_F64: [[f64; 3]; 3] = [
+    [2.4934969119414263, -0.9313836179191245, -0.4027107844507171],
+    [
+        -0.8294889695615748,
+        1.7626640603183463,
+        0.023624685841943605,
+    ],
+    [
+        0.035845830243784474,
+        -0.07617238926804183,
+        0.9568845240076874,
+    ],
+];
+pub const ADOBE_RGB_TO_XYZ_F64: [[f64; 3]; 3] = [
+    [0.57667, 0.18556, 0.18823],
+    [0.29734, 0.62736, 0.07529],
+    [0.02703, 0.07069, 0.99134],
+];
+pub const XYZ_TO_ADOBE_RGB_F64: [[f64; 3]; 3] = [
+    [2.04159, -0.56501, -0.34473],
+    [-0.96924, 1.87597, 0.04156],
+    [0.01344, -0.11836, 1.01517],
+];
+
+/// An RGB color space that the pipeline can read and write.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ColorSpace {
+    Srgb,
+    DisplayP3,
+    AdobeRgb,
+    ProPhotoRgb,
+    Rec2020,
+    Aces2065_1,
+}
+
+/// Find a color space by its name in colour-science.
+///
+/// # Errors
+///
+/// Returns an error that contains `name` if the color space is unknown. A
+/// different color space would give wrong colors with no message.
+pub fn find_color_space(name: &str) -> Result<ColorSpace, String> {
+    match name {
+        "sRGB" => Ok(ColorSpace::Srgb),
+        "Display P3" => Ok(ColorSpace::DisplayP3),
+        "Adobe RGB (1998)" => Ok(ColorSpace::AdobeRgb),
+        "ProPhoto RGB" => Ok(ColorSpace::ProPhotoRgb),
+        "Rec. 2020" | "Rec2020" | "ITU-R BT.2020" => Ok(ColorSpace::Rec2020),
+        "ACES2065-1" => Ok(ColorSpace::Aces2065_1),
+        _ => Err(format!("unknown color space: {name:?}")),
+    }
+}
+
+impl ColorSpace {
+    /// Linear RGB → XYZ matrix, relative to the native white point.
+    pub fn rgb_to_xyz(self) -> [[f64; 3]; 3] {
+        match self {
+            Self::Srgb => SRGB_TO_XYZ_F64,
+            Self::DisplayP3 => DISPLAY_P3_TO_XYZ_F64,
+            Self::AdobeRgb => ADOBE_RGB_TO_XYZ_F64,
+            Self::ProPhotoRgb => PROPHOTO_TO_XYZ_F64,
+            Self::Rec2020 => REC2020_TO_XYZ_F64,
+            Self::Aces2065_1 => ACES_TO_XYZ_F64,
+        }
+    }
+
+    /// XYZ → linear RGB matrix. The stored matrices are rounded, so this is
+    /// not the exact inverse of `rgb_to_xyz`.
+    pub fn xyz_to_rgb(self) -> [[f64; 3]; 3] {
+        match self {
+            Self::Srgb => XYZ_TO_SRGB_F64,
+            Self::DisplayP3 => XYZ_TO_DISPLAY_P3_F64,
+            Self::AdobeRgb => XYZ_TO_ADOBE_RGB_F64,
+            Self::ProPhotoRgb => XYZ_TO_PROPHOTO_F64,
+            Self::Rec2020 => XYZ_TO_REC2020_F64,
+            Self::Aces2065_1 => XYZ_TO_ACES_F64,
+        }
+    }
+
+    /// Native white point as XYZ at Y=1, from the xy values of colour-science.
+    pub fn white_xyz(self) -> [f64; 3] {
+        match self {
+            Self::Srgb | Self::DisplayP3 | Self::AdobeRgb | Self::Rec2020 => {
+                xy_to_xyz_f64(0.3127, 0.329)
+            }
+            Self::ProPhotoRgb => xy_to_xyz_f64(0.3457, 0.3585),
+            Self::Aces2065_1 => xy_to_xyz_f64(0.32168, 0.33767),
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::precision::{from_f64, srgb_decode, srgb_encode};
+
+    const COLOR_SPACE_NAMES: [&str; 8] = [
+        "sRGB",
+        "Display P3",
+        "Adobe RGB (1998)",
+        "ProPhoto RGB",
+        "Rec. 2020",
+        "Rec2020",
+        "ITU-R BT.2020",
+        "ACES2065-1",
+    ];
+    /// The stored matrices are rounded: to 4 decimals for sRGB and ProPhoto RGB,
+    /// and to 5 decimals for Adobe RGB. So their products are not exact. The
+    /// largest error is 2.7e-4, for the white of ProPhoto RGB.
+    const ROUNDED_MATRIX_TOLERANCE: f64 = 5e-4;
+
+    #[test]
+    fn unknown_color_space_gives_an_error_with_the_name() {
+        let error = find_color_space("candle").unwrap_err();
+        assert!(error.contains("candle"), "{error}");
+    }
+
+    #[test]
+    fn matrix_times_its_inverse_is_near_identity() {
+        for name in COLOR_SPACE_NAMES {
+            let space = find_color_space(name).unwrap();
+            let (xyz_to_rgb, rgb_to_xyz) = (space.xyz_to_rgb(), space.rgb_to_xyz());
+            for i in 0..3 {
+                for j in 0..3 {
+                    let product: f64 = (0..3).map(|k| xyz_to_rgb[i][k] * rgb_to_xyz[k][j]).sum();
+                    let expected = if i == j { 1.0 } else { 0.0 };
+                    assert!(
+                        (product - expected).abs() < ROUNDED_MATRIX_TOLERANCE,
+                        "{name} [{i}][{j}]: {product}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn white_point_gives_equal_rgb_values() {
+        for name in COLOR_SPACE_NAMES {
+            let space = find_color_space(name).unwrap();
+            let white = space.white_xyz();
+            for row in space.xyz_to_rgb() {
+                let value: f64 = (0..3).map(|k| row[k] * white[k]).sum();
+                assert!(
+                    (value - 1.0).abs() < ROUNDED_MATRIX_TOLERANCE,
+                    "{name}: {value}"
+                );
+            }
+        }
+    }
 
     /// CAT16 adaptation matches colour-science's
     /// `matrix_chromatic_adaptation_VonKries(transform="CAT16")` for the

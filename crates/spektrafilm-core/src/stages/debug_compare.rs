@@ -3,6 +3,7 @@
 mod tests {
     use crate::profile;
     use crate::spectral_service;
+    use spektrafilm_math::colorspace::{self, ColorSpace};
     use spektrafilm_math::spectral;
     use std::path::Path;
 
@@ -30,7 +31,7 @@ mod tests {
         let ref_illuminant = &spectral::ILLUMINANT_D55;
 
         // Step 1: RGB → tc, b (with CAT02) — trace internals
-        let rgb_to_xyz = spectral::colorspace_to_xyz("sRGB");
+        let rgb_to_xyz = colorspace::SRGB_TO_XYZ;
         let xyz_native = spektrafilm_math::colorspace::mat3_mul(&rgb_to_xyz, gray_f32);
         eprintln!(
             "xyz_native: [{:.6}, {:.6}, {:.6}]",
@@ -38,7 +39,8 @@ mod tests {
         );
         eprintln!("Python xyz_native: [0.174892, 0.184000, 0.200376]");
 
-        let src_white = spectral::colorspace_white_xyz("sRGB");
+        let (white_x, white_y) = colorspace::SRGB_WHITE_XY;
+        let src_white = colorspace::xy_to_xyz(white_x, white_y);
         let dst_white = spectral::illuminant_xyz(ref_illuminant);
         eprintln!(
             "src_white (sRGB): [{:.6}, {:.6}, {:.6}]",
@@ -58,7 +60,7 @@ mod tests {
         );
         eprintln!("Python:   [1.025851130, 0.017941305, -0.033218342]");
 
-        let (tc, b) = spectral::rgb_to_tc_b(gray, "sRGB", ref_illuminant, false);
+        let (tc, b) = spectral::rgb_to_tc_b(gray, ColorSpace::Srgb, ref_illuminant, false);
         eprintln!("Rust tc: [{:.12}, {:.12}]", tc.0, tc.1);
         eprintln!("Rust b: {:.12}", b);
         eprintln!("Python tc: [0.445625560000, 0.520476270000]");
@@ -169,7 +171,7 @@ mod tests {
             let raw_im = spektrafilm_math::spectral::hanatos2025_rgb_to_raw(
                 &img,
                 &tc_lut_unnorm,
-                "sRGB",
+                ColorSpace::Srgb,
                 ref_illuminant,
                 false,
             );
@@ -233,7 +235,7 @@ mod tests {
         let spectra_lut = spectral_service::load_spectra_lut(&dir).unwrap();
         let tc_lut = spectral_service::compute_tc_lut(&spectra_lut, &sensitivity);
         let _params = RuntimeParams::default();
-        let rgb_to_adapted = build_rgb_to_adapted_xyz("sRGB", &ILLUMINANT_D55, false);
+        let rgb_to_adapted = build_rgb_to_adapted_xyz(ColorSpace::Srgb, &ILLUMINANT_D55, false);
 
         // Single-pixel midgray for direct comparison
         let gray = from_f64(0.184);
@@ -253,7 +255,13 @@ mod tests {
 
         if let Some(gpu) = spektrafilm_gpu::wgpu_backend::WgpuBackend::new() {
             use spektrafilm_gpu::ComputeBackend;
-            let gpu_out = gpu.hanatos2025_rgb_to_raw(&img, &tc_lut, "sRGB", &ILLUMINANT_D55, false);
+            let gpu_out = gpu.hanatos2025_rgb_to_raw(
+                &img,
+                &tc_lut,
+                ColorSpace::Srgb,
+                &ILLUMINANT_D55,
+                false,
+            );
             eprintln!(
                 "GPU raw: [{:.16}, {:.16}, {:.16}]",
                 gpu_out.get(0, 0)[0] as f64,
@@ -351,13 +359,15 @@ mod tests {
         let img = ImageBuf::from_data(1, 1, vec![from_f64(0.184); 3]);
         let log_raw = crate::stages::filming::expose(
             &img,
-            pipeline.film(),
-            pipeline.params(),
+            &crate::stages::filming::ExposeInputs {
+                params: pipeline.params(),
+                tc_lut: pipeline.tc_lut(),
+                mallett_core: None,
+                front_illuminant: &spectral::ILLUMINANT_D55,
+                input_color_space: ColorSpace::Srgb,
+                exposure_correction: 1.0,
+            },
             &backend,
-            pipeline.tc_lut(),
-            None,
-            &spectral::ILLUMINANT_D55,
-            1.0,
         );
         check(
             "log_e_film",
