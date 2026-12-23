@@ -58,6 +58,26 @@ fn apply_film_specific_params(film: &Profile, params: &mut RuntimeParams) {
         params.film_render.dir_couplers.gamma_interlayer_r_to_gb = [0.12, 0.06];
         params.film_render.dir_couplers.gamma_interlayer_g_to_rb = [0.08, 0.06];
         params.film_render.dir_couplers.gamma_interlayer_b_to_rg = [0.06, 0.06];
+
+        // The Python reference sets different coupler values for these two
+        // films in `_apply_film_specifics`. All other slide films keep the
+        // general values above.
+        let dir = &mut params.film_render.dir_couplers;
+        match film.info.stock.as_deref() {
+            Some("fujifilm_velvia_100") => {
+                dir.gamma_samelayer_rgb = [0.108, 0.072, 0.054];
+                dir.gamma_interlayer_r_to_gb = [0.108, 0.054];
+                dir.gamma_interlayer_g_to_rb = [0.072, 0.054];
+                dir.gamma_interlayer_b_to_rg = [0.054, 0.054];
+            }
+            Some("fujifilm_provia_100f") => {
+                dir.gamma_samelayer_rgb = [0.156, 0.104, 0.078];
+                dir.gamma_interlayer_r_to_gb = [0.156, 0.078];
+                dir.gamma_interlayer_g_to_rb = [0.104, 0.078];
+                dir.gamma_interlayer_b_to_rg = [0.078, 0.078];
+            }
+            _ => {}
+        }
     } else if film.is_negative() {
         params.film_render.dir_couplers.gamma_samelayer_rgb = [0.336, 0.319, 0.273];
         params.film_render.dir_couplers.gamma_interlayer_r_to_gb = [0.353, 0.302];
@@ -1201,5 +1221,60 @@ fn select_illuminant_f64(name: &str) -> &'static [f64] {
         "D55" => &spectral::ILLUMINANT_D55_F64,
         "D65" => &spectral::ILLUMINANT_D65_F64,
         _ => &spectral::ILLUMINANT_D55_F64,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::profile::load_profile_by_name;
+
+    type CouplerGammas = ([f64; 3], [f64; 2], [f64; 2], [f64; 2]);
+
+    /// Coupler values of each slide film: same layer, R to GB, G to RB, B to RG.
+    /// The values come from `_apply_film_specifics` in the Python reference.
+    const GENERAL_SLIDE: CouplerGammas =
+        ([0.12, 0.08, 0.06], [0.12, 0.06], [0.08, 0.06], [0.06, 0.06]);
+    const SLIDE_FILMS: [(&str, CouplerGammas); 4] = [
+        (
+            "fujifilm_provia_100f",
+            (
+                [0.156, 0.104, 0.078],
+                [0.156, 0.078],
+                [0.104, 0.078],
+                [0.078, 0.078],
+            ),
+        ),
+        (
+            "fujifilm_velvia_100",
+            (
+                [0.108, 0.072, 0.054],
+                [0.108, 0.054],
+                [0.072, 0.054],
+                [0.054, 0.054],
+            ),
+        ),
+        ("kodak_ektachrome_100", GENERAL_SLIDE),
+        ("kodak_kodachrome_64", GENERAL_SLIDE),
+    ];
+
+    #[test]
+    fn slide_films_use_python_coupler_values() {
+        let data_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../data");
+        for (stock, expected) in SLIDE_FILMS {
+            let film = load_profile_by_name(&data_dir, stock).unwrap();
+            let mut params = RuntimeParams::default();
+
+            apply_film_specific_params(&film, &mut params);
+
+            let dir = &params.film_render.dir_couplers;
+            let actual = (
+                dir.gamma_samelayer_rgb,
+                dir.gamma_interlayer_r_to_gb,
+                dir.gamma_interlayer_g_to_rb,
+                dir.gamma_interlayer_b_to_rg,
+            );
+            assert_eq!(actual, expected, "wrong coupler values for {stock}");
+        }
     }
 }
