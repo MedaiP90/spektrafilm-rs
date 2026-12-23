@@ -1,0 +1,62 @@
+name: CI
+
+on:
+  pull_request:
+  push:
+    branches:
+      - main
+      - inverso
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    name: Test (${{ matrix.name }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: Linux
+            os: ubuntu-24.04
+            args: --workspace
+          - name: Windows
+            os: windows-latest
+            args: --workspace
+          - name: macOS
+            os: macos-latest
+            args: --workspace
+          - name: Linux, embedded-data
+            os: ubuntu-24.04
+            args: --workspace --features spektrafilm-core/embedded-data
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      # Mesa gives a software GPU. Only Linux has this guarantee, so only Linux
+      # requires a GPU. An empty value also counts as set, so do not set the
+      # variable for the other systems.
+      - name: Install Linux packages
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y mesa-vulkan-drivers
+          echo "SPEKTRAFILM_REQUIRE_GPU=1" >> "$GITHUB_ENV"
+
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: ${{ matrix.name }}
+
+      # Without --show-output, Cargo hides the message of a skipped GPU test.
+      - name: Test
+        run: cargo test --locked ${{ matrix.args }} -- --show-output
