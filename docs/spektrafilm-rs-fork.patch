@@ -1,0 +1,1104 @@
+diff --git a/Cargo.toml b/Cargo.toml
+index 6c92ef7..8d7ce27 100644
+--- a/Cargo.toml
++++ b/Cargo.toml
+@@ -28,10 +28,10 @@ rand = "0.9"
+ rand_distr = "0.5"
+ image = { version = "0.25", default-features = false, features = ["tiff", "png", "jpeg"] }
+ exr = "1.73"
+-wgpu = "24"
++wgpu = "27.0.1"
+ clap = { version = "4", features = ["derive"] }
+-eframe = { version = "0.31", default-features = false, features = ["wgpu", "glow", "default_fonts", "wayland", "x11"] }
+-egui = "0.31"
++eframe = { version = "0.33", default-features = false, features = ["wgpu", "glow", "default_fonts", "wayland", "x11"] }
++egui = "0.33"
+ tracing = "0.1"
+ tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+ thiserror = "2"
+diff --git a/crates/spektrafilm-core/Cargo.toml b/crates/spektrafilm-core/Cargo.toml
+index 40bfad9..130eb6b 100644
+--- a/crates/spektrafilm-core/Cargo.toml
++++ b/crates/spektrafilm-core/Cargo.toml
+@@ -27,6 +27,3 @@ image.workspace = true
+ cblas = "0.4"
+ blas-src = { version = "0.10", features = ["accelerate"] }
+ 
+-[target.'cfg(all(not(target_os = "macos"), not(target_os = "windows")))'.dependencies]
+-cblas = "0.4"
+-blas-src = { version = "0.10", features = ["openblas"] }
+diff --git a/crates/spektrafilm-core/src/gamut_compression.rs b/crates/spektrafilm-core/src/gamut_compression.rs
+index 966f4f8..4cff1c9 100644
+--- a/crates/spektrafilm-core/src/gamut_compression.rs
++++ b/crates/spektrafilm-core/src/gamut_compression.rs
+@@ -132,6 +132,41 @@ fn h_grid(j: usize) -> f64 {
+     -std::f64::consts::PI + (2.0 * std::f64::consts::PI) * (j as f64) / (N_H as f64)
+ }
+ 
++/// Output RGB cube of the compressor. All three have the D65 white.
++#[derive(Clone, Copy, PartialEq, Debug)]
++enum Cube {
++    Srgb,
++    DisplayP3,
++    AdobeRgb,
++}
++
++impl Cube {
++    fn named(name: &str) -> Option<Self> {
++        match name {
++            "sRGB" => Some(Self::Srgb),
++            "Display P3" => Some(Self::DisplayP3),
++            "Adobe RGB (1998)" => Some(Self::AdobeRgb),
++            _ => None,
++        }
++    }
++    #[inline]
++    fn to_xyz(self) -> &'static [[f64; 3]; 3] {
++        match self {
++            Self::Srgb => &SRGB_RGB_TO_XYZ,
++            Self::DisplayP3 => &spektrafilm_math::colorspace::DISPLAY_P3_TO_XYZ_F64,
++            Self::AdobeRgb => &spektrafilm_math::colorspace::ADOBE_RGB_TO_XYZ_F64,
++        }
++    }
++    #[inline]
++    fn from_xyz(self) -> &'static [[f64; 3]; 3] {
++        match self {
++            Self::Srgb => &SRGB_XYZ_TO_RGB,
++            Self::DisplayP3 => &spektrafilm_math::colorspace::XYZ_TO_DISPLAY_P3_F64,
++            Self::AdobeRgb => &spektrafilm_math::colorspace::XYZ_TO_ADOBE_RGB_F64,
++        }
++    }
++}
++
+ /// Perceptual space the chroma reduction runs in.
+ #[derive(Clone, Copy, PartialEq)]
+ enum Space {
+@@ -144,8 +179,8 @@ enum Space {
+ impl Space {
+     /// linear sRGB → perceptual reconstruction coords `[L, a, b]`.
+     #[inline]
+-    fn from_rgb(self, rgb: [f64; 3]) -> [f64; 3] {
+-        let xyz = mat_vec(&SRGB_RGB_TO_XYZ, rgb);
++    fn from_rgb(self, cube: Cube, rgb: [f64; 3]) -> [f64; 3] {
++        let xyz = mat_vec(cube.to_xyz(), rgb);
+         match self {
+             // oklrab shares OkLab coords; only the C_max lookup index differs.
+             Space::Oklch | Space::Oklrab => xyz_to_oklab(xyz),
+@@ -154,12 +189,12 @@ impl Space {
+     }
+     /// perceptual reconstruction coords `[L, a, b]` → linear sRGB.
+     #[inline]
+-    fn to_rgb(self, lab: [f64; 3]) -> [f64; 3] {
++    fn to_rgb(self, cube: Cube, lab: [f64; 3]) -> [f64; 3] {
+         let xyz = match self {
+             Space::Oklch | Space::Oklrab => oklab_to_xyz(lab),
+             Space::Cam16ucs => cam16ucs_to_xyz(lab),
+         };
+-        mat_vec(&SRGB_XYZ_TO_RGB, xyz)
++        mat_vec(cube.from_xyz(), xyz)
+     }
+     /// Reconstruction lightness `L` → C_max-table lookup index. Identity except
+     /// oklrab, which indexes the table by Ottosson's rebased `Lr`.
+@@ -197,7 +232,7 @@ enum Kind {
+     /// ACES Reference Gamut Compression — per-channel knee in RGB, no table.
+     AcesRgc,
+     /// Perceptual chroma reduction against a `C_max(L, h)` table.
+-    Perceptual(Space),
++    Perceptual(Space, Cube),
+ }
+ 
+ /// Pre-computed output gamut compressor for a fixed output color space.
+@@ -264,11 +299,12 @@ impl OutputGamutCompress {
+                 cmax: Arc::new(Vec::new()),
+             };
+         }
++        let cube = Cube::named(output_color_space);
+         let space = match params.algorithm.as_str() {
+             "off" => return Self::identity(),
+-            "oklch" if output_color_space == "sRGB" => Space::Oklch,
+-            "oklrab" if output_color_space == "sRGB" => Space::Oklrab,
+-            "cam16ucs" if output_color_space == "sRGB" => Space::Cam16ucs,
++            "oklch" if cube.is_some() => Space::Oklch,
++            "oklrab" if cube.is_some() => Space::Oklrab,
++            "cam16ucs" if cube.is_some() => Space::Cam16ucs,
+             algo @ ("oklch" | "oklrab" | "cam16ucs") => {
+                 tracing::error!(
+                     algorithm = algo,
+@@ -296,15 +332,16 @@ impl OutputGamutCompress {
+         // white (~100 under the configured viewing conditions). The white is
+         // the exact D65 chromaticity (matching Python's `_output_cs_whitepoint_xyz`
+         // → `_xy_to_xyz_unit_y`), NOT the rounded sRGB matrix's column sums.
++        let cube = cube.unwrap_or(Cube::Srgb);
+         let l_white = match space {
+             // OkLab white sits at L=1, and Lr(1)=1, so both are 1.0.
+             Space::Oklch | Space::Oklrab => 1.0,
+             Space::Cam16ucs => xyz_to_cam16ucs(SRGB_WHITE_XYZ)[0],
+         };
+         let (l_min, l_max, _) = space.table_geometry();
+-        let cmax = cmax_table_cached(space);
++        let cmax = cmax_table_cached(space, cube);
+         Self {
+-            kind: Kind::Perceptual(space),
++            kind: Kind::Perceptual(space, cube),
+             knee,
+             lightness,
+             l_white,
+@@ -322,9 +359,10 @@ impl OutputGamutCompress {
+         let mode = match self.kind {
+             Kind::Off => return None,
+             Kind::AcesRgc => 0,
+-            Kind::Perceptual(Space::Oklch) => 1,
+-            Kind::Perceptual(Space::Oklrab) => 2,
+-            Kind::Perceptual(Space::Cam16ucs) => 3,
++            Kind::Perceptual(Space::Oklch, Cube::Srgb) => 1,
++            Kind::Perceptual(Space::Oklrab, Cube::Srgb) => 2,
++            Kind::Perceptual(Space::Cam16ucs, Cube::Srgb) => 3,
++            Kind::Perceptual(..) => return None, // GPU shader has only sRGB matrices
+         };
+         Some(spektrafilm_gpu::GamutGpuParams {
+             mode,
+@@ -371,12 +409,12 @@ impl OutputGamutCompress {
+     /// Compress a single linear output-RGB pixel. Identity when inactive.
+     #[inline]
+     pub fn compress(&self, rgb: [f64; 3]) -> [f64; 3] {
+-        let space = match self.kind {
++        let (space, cube) = match self.kind {
+             Kind::Off => return rgb,
+             Kind::AcesRgc => return self.compress_aces_rgc(rgb),
+-            Kind::Perceptual(s) => s,
++            Kind::Perceptual(s, c) => (s, c),
+         };
+-        let lab = space.from_rgb(rgb);
++        let lab = space.from_rgb(cube, rgb);
+         // One-sided lightness compression first (so C_max is looked up at the
+         // corrected L), normalized by the perceptual white.
+         let mut l = lab[0];
+@@ -393,7 +431,7 @@ impl OutputGamutCompress {
+         let safe = c_max.max(1e-9);
+         let d_comp = reinhard_knee(c / safe, self.knee.0, self.knee.1, self.knee.2);
+         let c_new = d_comp * safe;
+-        space.to_rgb([l, c_new * h.cos(), c_new * h.sin()])
++        space.to_rgb(cube, [l, c_new * h.cos(), c_new * h.sin()])
+     }
+ 
+     /// ACES Reference Gamut Compression v1.3: per-channel Reinhard knee on the
+@@ -575,18 +613,19 @@ fn cam16_opponent_inverse(p1: f64, p2: f64, p3: f64, h: f64) -> (f64, f64) {
+ /// other inputs come from `Space::table_geometry`, so the space alone
+ /// identifies the table. The build runs outside the lock — a racing
+ /// double-build is harmless and cheaper than serializing on it.
+-fn cmax_table_cached(space: Space) -> Arc<Vec<f64>> {
+-    static CACHE: OnceLock<Mutex<HashMap<u8, Arc<Vec<f64>>>>> = OnceLock::new();
+-    let key = match space {
++fn cmax_table_cached(space: Space, cube: Cube) -> Arc<Vec<f64>> {
++    static CACHE: OnceLock<Mutex<HashMap<(u8, u8), Arc<Vec<f64>>>>> = OnceLock::new();
++    let space_key = match space {
+         Space::Oklch => 0u8,
+         Space::Oklrab => 1,
+         Space::Cam16ucs => 2,
+     };
++    let key = (space_key, cube as u8);
+     let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+     if let Some(table) = cache.lock().unwrap().get(&key) {
+         return table.clone();
+     }
+-    let table = Arc::new(build_cmax_table(space));
++    let table = Arc::new(build_cmax_table(space, cube));
+     cache.lock().unwrap().insert(key, table.clone());
+     table
+ }
+@@ -594,7 +633,7 @@ fn cmax_table_cached(space: Space) -> Arc<Vec<f64>> {
+ /// Bisect the max in-gamut chroma at each `(L, h)` grid node for the given
+ /// perceptual space, mirroring `_build_polar_perceptual_c_max_table`. Built
+ /// once per space (see `cmax_table_cached`).
+-fn build_cmax_table(space: Space) -> Vec<f64> {
++fn build_cmax_table(space: Space, cube: Cube) -> Vec<f64> {
+     use rayon::prelude::*;
+     let (l_min, l_max, chroma_upper) = space.table_geometry();
+     let mut table = vec![0.0f64; N_L * N_H];
+@@ -613,7 +652,7 @@ fn build_cmax_table(space: Space) -> Vec<f64> {
+                 let mut hi = chroma_upper;
+                 for _ in 0..N_BISECT {
+                     let mid = (lo + hi) * 0.5;
+-                    let rgb = space.to_rgb([l, mid * cos_h, mid * sin_h]);
++                    let rgb = space.to_rgb(cube, [l, mid * cos_h, mid * sin_h]);
+                     let in_gamut = rgb.iter().all(|&v| v >= -1e-6 && v <= 1.0 + 1e-6);
+                     if in_gamut {
+                         lo = mid;
+diff --git a/crates/spektrafilm-core/src/pipeline.rs b/crates/spektrafilm-core/src/pipeline.rs
+index 6d159de..8e25dc8 100644
+--- a/crates/spektrafilm-core/src/pipeline.rs
++++ b/crates/spektrafilm-core/src/pipeline.rs
+@@ -58,6 +58,21 @@ fn apply_film_specific_params(film: &Profile, params: &mut RuntimeParams) {
+         params.film_render.dir_couplers.gamma_interlayer_r_to_gb = [0.12, 0.06];
+         params.film_render.dir_couplers.gamma_interlayer_g_to_rb = [0.08, 0.06];
+         params.film_render.dir_couplers.gamma_interlayer_b_to_rg = [0.06, 0.06];
++        let scale = match film.info.stock.as_deref() {
++            Some("fujifilm_velvia_100") => 0.9,
++            Some("fujifilm_provia_100f") => 1.3,
++            _ => 1.0,
++        };
++        let dir = &mut params.film_render.dir_couplers;
++        for v in dir
++            .gamma_samelayer_rgb
++            .iter_mut()
++            .chain(&mut dir.gamma_interlayer_r_to_gb)
++            .chain(&mut dir.gamma_interlayer_g_to_rb)
++            .chain(&mut dir.gamma_interlayer_b_to_rg)
++        {
++            *v *= scale;
++        }
+     } else if film.is_negative() {
+         params.film_render.dir_couplers.gamma_samelayer_rgb = [0.336, 0.319, 0.273];
+         params.film_render.dir_couplers.gamma_interlayer_r_to_gb = [0.353, 0.302];
+@@ -575,7 +590,10 @@ impl Pipeline {
+         if self.tc_lut.is_none() && self.mallett_core.is_none() {
+             return None;
+         }
+-        tracing::info!(backend = backend.name(), "pipeline: borrowed resident start");
++        tracing::info!(
++            backend = backend.name(),
++            "pipeline: borrowed resident start"
++        );
+         let color_ref = crate::color_reference::ColorReference::compute(
+             &self.film,
+             &self.print,
+@@ -630,6 +648,11 @@ impl Pipeline {
+         backend: &dyn ComputeBackend,
+         color_ref: &crate::color_reference::ColorReference,
+     ) -> Option<ImageBuf> {
++        // The gamut shader has only the sRGB matrices. For the other output
++        // spaces, the CPU path does the compression.
++        if self.output_gamut.is_active() && self.output_gamut.gpu_params().is_none() {
++            return None;
++        }
+         // Bake the exposure scale (auto-exposure × manual EV compensation)
+         // into the front-pass matrix. Both upsamplers (hanatos and mallett)
+         // are homogeneous in the input RGB, so scaling the matrix is
+@@ -782,6 +805,8 @@ impl Pipeline {
+             "D50" => &spektrafilm_math::spectral::ILLUMINANT_D50[..],
+             "D55" => &spektrafilm_math::spectral::ILLUMINANT_D55[..],
+             "D65" => &spektrafilm_math::spectral::ILLUMINANT_D65[..],
++            "T" => &spektrafilm_math::spectral::ILLUMINANT_T[..],
++            "K75P" => &spektrafilm_math::spectral::ILLUMINANT_K75P[..],
+             _ => &spektrafilm_math::spectral::ILLUMINANT_D50[..],
+         };
+         let viewing_illu: Vec<f64> = viewing_illu_f32.iter().map(|&v| v as f64).collect();
+@@ -803,6 +828,8 @@ impl Pipeline {
+         );
+         let base_xyz_to_rgb = match self.params.io.output_color_space.as_str() {
+             "sRGB" => spektrafilm_math::colorspace::XYZ_TO_SRGB_F64,
++            "Display P3" => spektrafilm_math::colorspace::XYZ_TO_DISPLAY_P3_F64,
++            "Adobe RGB (1998)" => spektrafilm_math::colorspace::XYZ_TO_ADOBE_RGB_F64,
+             "ProPhoto RGB" => spektrafilm_math::colorspace::XYZ_TO_PROPHOTO_F64,
+             "Rec. 2020" | "Rec2020" | "ITU-R BT.2020" => {
+                 spektrafilm_math::colorspace::XYZ_TO_REC2020_F64
+@@ -1025,46 +1052,43 @@ impl Pipeline {
+         // final RGB buffer. Mirrors the CPU lognormal + blur + add. The CPU
+         // scanning stage reads `film_render.glare` on the scan_film path and
+         // `print_render.glare` on the print path — follow the same choice.
+-        let glare_params = if self.params.io.scan_film {
+-            &self.params.film_render.glare
+-        } else {
+-            &self.params.print_render.glare
+-        };
+-        let glare = if glare_params.active && glare_params.percent > 0.0 {
+-            let g = glare_params;
+-            // LogNormal parameters (same derivation as `compute_random_glare_amount`).
+-            let m = g.percent as f64;
+-            let s = (g.roughness * g.percent) as f64;
+-            let sigma2 = (1.0 + (s * s) / (m * m)).ln();
+-            let sigma = sigma2.sqrt();
+-            let mu = m.ln() - sigma2 / 2.0;
+-            // glare_rgb_offset = (XYZ→RGB) · illuminant_xyz / 100.
+-            let mut illu_xyz = [0.0f64; 3];
+-            for i in 0..n_wl {
+-                illu_xyz[0] += viewing_illu[i] * spektrafilm_math::spectral::CMF_X[i] as f64;
+-                illu_xyz[1] += viewing_illu[i] * spektrafilm_math::spectral::CMF_Y[i] as f64;
+-                illu_xyz[2] += viewing_illu[i] * spektrafilm_math::spectral::CMF_Z[i] as f64;
+-            }
+-            for c in 0..3 {
+-                illu_xyz[c] /= scan_norm;
+-            }
+-            let mut offset_rgb = [0.0f32; 3];
+-            for i in 0..3 {
+-                let v = scan_xyz_to_rgb[i][0] * illu_xyz[0]
+-                    + scan_xyz_to_rgb[i][1] * illu_xyz[1]
+-                    + scan_xyz_to_rgb[i][2] * illu_xyz[2];
+-                offset_rgb[i] = (v / 100.0) as f32;
+-            }
+-            Some(spektrafilm_gpu::GlareGpuParams {
+-                mu: mu as f32,
+-                sigma: sigma as f32,
+-                blur_px: g.blur,
+-                base_seed: 42,
+-                rgb_offset: offset_rgb,
+-            })
+-        } else {
+-            None
+-        };
++        let glare_params = &self.params.print_render.glare;
++        let glare =
++            if !self.params.io.scan_film && glare_params.active && glare_params.percent > 0.0 {
++                let g = glare_params;
++                // LogNormal parameters (same derivation as `compute_random_glare_amount`).
++                let m = g.percent as f64;
++                let s = (g.roughness * g.percent) as f64;
++                let sigma2 = (1.0 + (s * s) / (m * m)).ln();
++                let sigma = sigma2.sqrt();
++                let mu = m.ln() - sigma2 / 2.0;
++                // glare_rgb_offset = (XYZ→RGB) · illuminant_xyz / 100.
++                let mut illu_xyz = [0.0f64; 3];
++                for i in 0..n_wl {
++                    illu_xyz[0] += viewing_illu[i] * spektrafilm_math::spectral::CMF_X[i] as f64;
++                    illu_xyz[1] += viewing_illu[i] * spektrafilm_math::spectral::CMF_Y[i] as f64;
++                    illu_xyz[2] += viewing_illu[i] * spektrafilm_math::spectral::CMF_Z[i] as f64;
++                }
++                for c in 0..3 {
++                    illu_xyz[c] /= scan_norm;
++                }
++                let mut offset_rgb = [0.0f32; 3];
++                for i in 0..3 {
++                    let v = scan_xyz_to_rgb[i][0] * illu_xyz[0]
++                        + scan_xyz_to_rgb[i][1] * illu_xyz[1]
++                        + scan_xyz_to_rgb[i][2] * illu_xyz[2];
++                    offset_rgb[i] = (v / 100.0) as f32;
++                }
++                Some(spektrafilm_gpu::GlareGpuParams {
++                    mu: mu as f32,
++                    sigma: sigma as f32,
++                    blur_px: g.blur,
++                    base_seed: 42,
++                    rgb_offset: offset_rgb,
++                })
++            } else {
++                None
++            };
+ 
+         // Unsharp mask: scanner.unsharp_mask = [sigma, amount].
+         let [usm_sigma, usm_amount] = self.params.scanner.unsharp_mask;
+@@ -1190,6 +1214,8 @@ fn select_illuminant(name: &str) -> &'static [f32] {
+         "D50" => &spectral::ILLUMINANT_D50,
+         "D55" => &spectral::ILLUMINANT_D55,
+         "D65" => &spectral::ILLUMINANT_D65,
++        "T" => &spectral::ILLUMINANT_T,
++        "K75P" => &spectral::ILLUMINANT_K75P,
+         _ => &spectral::ILLUMINANT_D55,
+     }
+ }
+@@ -1200,6 +1226,8 @@ fn select_illuminant_f64(name: &str) -> &'static [f64] {
+         "D50" => &spectral::ILLUMINANT_D50_F64,
+         "D55" => &spectral::ILLUMINANT_D55_F64,
+         "D65" => &spectral::ILLUMINANT_D65_F64,
++        "T" => &spectral::ILLUMINANT_T_F64,
++        "K75P" => &spectral::ILLUMINANT_K75P_F64,
+         _ => &spectral::ILLUMINANT_D55_F64,
+     }
+ }
+diff --git a/crates/spektrafilm-core/src/spectral_service.rs b/crates/spektrafilm-core/src/spectral_service.rs
+index 314ef93..37fce9e 100644
+--- a/crates/spektrafilm-core/src/spectral_service.rs
++++ b/crates/spektrafilm-core/src/spectral_service.rs
+@@ -9,7 +9,7 @@ use spektrafilm_math::spectral::{self, N_WAVELENGTHS, TcLut};
+ 
+ // Pull in BLAS for the spectra→tc_lut contraction (matches Python's
+ // opt_einsum + numpy summation pattern bit-for-bit on macOS Accelerate).
+-#[cfg(not(target_os = "windows"))]
++#[cfg(target_os = "macos")]
+ #[allow(unused_imports)]
+ use blas_src as _;
+ 
+@@ -18,7 +18,7 @@ fn dgemm_no_transpose(a: &[f64], b: &[f64], c: &mut [f64], m: usize, n: usize, k
+     assert_eq!(b.len(), k * n, "dgemm_no_transpose: b.len() != k*n");
+     assert_eq!(c.len(), m * n, "dgemm_no_transpose: c.len() != m*n");
+ 
+-    #[cfg(not(target_os = "windows"))]
++    #[cfg(target_os = "macos")]
+     unsafe {
+         cblas::dgemm(
+             cblas::Layout::RowMajor,
+@@ -38,7 +38,7 @@ fn dgemm_no_transpose(a: &[f64], b: &[f64], c: &mut [f64], m: usize, n: usize, k
+         );
+     }
+ 
+-    #[cfg(target_os = "windows")]
++    #[cfg(not(target_os = "macos"))]
+     {
+         for row in 0..m {
+             for col in 0..n {
+diff --git a/crates/spektrafilm-core/src/stages/filming.rs b/crates/spektrafilm-core/src/stages/filming.rs
+index 040788f..2609053 100644
+--- a/crates/spektrafilm-core/src/stages/filming.rs
++++ b/crates/spektrafilm-core/src/stages/filming.rs
+@@ -503,7 +503,16 @@ pub fn process(
+     tc_lut: Option<&TcLut>,
+ ) -> ImageBuf {
+     let ref_illuminant = select_illuminant(&film.info.reference_illuminant);
+-    let log_raw = expose(image, film, params, backend, tc_lut, None, ref_illuminant, 1.0);
++    let log_raw = expose(
++        image,
++        film,
++        params,
++        backend,
++        tc_lut,
++        None,
++        ref_illuminant,
++        1.0,
++    );
+     develop(&log_raw, film, params, backend)
+ }
+ 
+@@ -522,6 +531,8 @@ pub(crate) fn select_illuminant(name: &str) -> &'static [f32] {
+         "D50" => &spectral::ILLUMINANT_D50,
+         "D55" => &spectral::ILLUMINANT_D55,
+         "D65" => &spectral::ILLUMINANT_D65,
++        "T" => &spectral::ILLUMINANT_T,
++        "K75P" => &spectral::ILLUMINANT_K75P,
+         _ => &spectral::ILLUMINANT_D55,
+     }
+ }
+diff --git a/crates/spektrafilm-core/src/stages/scanning.rs b/crates/spektrafilm-core/src/stages/scanning.rs
+index 3c4ffba..bf17dcf 100644
+--- a/crates/spektrafilm-core/src/stages/scanning.rs
++++ b/crates/spektrafilm-core/src/stages/scanning.rs
+@@ -281,12 +281,9 @@ pub fn scan(
+     // glare in RGB space by pre-multiplying the illuminant XYZ through the same matrix.
+     //   Python: rgb = M @ (xyz + g*illu) = M@xyz + g*(M@illu)
+     //   Rust:   rgb = M @ xyz; then rgb += g * (M@illu)
+-    let glare = if params.io.scan_film {
+-        &params.film_render.glare
+-    } else {
+-        &params.print_render.glare
+-    };
+-    if glare.active && glare.percent > 0.0 {
++    // A direct film scan gets no glare, as in Python.
++    let glare = &params.print_render.glare;
++    if !params.io.scan_film && glare.active && glare.percent > 0.0 {
+         // Illuminant XYZ (Y=1) from the SPD (matches Python `contract('k,kl->l', illu, CMFs)/norm`).
+         // Use the unnormalized integration here — the scaling cancels because we apply M next.
+         let mut illu_xyz = [0.0f64; 3];
+@@ -401,6 +398,8 @@ fn rgb_to_rgb_identity_matrix(name: &str) -> [[f64; 3]; 3] {
+     let xyz_to_rgb = output_colorspace_from_xyz_f64(name);
+     let rgb_to_xyz = match name {
+         "sRGB" => colorspace::SRGB_TO_XYZ_F64,
++        "Display P3" => colorspace::DISPLAY_P3_TO_XYZ_F64,
++        "Adobe RGB (1998)" => colorspace::ADOBE_RGB_TO_XYZ_F64,
+         "ProPhoto RGB" => colorspace::PROPHOTO_TO_XYZ_F64,
+         "Rec. 2020" | "Rec2020" | "ITU-R BT.2020" => colorspace::REC2020_TO_XYZ_F64,
+         "ACES2065-1" => colorspace::ACES_TO_XYZ_F64,
+@@ -433,6 +432,8 @@ fn select_illuminant(name: &str) -> &'static [f32] {
+         "D50" => &spectral::ILLUMINANT_D50,
+         "D55" => &spectral::ILLUMINANT_D55,
+         "D65" => &spectral::ILLUMINANT_D65,
++        "T" => &spectral::ILLUMINANT_T,
++        "K75P" => &spectral::ILLUMINANT_K75P,
+         _ => &spectral::ILLUMINANT_D50,
+     }
+ }
+@@ -442,6 +443,8 @@ pub fn select_illuminant_f64(name: &str) -> &'static [f64] {
+         "D50" => &spectral::ILLUMINANT_D50_F64,
+         "D55" => &spectral::ILLUMINANT_D55_F64,
+         "D65" => &spectral::ILLUMINANT_D65_F64,
++        "T" => &spectral::ILLUMINANT_T_F64,
++        "K75P" => &spectral::ILLUMINANT_K75P_F64,
+         _ => &spectral::ILLUMINANT_D50_F64,
+     }
+ }
+@@ -449,6 +452,8 @@ pub fn select_illuminant_f64(name: &str) -> &'static [f64] {
+ fn output_colorspace_from_xyz_f64(name: &str) -> [[f64; 3]; 3] {
+     match name {
+         "sRGB" => colorspace::XYZ_TO_SRGB_F64,
++        "Display P3" => colorspace::XYZ_TO_DISPLAY_P3_F64,
++        "Adobe RGB (1998)" => colorspace::XYZ_TO_ADOBE_RGB_F64,
+         "ProPhoto RGB" => colorspace::XYZ_TO_PROPHOTO_F64,
+         "Rec. 2020" | "Rec2020" | "ITU-R BT.2020" => colorspace::XYZ_TO_REC2020_F64,
+         "ACES2065-1" => colorspace::XYZ_TO_ACES_F64,
+diff --git a/crates/spektrafilm-gpu/Cargo.toml b/crates/spektrafilm-gpu/Cargo.toml
+index 26ae41b..8287418 100644
+--- a/crates/spektrafilm-gpu/Cargo.toml
++++ b/crates/spektrafilm-gpu/Cargo.toml
+@@ -27,10 +27,5 @@ cblas = "0.4"
+ blas-src = { version = "0.10", features = ["accelerate"] }
+ accelerate-src = "0.3"
+ 
+-[target.'cfg(all(not(target_os = "macos"), not(target_os = "windows")))'.dependencies]
+-cblas = "0.4"
+-blas-src = { version = "0.10", features = ["openblas"] }
+-openblas-src = "0.10"
+-
+ [dev-dependencies]
+ tracing-subscriber = { workspace = true }
+diff --git a/crates/spektrafilm-gpu/src/cpu_backend.rs b/crates/spektrafilm-gpu/src/cpu_backend.rs
+index e4736d0..505fe74 100644
+--- a/crates/spektrafilm-gpu/src/cpu_backend.rs
++++ b/crates/spektrafilm-gpu/src/cpu_backend.rs
+@@ -8,7 +8,7 @@ use crate::{ComputeBackend, Lut3D};
+ // Pull in BLAS-src so `cblas_dgemm` is available at link time. The
+ // provider crate (Accelerate on macOS, OpenBLAS elsewhere) is selected
+ // in this crate's Cargo.toml.
+-#[cfg(not(target_os = "windows"))]
++#[cfg(target_os = "macos")]
+ #[allow(unused_imports)]
+ use blas_src as _;
+ 
+@@ -47,7 +47,7 @@ fn dgemm_blas(
+ ) {
+     assert_eq!(a.len(), m * k, "dgemm_blas: a.len() != m*k");
+     assert_eq!(c.len(), m * n, "dgemm_blas: c.len() != m*n");
+-    #[cfg(not(target_os = "windows"))]
++    #[cfg(target_os = "macos")]
+     unsafe {
+         cblas::dgemm(
+             cblas::Layout::RowMajor,
+@@ -69,22 +69,24 @@ fn dgemm_blas(
+             n as i32,
+         );
+     }
+-    #[cfg(target_os = "windows")]
++    #[cfg(not(target_os = "macos"))]
+     {
+         let _ = ldb;
+-        c.par_chunks_exact_mut(n).enumerate().for_each(|(row, crow)| {
+-            for col in 0..n {
+-                let mut sum = 0.0f64;
+-                for kk in 0..k {
+-                    let bv = match trans_b {
+-                        Transpose::None => b[kk * n + col],
+-                        Transpose::Ordinary => b[col * k + kk],
+-                    };
+-                    sum += a[row * k + kk] * bv;
++        c.par_chunks_exact_mut(n)
++            .enumerate()
++            .for_each(|(row, crow)| {
++                for col in 0..n {
++                    let mut sum = 0.0f64;
++                    for kk in 0..k {
++                        let bv = match trans_b {
++                            Transpose::None => b[kk * n + col],
++                            Transpose::Ordinary => b[col * k + kk],
++                        };
++                        sum += a[row * k + kk] * bv;
++                    }
++                    crow[col] = sum;
+                 }
+-                crow[col] = sum;
+-            }
+-        });
++            });
+     }
+ }
+ 
+diff --git a/crates/spektrafilm-gpu/src/wgpu_backend.rs b/crates/spektrafilm-gpu/src/wgpu_backend.rs
+index 6e4b0c1..8e50bd2 100644
+--- a/crates/spektrafilm-gpu/src/wgpu_backend.rs
++++ b/crates/spektrafilm-gpu/src/wgpu_backend.rs
+@@ -117,7 +117,8 @@ impl WgpuBackend {
+             power_preference: wgpu::PowerPreference::HighPerformance,
+             compatible_surface: None,
+             force_fallback_adapter: false,
+-        }))?;
++        }))
++        .ok()?;
+ 
+         // The default `Limits` cap storage buffer bindings at 128 MB,
+         // which a 6-channel ≥ 14 MP image exceeds (image_bytes =
+@@ -151,15 +152,14 @@ impl WgpuBackend {
+         } else {
+             wgpu::Features::empty()
+         };
+-        let (device, queue) = pollster::block_on(adapter.request_device(
+-            &wgpu::DeviceDescriptor {
+-                label: Some("spektrafilm"),
+-                required_features: opt_feats,
+-                required_limits: limits,
+-                memory_hints: wgpu::MemoryHints::Performance,
+-            },
+-            None,
+-        ))
++        let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
++            label: Some("spektrafilm"),
++            required_features: opt_feats,
++            required_limits: limits,
++            memory_hints: wgpu::MemoryHints::Performance,
++            experimental_features: wgpu::ExperimentalFeatures::disabled(),
++            trace: wgpu::Trace::Off,
++        }))
+         .ok()?;
+ 
+         tracing::info!(
+@@ -324,7 +324,9 @@ impl WgpuBackend {
+         slice.map_async(wgpu::MapMode::Read, move |r| {
+             tx.send(r).unwrap();
+         });
+-        self.device.poll(wgpu::Maintain::Wait);
++        self.device
++            .poll(wgpu::PollType::wait_indefinitely())
++            .expect("GPU device poll");
+         rx.recv().unwrap().unwrap();
+ 
+         let data = slice.get_mapped_range();
+@@ -505,7 +507,9 @@ impl WgpuBackend {
+         slice.map_async(wgpu::MapMode::Read, move |r| {
+             tx.send(r).unwrap();
+         });
+-        self.device.poll(wgpu::Maintain::Wait);
++        self.device
++            .poll(wgpu::PollType::wait_indefinitely())
++            .expect("GPU device poll");
+         rx.recv().unwrap().unwrap();
+         let data = slice.get_mapped_range();
+         let out_f32: Vec<f32> = bytemuck::cast_slice(&data).to_vec();
+@@ -732,7 +736,9 @@ impl WgpuBackend {
+             let slice = rb.slice(..);
+             slice.map_async(wgpu::MapMode::Read, |r| r.unwrap());
+         }
+-        self.device.poll(wgpu::Maintain::Wait);
++        self.device
++            .poll(wgpu::PollType::wait_indefinitely())
++            .expect("GPU device poll");
+ 
+         let mut out_imgs = Vec::with_capacity(sigmas.len());
+         for rb in &readbacks {
+@@ -1373,9 +1379,10 @@ impl WgpuBackend {
+ 
+         // ── Highlight boost state ────────────────────────────────────────
+         // Runs on raw film exposure immediately after the front pass.
+-        let highlight_state = p.highlight_boost.as_ref().map(|hp| {
+-            build_highlight_boost_state(&self.device, hp, n_pixels, &buf_b, self)
+-        });
++        let highlight_state = p
++            .highlight_boost
++            .as_ref()
++            .map(|hp| build_highlight_boost_state(&self.device, hp, n_pixels, &buf_b, self));
+ 
+         // ── Camera diffusion filter state ────────────────────────────────
+         // Applied on the raw film exposure (buf_b) right after hanatos and
+@@ -1645,7 +1652,9 @@ impl WgpuBackend {
+         slice.map_async(wgpu::MapMode::Read, move |r| {
+             tx.send(r).unwrap();
+         });
+-        self.device.poll(wgpu::Maintain::Wait);
++        self.device
++            .poll(wgpu::PollType::wait_indefinitely())
++            .expect("GPU device poll");
+         rx.recv().unwrap().unwrap();
+         let gpu_wait_ms = t_start.elapsed().as_secs_f32() * 1000.0 - cpu_setup_ms;
+         let data = slice.get_mapped_range();
+diff --git a/crates/spektrafilm-gui/src/main.rs b/crates/spektrafilm-gui/src/main.rs
+index 5ea0546..0cdc599 100644
+--- a/crates/spektrafilm-gui/src/main.rs
++++ b/crates/spektrafilm-gui/src/main.rs
+@@ -70,6 +70,8 @@ fn main() -> eframe::Result<()> {
+                             ..base_limits
+                         },
+                         memory_hints: eframe::wgpu::MemoryHints::default(),
++                        experimental_features: eframe::wgpu::ExperimentalFeatures::disabled(),
++                        trace: eframe::wgpu::Trace::Off,
+                     }
+                 }),
+                 ..Default::default()
+diff --git a/crates/spektrafilm-math/src/colorspace.rs b/crates/spektrafilm-math/src/colorspace.rs
+index 70d8598..2859ab9 100644
+--- a/crates/spektrafilm-math/src/colorspace.rs
++++ b/crates/spektrafilm-math/src/colorspace.rs
+@@ -338,6 +338,39 @@ fn mat3_mul3(a: &[[f32; 3]; 3], b: &[[f32; 3]; 3], out: &mut [[f32; 3]; 3]) {
+     }
+ }
+ 
++pub const DISPLAY_P3_TO_XYZ_F64: [[f64; 3]; 3] = [
++    [0.486570948648216, 0.2656676931690931, 0.1982172852343625],
++    [0.2289745640697487, 0.6917385218365064, 0.079286914093745],
++    [
++        -3.9720755169334855e-17,
++        0.04511338185890264,
++        1.0439443689009757,
++    ],
++];
++pub const XYZ_TO_DISPLAY_P3_F64: [[f64; 3]; 3] = [
++    [2.4934969119414263, -0.9313836179191245, -0.4027107844507171],
++    [
++        -0.8294889695615748,
++        1.7626640603183463,
++        0.023624685841943605,
++    ],
++    [
++        0.035845830243784474,
++        -0.07617238926804183,
++        0.9568845240076874,
++    ],
++];
++pub const ADOBE_RGB_TO_XYZ_F64: [[f64; 3]; 3] = [
++    [0.57667, 0.18556, 0.18823],
++    [0.29734, 0.62736, 0.07529],
++    [0.02703, 0.07069, 0.99134],
++];
++pub const XYZ_TO_ADOBE_RGB_F64: [[f64; 3]; 3] = [
++    [2.04159, -0.56501, -0.34473],
++    [-0.96924, 1.87597, 0.04156],
++    [0.01344, -0.11836, 1.01517],
++];
++
+ #[cfg(test)]
+ mod tests {
+     use super::*;
+diff --git a/crates/spektrafilm-math/src/spectral.rs b/crates/spektrafilm-math/src/spectral.rs
+index 5bd8fff..d0685bc 100644
+--- a/crates/spektrafilm-math/src/spectral.rs
++++ b/crates/spektrafilm-math/src/spectral.rs
+@@ -705,7 +705,7 @@ pub fn colorspace_white_xyz(name: &str) -> [f32; 3] {
+ /// f64 variant: native white point XYZ for a named colorspace.
+ pub fn colorspace_white_xyz_f64(name: &str) -> [f64; 3] {
+     match name {
+-        "sRGB" => colorspace::xy_to_xyz_f64(0.3127, 0.329),
++        "sRGB" | "Display P3" | "Adobe RGB (1998)" => colorspace::xy_to_xyz_f64(0.3127, 0.329),
+         "ProPhoto RGB" => colorspace::xy_to_xyz_f64(0.3457, 0.3585),
+         "Rec. 2020" | "Rec2020" | "ITU-R BT.2020" => colorspace::xy_to_xyz_f64(0.3127, 0.329),
+         "ACES2065-1" => colorspace::xy_to_xyz_f64(0.32168, 0.33767),
+@@ -713,6 +713,339 @@ pub fn colorspace_white_xyz_f64(name: &str) -> [f64; 3] {
+     }
+ }
+ 
++pub const ILLUMINANT_T: [f32; N_WAVELENGTHS] = [
++    0.04429086048707871,
++    0.051585750595832355,
++    0.06069536577621067,
++    0.08052635711823716,
++    0.10060221565179168,
++    0.11943272418540037,
++    0.13728858562967097,
++    0.15467112077302433,
++    0.16866507309404713,
++    0.1829082842522153,
++    0.19976734369038093,
++    0.2173077944063887,
++    0.2326798663933696,
++    0.2510444390730186,
++    0.2697795471874511,
++    0.2905205523565897,
++    0.31179466156241625,
++    0.3337220581980729,
++    0.35451979503226494,
++    0.37858377973780444,
++    0.39958340688637045,
++    0.422120260822385,
++    0.44670745384066046,
++    0.47049908200856416,
++    0.49632114404384897,
++    0.522977799611895,
++    0.5479190721125559,
++    0.5755373919150063,
++    0.6023864883284424,
++    0.6305289345911937,
++    0.6582191651370278,
++    0.686881056389086,
++    0.7173724325758171,
++    0.747604209548834,
++    0.7778256884073104,
++    0.809161816636445,
++    0.8419707046347984,
++    0.8743153620820648,
++    0.9059410302689376,
++    0.937950444880361,
++    0.9697294044529698,
++    1.0022160761344994,
++    1.0343503119459732,
++    1.0666486964784918,
++    1.0992623234923373,
++    1.1310901666113176,
++    1.1632143989406825,
++    1.1951538308384908,
++    1.2256472448160873,
++    1.2570867339479983,
++    1.2868689599150938,
++    1.3175466878101896,
++    1.3486075872861383,
++    1.3785499410728028,
++    1.4081914316826425,
++    1.4385009133027542,
++    1.4684603699913443,
++    1.4978645194556324,
++    1.5304444840631708,
++    1.5643993702428256,
++    1.5988494848691726,
++    1.6278929583694202,
++    1.6581353118655981,
++    1.6838037962950616,
++    1.7081754309383532,
++    1.732923209247628,
++    1.7641983427548216,
++    1.7869933057174028,
++    1.8125966948064482,
++    1.8416205709436502,
++    1.8635213785546003,
++    1.8791814272048726,
++    1.9067867621494494,
++    1.9368180338409047,
++    1.9561762040234099,
++    1.973705424857322,
++    2.0029397142179697,
++    1.9368180338409047,
++    1.9561762040234099,
++    1.973705424857322,
++    2.0029397142179697,
++];
++pub const ILLUMINANT_T_F64: [f64; N_WAVELENGTHS] = [
++    0.04429086048707871,
++    0.051585750595832355,
++    0.06069536577621067,
++    0.08052635711823716,
++    0.10060221565179168,
++    0.11943272418540037,
++    0.13728858562967097,
++    0.15467112077302433,
++    0.16866507309404713,
++    0.1829082842522153,
++    0.19976734369038093,
++    0.2173077944063887,
++    0.2326798663933696,
++    0.2510444390730186,
++    0.2697795471874511,
++    0.2905205523565897,
++    0.31179466156241625,
++    0.3337220581980729,
++    0.35451979503226494,
++    0.37858377973780444,
++    0.39958340688637045,
++    0.422120260822385,
++    0.44670745384066046,
++    0.47049908200856416,
++    0.49632114404384897,
++    0.522977799611895,
++    0.5479190721125559,
++    0.5755373919150063,
++    0.6023864883284424,
++    0.6305289345911937,
++    0.6582191651370278,
++    0.686881056389086,
++    0.7173724325758171,
++    0.747604209548834,
++    0.7778256884073104,
++    0.809161816636445,
++    0.8419707046347984,
++    0.8743153620820648,
++    0.9059410302689376,
++    0.937950444880361,
++    0.9697294044529698,
++    1.0022160761344994,
++    1.0343503119459732,
++    1.0666486964784918,
++    1.0992623234923373,
++    1.1310901666113176,
++    1.1632143989406825,
++    1.1951538308384908,
++    1.2256472448160873,
++    1.2570867339479983,
++    1.2868689599150938,
++    1.3175466878101896,
++    1.3486075872861383,
++    1.3785499410728028,
++    1.4081914316826425,
++    1.4385009133027542,
++    1.4684603699913443,
++    1.4978645194556324,
++    1.5304444840631708,
++    1.5643993702428256,
++    1.5988494848691726,
++    1.6278929583694202,
++    1.6581353118655981,
++    1.6838037962950616,
++    1.7081754309383532,
++    1.732923209247628,
++    1.7641983427548216,
++    1.7869933057174028,
++    1.8125966948064482,
++    1.8416205709436502,
++    1.8635213785546003,
++    1.8791814272048726,
++    1.9067867621494494,
++    1.9368180338409047,
++    1.9561762040234099,
++    1.973705424857322,
++    2.0029397142179697,
++    1.9368180338409047,
++    1.9561762040234099,
++    1.973705424857322,
++    2.0029397142179697,
++];
++pub const ILLUMINANT_K75P: [f32; N_WAVELENGTHS] = [
++    0.2003553567372573,
++    0.3026585381824508,
++    0.41255329657700374,
++    0.5589481864082568,
++    0.6999985273583207,
++    0.8502194502648629,
++    0.996796445387135,
++    1.1030169402986139,
++    1.1483838412127785,
++    1.1664516194437204,
++    1.217982861892341,
++    1.3062873481650925,
++    1.4153622228081846,
++    1.4761248097090862,
++    1.5818290511517283,
++    1.6374597123576529,
++    1.7417974808811936,
++    1.9191353300817453,
++    1.9968724257801131,
++    1.8180163340682451,
++    1.7032933713595342,
++    1.7146197920913813,
++    1.6657609151815502,
++    1.6792130211863516,
++    1.5991377081270122,
++    1.568923443216373,
++    1.550551943604612,
++    1.5371605089974187,
++    1.531421322737193,
++    1.520914694658612,
++    1.5209147857568066,
++    1.510681361163851,
++    1.5102865415884255,
++    1.5016929755965862,
++    1.4861759468146336,
++    1.4739991244361321,
++    1.4651626906574713,
++    1.4620045895450389,
++    1.478948762643701,
++    1.4839592544452673,
++    1.4791309590329145,
++    1.4717217606691577,
++    1.4357682184000984,
++    1.3853605810837575,
++    1.3387790679409006,
++    1.322563589300898,
++    1.322927982079325,
++    1.3416637833713183,
++    1.3486783443560384,
++    1.326784441951613,
++    1.2759819850598466,
++    1.2031641918702434,
++    1.1247589820126298,
++    1.0824591751144852,
++    1.0677315121888,
++    1.0412827000540363,
++    1.049633398259054,
++    1.0495423000644473,
++    0.9857431370427188,
++    0.8214324207691277,
++    0.6165525810985313,
++    0.4288598734116133,
++    0.26509574630566285,
++    0.15523132360991393,
++    0.08982281988226239,
++    0.062493361500235295,
++    0.04571307405367065,
++    0.03847076758243348,
++    0.02714726199281358,
++    0.025762569434790876,
++    0.0235033342085433,
++    0.021385301183936205,
++    0.020952584759554107,
++    0.02241015587326222,
++    0.021790688149936274,
++    0.018028332712677207,
++    0.01590574477833977,
++    0.02681019867276858,
++    0.0273294583820271,
++    0.03086406833276927,
++    0.02568969087910547,
++];
++pub const ILLUMINANT_K75P_F64: [f64; N_WAVELENGTHS] = [
++    0.2003553567372573,
++    0.3026585381824508,
++    0.41255329657700374,
++    0.5589481864082568,
++    0.6999985273583207,
++    0.8502194502648629,
++    0.996796445387135,
++    1.1030169402986139,
++    1.1483838412127785,
++    1.1664516194437204,
++    1.217982861892341,
++    1.3062873481650925,
++    1.4153622228081846,
++    1.4761248097090862,
++    1.5818290511517283,
++    1.6374597123576529,
++    1.7417974808811936,
++    1.9191353300817453,
++    1.9968724257801131,
++    1.8180163340682451,
++    1.7032933713595342,
++    1.7146197920913813,
++    1.6657609151815502,
++    1.6792130211863516,
++    1.5991377081270122,
++    1.568923443216373,
++    1.550551943604612,
++    1.5371605089974187,
++    1.531421322737193,
++    1.520914694658612,
++    1.5209147857568066,
++    1.510681361163851,
++    1.5102865415884255,
++    1.5016929755965862,
++    1.4861759468146336,
++    1.4739991244361321,
++    1.4651626906574713,
++    1.4620045895450389,
++    1.478948762643701,
++    1.4839592544452673,
++    1.4791309590329145,
++    1.4717217606691577,
++    1.4357682184000984,
++    1.3853605810837575,
++    1.3387790679409006,
++    1.322563589300898,
++    1.322927982079325,
++    1.3416637833713183,
++    1.3486783443560384,
++    1.326784441951613,
++    1.2759819850598466,
++    1.2031641918702434,
++    1.1247589820126298,
++    1.0824591751144852,
++    1.0677315121888,
++    1.0412827000540363,
++    1.049633398259054,
++    1.0495423000644473,
++    0.9857431370427188,
++    0.8214324207691277,
++    0.6165525810985313,
++    0.4288598734116133,
++    0.26509574630566285,
++    0.15523132360991393,
++    0.08982281988226239,
++    0.062493361500235295,
++    0.04571307405367065,
++    0.03847076758243348,
++    0.02714726199281358,
++    0.025762569434790876,
++    0.0235033342085433,
++    0.021385301183936205,
++    0.020952584759554107,
++    0.02241015587326222,
++    0.021790688149936274,
++    0.018028332712677207,
++    0.01590574477833977,
++    0.02681019867276858,
++    0.0273294583820271,
++    0.03086406833276927,
++    0.02568969087910547,
++];
++
+ /// Get the RGB→XYZ matrix for a named colorspace.
+ pub fn colorspace_to_xyz(name: &str) -> [[f32; 3]; 3] {
+     match name {
+@@ -728,6 +1061,8 @@ pub fn colorspace_to_xyz(name: &str) -> [[f32; 3]; 3] {
+ pub fn colorspace_to_xyz_f64(name: &str) -> [[f64; 3]; 3] {
+     match name {
+         "sRGB" => colorspace::SRGB_TO_XYZ_F64,
++        "Display P3" => colorspace::DISPLAY_P3_TO_XYZ_F64,
++        "Adobe RGB (1998)" => colorspace::ADOBE_RGB_TO_XYZ_F64,
+         "ProPhoto RGB" => colorspace::PROPHOTO_TO_XYZ_F64,
+         "Rec. 2020" | "Rec2020" | "ITU-R BT.2020" => colorspace::REC2020_TO_XYZ_F64,
+         "ACES2065-1" => colorspace::ACES_TO_XYZ_F64,
