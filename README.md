@@ -1,5 +1,12 @@
 # spektrafilm-rs
 
+> **This is a patched fork.** The original project is
+> [turbasvin/spektrafilm-rs](https://github.com/turbasvin/spektrafilm-rs).
+> This fork starts from version 0.1.2 (commit `9dd59b0`). It corrects color
+> differences from the Python reference and adapts the engine for use as a
+> library in Inverso. See [Fork changes](#fork-changes) for the list.
+> It is not an official release of the original project.
+
 ![banner](docs/card.jpg)
 
 A Rust port of [andreavolpato/spektrafilm](https://github.com/andreavolpato/spektrafilm) — a spectral simulator for analogue colour film and the print-and-scan chain.
@@ -7,6 +14,14 @@ A Rust port of [andreavolpato/spektrafilm](https://github.com/andreavolpato/spek
 The same spectral integration the original Python project does (RGB → film dye density → enlarger illuminant → print paper → scanner RGB), reimplemented in Rust with a GPU preview and a parity-faithful CPU export. The point of the port is **bit-identical output to the Python reference** at f64 precision while running in a fraction of the wall time.
 
 ---
+
+## Fork changes
+
+Base: [turbasvin/spektrafilm-rs](https://github.com/turbasvin/spektrafilm-rs) version 0.1.2, commit `9dd59b0`.
+Python reference: [andreavolpato/spektrafilm](https://github.com/andreavolpato/spektrafilm) version 0.3.4, commit `3bb2c2d`.
+
+- **Licenses.** The license identifier of the crates is now `GPL-3.0-only`. The CC BY-SA 4.0 license of the film and paper profiles is now in `data/`.
+- **Rust version.** The minimum Rust version is now 1.88.
 
 ## What it does
 
@@ -18,10 +33,10 @@ The same spectral integration the original Python project does (RGB → film dye
 
 ## Build
 
-Requires Rust stable (≥ 1.80) and the standard system toolchain.
+Requires Rust stable (≥ 1.88) and the standard system toolchain.
 
 ```bash
-git clone <this-repo> && cd spektrafilm-rs
+git clone https://github.com/MedaiP90/spektrafilm-rs.git && cd spektrafilm-rs
 
 # GUI (wgpu/Metal preview, eframe)
 cargo build --release -p spektrafilm-gui
@@ -87,6 +102,8 @@ SPEKTRAFILM_BACKEND=cpu \
 
 ## Parity
 
+The numbers in this table are measurements of the original project, not of this fork.
+
 Verified against the upstream Python `spektrafilm` v0.3.2 reference on the bare-chain (no stochastic FX):
 
 | Stage | Max diff | Mean diff | Identical pixels |
@@ -101,6 +118,8 @@ With grain on, the binomial sampler's rejection step is sensitive to upstream UL
 The LUT path (`use_enlarger_lut` + `use_scanner_lut`, the typical export config) uses a bit-exact port of Python's PCHIP 3D interpolation (`crates/spektrafilm-math/src/pchip3d.rs` ↔ `spektrafilm/utils/fast_interp_lut.py`). Parity numbers above hold for both the LUT and non-LUT paths.
 
 ## Performance
+
+The numbers in this table are measurements of the original project, not of this fork.
 
 f64 CPU export on a 16 MP Olympus ORF (kodak_gold_200 → kodak_portra_endura, full FX):
 
@@ -134,11 +153,11 @@ data/
   luts/                Hanatos2025 spectral basis + standard observer CMFs (.npy)
   filters/             neutral-print enlarger filter database
 scripts/parity/        Python ↔ Rust comparison harness (spektra_compare.py, etc.)
-tests/                 reference outputs + integration test fixtures
-docs/upstream-sync.md  porting status of upstream 0.3.4 colour features + backlog
 ```
 
 ## Credits
+
+The Rust port is the work of [turbasvin](https://github.com/turbasvin) — [turbasvin/spektrafilm-rs](https://github.com/turbasvin/spektrafilm-rs). This fork is based on that project.
 
 Original Python implementation by Andrea Volpato — [andreavolpato/spektrafilm](https://github.com/andreavolpato/spektrafilm). All spectral data, film/paper profiles, and pipeline architecture come from there. This port owes its existence to Andrea and its work.
 
@@ -150,4 +169,5 @@ Claude code for being this awesome.
 
 ## License
 
-GPL-3.0, matching the upstream Python project. See [LICENSE](LICENSE) for the full text.
+- **Code:** `GPL-3.0-only`. See [LICENSE](LICENSE) for the full text.
+- **Film and paper profiles in `data/`:** CC BY-SA 4.0, by Andrea Volpato. See [data/SPEKTRAFILM_LICENSE.txt](data/SPEKTRAFILM_LICENSE.txt) for the full text.

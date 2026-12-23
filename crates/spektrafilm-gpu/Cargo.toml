@@ -3,6 +3,7 @@ name = "spektrafilm-gpu"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+rust-version.workspace = true
 
 [features]
 default = ["wgpu-backend"]
