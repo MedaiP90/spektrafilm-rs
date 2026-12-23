@@ -166,6 +166,7 @@ data/
   luts/                Hanatos2025 spectral basis + standard observer CMFs (.npy)
   filters/             neutral-print enlarger filter database
 scripts/parity/        Python ↔ Rust comparison harness (spektra_compare.py, etc.)
+tests/reference/       renders of the Python reference for the parity tests
 ```
 
 ## Credits

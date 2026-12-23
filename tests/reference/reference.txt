@@ -1,0 +1,40 @@
+Reference renders of the Python project https://github.com/andreavolpato/spektrafilm
+
+Commit: 3bb2c2d2801ff68b92019cf1dbcbb133d60832bc
+Python: 3.13.16
+Platform: Linux x86_64
+Seed: 20261223
+Command: python scripts/parity/make_reference.py <spektrafilm-repository>
+Format: little-endian f32, 48 rows x 64 columns x RGB, no header
+
+Packages:
+ImageIO==2.39.0
+OpenImageIO==3.1.20.0
+colour-science==0.4.7
+contourpy==1.4.0
+cycler==0.12.1
+exiv2==0.18.1
+fonttools==4.69.1
+kiwisolver==1.5.1
+lazy-loader==0.6
+lensfunpy==1.18.0
+llvmlite==0.50.0
+matplotlib==3.11.2
+networkx==3.7
+numba==0.68.1
+numpy==2.5.5
+opt_einsum==3.4.0
+packaging==26.4
+pillow==13.0.0
+pip==26.3.1
+pyFFTW==0.15.1
+pyparsing==3.3.4
+python-dateutil==4.0.0
+rawpy==0.26.1
+scikit-image==0.26.0
+scipy==1.18.1
+setuptools==84.2.1
+spektrafilm==0.3.4
+tifffile==2026.12.12
+tzdata==2026.6
+wheel==0.48.0

@@ -1,23 +1,61 @@
 # Python ↔ Rust parity harness
 
-Side-by-side comparison tooling against the Python reference
-implementation in `/Users/sasha/Desktop/spektrafilm`.
+Tools that compare the Rust engine with the Python reference
+[andreavolpato/spektrafilm](https://github.com/andreavolpato/spektrafilm),
+commit `3bb2c2d` (version 0.3.4).
 
 ## One-time setup
 
-Python 3.13 + a venv with the spektrafilm reference deps:
+Use Python 3.13. Put the Python repository and the virtual environment outside
+this repository:
 
 ```bash
-brew install python@3.13
-/opt/homebrew/bin/python3.13 -m venv /tmp/spektravenv
-/tmp/spektravenv/bin/pip install --upgrade pip setuptools wheel
-/tmp/spektravenv/bin/pip install --prefer-binary numpy scipy colour-science \
-    scikit-image opt-einsum lmfit Pillow numba rawpy PyYAML OpenImageIO \
-    exiv2 pyfftw lensfunpy
-/tmp/spektravenv/bin/pip install --no-deps -e /Users/sasha/Desktop/spektrafilm
+git clone https://github.com/andreavolpato/spektrafilm <reference>
+git -C <reference> checkout 3bb2c2d
+python3.13 -m venv <venv>
+<venv>/bin/pip install --upgrade pip setuptools wheel
+<venv>/bin/pip install --prefer-binary "numpy~=2.4" "scipy~=1.17" \
+    "colour-science~=0.4.6" "scikit-image~=0.26" "matplotlib~=3.10" \
+    "opt-einsum~=3.4.0" "numba~=0.64" "OpenImageIO~=3.1.11" "pyfftw~=0.15.0" \
+    "rawpy~=0.26.1" "exiv2~=0.18.1" "lensfunpy~=1.18.0"
+<venv>/bin/pip install --no-deps -e <reference>
 ```
 
+`tests/reference/reference.txt` lists the exact package versions of the present
+reference files.
+
+## Automatic parity tests
+
+`crates/spektrafilm-core/tests/parity.rs` runs with `cargo test --workspace`.
+All values are levels of 255, on linear output.
+
+| Test | Limit |
+|---|---|
+| CPU against Python, maximum | 0.05 |
+| GPU against CPU, mean | 0.2 |
+| GPU against CPU, maximum | 4 |
+
+The CPU test renders 20 color films in sRGB, Display P3, and Adobe RGB. To run
+it in f64 mode:
+
+```bash
+cargo test -p spektrafilm-core --features precision-f64 --test parity
+```
+
+The GPU test renders 3 films in sRGB. If no GPU is available, it prints a
+`SKIPPED` message and passes. Set `SPEKTRAFILM_REQUIRE_GPU=1` in CI to make a
+missing GPU a failure.
+
+Auto exposure, grain, halation, glare, the unsharp mask, and all blurs are off.
+Thus these tests do not find an error in those effects.
+
 ## Scripts
+
+- `make_reference.py <reference>`
+  Makes the test image and all files in `tests/reference/`, with a fixed random
+  seed. It stops if `<reference>` is not a clean copy of the commit above. The
+  settings in `render` must stay the same as in `parity.rs`. Never make the
+  reference files with the Rust engine.
 
 - `spektra_compare.py <raw.dng> <out_dir> [film] [paper] [max_dim]`
   Decodes the RAW via rawpy → linear ACES2065-1, downsamples to
