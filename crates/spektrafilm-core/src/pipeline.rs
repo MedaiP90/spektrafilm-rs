@@ -10,7 +10,7 @@ use std::time::Instant;
 
 use spektrafilm_gpu::ComputeBackend;
 use spektrafilm_math::image::ImageBuf;
-use spektrafilm_math::spectral::TcLut;
+use spektrafilm_math::spectral::{Illuminant, TcLut, find_illuminant};
 
 /// Diagnostic helper: when env var `$var` is set, dump the image's f64
 /// pixel data to that path as a raw little-endian f64 blob. Used to
@@ -46,6 +46,7 @@ fn print_stage_timing(enabled: bool, stage: &str, start: Instant) {
     }
 }
 
+use crate::color_reference::{ColorReference, ColorReferenceInputs};
 use crate::enlarger;
 use crate::params::RuntimeParams;
 use crate::profile::Profile;
@@ -113,11 +114,30 @@ fn apply_film_specific_params(film: &Profile, params: &mut RuntimeParams) {
     }
 }
 
+/// The profile that the scanner reads.
+fn scanned_profile<'a>(
+    film: &'a Profile,
+    print: &'a Profile,
+    params: &RuntimeParams,
+) -> &'a Profile {
+    if params.io.scan_film { film } else { print }
+}
+
+/// Find the viewing light source of the profile that the scanner reads.
+fn find_viewing_illuminant(
+    film: &Profile,
+    print: &Profile,
+    params: &RuntimeParams,
+) -> Result<Illuminant, String> {
+    find_illuminant(&scanned_profile(film, print, params).info.viewing_illuminant)
+}
+
 #[derive(Clone)]
 pub struct Pipeline {
-    pub film: Profile,
-    pub print: Profile,
-    pub params: RuntimeParams,
+    // Private, so that `with_params` checks each change of the parameters.
+    film: Profile,
+    print: Profile,
+    params: RuntimeParams,
     tc_lut: Option<TcLut>,
     /// Mallett2019 reflectance-basis core matrix (linear-sRGB → raw), when that
     /// upsampler is selected instead of the hanatos2025 tc LUT. Mutually
@@ -126,7 +146,9 @@ pub struct Pipeline {
     /// Illuminant used by the RGB→tc projection before TC LUT lookup.
     /// Most methods use the film reference illuminant; arctic2026alpha02
     /// recovers reflectance in D65 coordinates and relights separately.
-    front_illuminant: String,
+    front_illuminant: Illuminant,
+    /// Viewing light source of the profile that the scanner reads.
+    viewing_illuminant: Illuminant,
     /// Print exposure normalization factor (1/geomean of midgray raw through enlarger).
     print_exposure_factor: f64,
     /// Filtered enlarger illuminant for printing stage (f64 for Python parity).
@@ -139,6 +161,18 @@ pub struct Pipeline {
 }
 
 impl Pipeline {
+    /// The film, after the development time is resolved.
+    pub fn film(&self) -> &Profile {
+        &self.film
+    }
+    /// The print material, after the development time is resolved.
+    pub fn print(&self) -> &Profile {
+        &self.print
+    }
+    /// The active parameters. Use `with_params` to change them.
+    pub fn params(&self) -> &RuntimeParams {
+        &self.params
+    }
     /// Accessor for the pre-computed TC LUT (used by parity tests).
     pub fn tc_lut(&self) -> Option<&TcLut> {
         self.tc_lut.as_ref()
@@ -159,7 +193,13 @@ impl Pipeline {
     /// Return a copy of this calibrated pipeline with updated runtime params.
     /// Callers must only use this when the calibration-affecting inputs match
     /// the pipeline that was originally built.
-    pub fn with_params(mut self, params: RuntimeParams) -> Self {
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if a light source name is unknown.
+    pub fn with_params(mut self, params: RuntimeParams) -> Result<Self, String> {
+        enlarger::find_enlarger_illuminant(&params.enlarger.illuminant)?;
+        self.viewing_illuminant = find_viewing_illuminant(&self.film, &self.print, &params)?;
         let mut params = params;
         apply_film_specific_params(&self.film, &mut params);
         self.output_gamut = crate::gamut_compression::OutputGamutCompress::build(
@@ -167,13 +207,17 @@ impl Pipeline {
             &params.io.output_color_space,
         );
         self.params = params;
-        self
+        Ok(self)
     }
 }
 
 impl Pipeline {
     /// Create pipeline without spectral LUT (simplified path).
-    pub fn new(film: Profile, print: Profile, params: RuntimeParams) -> Self {
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if a light source name is unknown.
+    pub fn new(film: Profile, print: Profile, params: RuntimeParams) -> Result<Self, String> {
         // B&W profiles must be resolved on every construction path —
         // an unresolved family would read development-time columns as
         // R/G/B channels.
@@ -184,27 +228,34 @@ impl Pipeline {
             params.enlarger.c_filter_neutral as f64,
             (params.enlarger.m_filter_neutral + params.enlarger.m_filter_shift) as f64,
             (params.enlarger.y_filter_neutral + params.enlarger.y_filter_shift) as f64,
-        );
+        )?;
         let output_gamut = crate::gamut_compression::OutputGamutCompress::build(
             &params.io.output_gamut_compress,
             &params.io.output_color_space,
         );
-        let front_illuminant = film.info.reference_illuminant.clone();
-        Self {
+        let front_illuminant = find_illuminant(&film.info.reference_illuminant)?;
+        let viewing_illuminant = find_viewing_illuminant(&film, &print, &params)?;
+        Ok(Self {
             film,
             print,
             params,
             tc_lut: None,
             mallett_core: None,
             front_illuminant,
+            viewing_illuminant,
             print_exposure_factor: 1.0,
             print_illuminant,
             preflash_raw: [0.0; 3],
             output_gamut,
-        }
+        })
     }
 
     /// Create pipeline with full Hanatos2025 spectral upsampling and calibration.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if a light source name or the upsampling method is
+    /// unknown, or if the spectral data cannot be loaded.
     pub fn new_with_spectral(
         film: Profile,
         print: Profile,
@@ -264,9 +315,9 @@ impl Pipeline {
             })
             .collect();
 
-        let ref_illuminant = select_illuminant(&film.info.reference_illuminant);
-        let ref_illuminant_f64 = select_illuminant_f64(&film.info.reference_illuminant);
-        let mut front_illuminant = film.info.reference_illuminant.clone();
+        let ref_illuminant = find_illuminant(&film.info.reference_illuminant)?;
+        let viewing_illuminant = find_viewing_illuminant(&film, &print, &params)?;
+        let mut front_illuminant = ref_illuminant;
 
         // RGB → film raw upsampler. Default `hanatos2025` builds the spectral tc
         // LUT; `mallett2019` builds a 3×3 reflectance-basis matrix instead (no
@@ -284,7 +335,7 @@ impl Pipeline {
                             &spectra_lut,
                             &sensitivity,
                             &window_params,
-                            ref_illuminant_f64,
+                            ref_illuminant.spd_f64,
                         )
                     } else {
                         spectral_service::compute_tc_lut(&spectra_lut, &sensitivity)
@@ -298,7 +349,7 @@ impl Pipeline {
                         params.io.input_gamut_compress.knee,
                     )?;
                     let tc_lut = if input_gamut.is_active() {
-                        let (rx, ry) = spektrafilm_math::spectral::illuminant_to_xy(ref_illuminant);
+                        let (rx, ry) = spektrafilm_math::spectral::illuminant_to_xy(ref_illuminant.spd);
                         input_gamut.remap(&tc_lut, [rx, ry])
                     } else {
                         tc_lut
@@ -306,12 +357,12 @@ impl Pipeline {
                     (Some(tc_lut), None)
                 }
                 "arctic2026alpha02" => {
-                    front_illuminant = "D65".into();
+                    front_illuminant = find_illuminant("D65")?;
                     let reflectance_lut = spectral_service::load_arctic2026alpha02_lut(data_dir)?;
                     let tc_lut = spectral_service::compute_reflectance_tc_lut(
                         &reflectance_lut,
                         &sensitivity,
-                        ref_illuminant_f64,
+                        ref_illuminant.spd_f64,
                     );
                     let input_gamut = crate::input_gamut::InputGamutCompress::build(
                         &params.io.input_gamut_compress.algorithm,
@@ -319,7 +370,7 @@ impl Pipeline {
                     )?;
                     let tc_lut = if input_gamut.is_active() {
                         let (rx, ry) = spektrafilm_math::spectral::illuminant_to_xy(
-                            select_illuminant(&front_illuminant),
+                            front_illuminant.spd,
                         );
                         input_gamut.remap(&tc_lut, [rx, ry])
                     } else {
@@ -331,7 +382,7 @@ impl Pipeline {
                     None,
                     Some(crate::mallett::compute_core_matrix(
                         &sensitivity,
-                        ref_illuminant_f64,
+                        ref_illuminant.spd_f64,
                     )),
                 ),
                 other => {
@@ -350,7 +401,7 @@ impl Pipeline {
             c_neutral_f64,
             m_neutral_f64 + params.enlarger.m_filter_shift as f64,
             y_neutral_f64 + params.enlarger.y_filter_shift as f64,
-        );
+        )?;
 
         // Midgray sensor raw for the print-exposure normalization — always in
         // sRGB (Python `_rgb_to_film_raw` default), through whichever upsampler
@@ -359,7 +410,7 @@ impl Pipeline {
             if let Some(lut) = &tc_lut {
                 enlarger::midgray_raw_hanatos(
                     lut,
-                    select_illuminant(&front_illuminant),
+                    front_illuminant.spd,
                     params.settings.use_cat16,
                     scale,
                 )
@@ -401,7 +452,7 @@ impl Pipeline {
             y_neutral_f64,
             &film.data.base_density,
             &print_sensitivity,
-        );
+        )?;
 
         // Print exposure normalization — mirror Python's
         // `_compute_exposure_factor_midgray` in
@@ -472,11 +523,41 @@ impl Pipeline {
             tc_lut,
             mallett_core,
             front_illuminant,
+            viewing_illuminant,
             print_exposure_factor,
             print_illuminant,
             preflash_raw,
             output_gamut,
         })
+    }
+
+    /// Exposure correction of the scanner for the active stocks and parameters.
+    fn color_reference(&self) -> ColorReference {
+        ColorReference::compute(&ColorReferenceInputs {
+            film: &self.film,
+            print: &self.print,
+            params: &self.params,
+            print_illuminant: &self.print_illuminant,
+            print_exposure_factor: self.print_exposure_factor,
+            viewing_illuminant: self.viewing_illuminant.spd_f64,
+        })
+    }
+
+    /// Scan the developed film or print.
+    fn scan(
+        &self,
+        density_cmy: &ImageBuf,
+        backend: &dyn ComputeBackend,
+        color_ref: &ColorReference,
+    ) -> ImageBuf {
+        let inputs = stages::scanning::ScanInputs {
+            profile: scanned_profile(&self.film, &self.print, &self.params),
+            params: &self.params,
+            color_ref,
+            gamut: &self.output_gamut,
+            illuminant: self.viewing_illuminant.spd_f64,
+        };
+        stages::scanning::process(density_cmy, &inputs, backend)
     }
 
     pub fn process(&self, image: ImageBuf, backend: &dyn ComputeBackend) -> ImageBuf {
@@ -495,13 +576,7 @@ impl Pipeline {
         // white/black correction is on for a slide or print scan). Computed
         // up front so both the GPU-resident and per-stage paths share it.
         let t = Instant::now();
-        let color_ref = crate::color_reference::ColorReference::compute(
-            &self.film,
-            &self.print,
-            &self.params,
-            &self.print_illuminant,
-            self.print_exposure_factor,
-        );
+        let color_ref = self.color_reference();
         print_stage_timing(stage_timings, "color_reference", t);
 
         // GPU fast path: dispatch the whole filming→printing→scanning chain
@@ -528,7 +603,7 @@ impl Pipeline {
             backend,
             self.tc_lut.as_ref(),
             self.mallett_core.as_ref(),
-            select_illuminant(&self.front_illuminant),
+            self.front_illuminant.spd,
             color_ref.filming_exposure_correction,
         );
         print_stage_timing(stage_timings, "filming_expose", t);
@@ -541,14 +616,7 @@ impl Pipeline {
 
         if self.params.io.scan_film {
             let t = Instant::now();
-            let result = stages::scanning::process(
-                &filmed,
-                &self.film,
-                &self.params,
-                backend,
-                &color_ref,
-                &self.output_gamut,
-            );
+            let result = self.scan(&filmed, backend, &color_ref);
             print_stage_timing(stage_timings, "scanning", t);
             tracing::info!("pipeline: scanning complete (film scan)");
             result
@@ -569,14 +637,7 @@ impl Pipeline {
             tracing::info!("pipeline: printing complete");
             dump_if_env("SPEKTRAFILM_DUMP_PRINT_DENSITY", &printed);
             let t = Instant::now();
-            let result = stages::scanning::process(
-                &printed,
-                &self.print,
-                &self.params,
-                backend,
-                &color_ref,
-                &self.output_gamut,
-            );
+            let result = self.scan(&printed, backend, &color_ref);
             print_stage_timing(stage_timings, "scanning", t);
             tracing::info!("pipeline: scanning complete");
             result
@@ -596,13 +657,7 @@ impl Pipeline {
             return None;
         }
         tracing::info!(backend = backend.name(), "pipeline: borrowed resident start");
-        let color_ref = crate::color_reference::ColorReference::compute(
-            &self.film,
-            &self.print,
-            &self.params,
-            &self.print_illuminant,
-            self.print_exposure_factor,
-        );
+        let color_ref = self.color_reference();
         let out = self.try_gpu_resident(image, backend, &color_ref)?;
         if backend.resident_chain_applies_post_scan() {
             Some(out)
@@ -692,7 +747,7 @@ impl Pipeline {
         // Front pass: hanatos TC LUT lookup, or the mallett 3×3 matmul
         // (`core · M_cs`, same fold as the CPU `expose` dispatch).
         let front = if let Some(tc_lut) = self.tc_lut.as_ref() {
-            let ref_illuminant = select_illuminant(&self.front_illuminant);
+            let ref_illuminant = self.front_illuminant.spd;
             let mut rgb_to_adapted = spektrafilm_math::spectral::build_rgb_to_adapted_xyz(
                 &self.params.io.input_color_space,
                 ref_illuminant,
@@ -790,20 +845,8 @@ impl Pipeline {
 
         // Scanning: viewing illuminant + normalization + combined XYZ→RGB
         // matrix. For scan_film we scan the developed film directly, so the
-        // viewing illuminant and dye-density wavelength count come from the
-        // film, not the print (mirrors the CPU scanning stage, which is
-        // handed `self.film` as its profile when scan_film).
-        let scan_profile = if self.params.io.scan_film {
-            &self.film
-        } else {
-            &self.print
-        };
-        let viewing_illu_f32 = match scan_profile.info.viewing_illuminant.as_str() {
-            "D50" => &spektrafilm_math::spectral::ILLUMINANT_D50[..],
-            "D55" => &spektrafilm_math::spectral::ILLUMINANT_D55[..],
-            "D65" => &spektrafilm_math::spectral::ILLUMINANT_D65[..],
-            _ => &spektrafilm_math::spectral::ILLUMINANT_D50[..],
-        };
+        // dye-density wavelength count comes from the film, not the print.
+        let viewing_illu_f32 = self.viewing_illuminant.spd;
         let viewing_illu: Vec<f64> = viewing_illu_f32.iter().map(|&v| v as f64).collect();
         let n_wl = if self.params.io.scan_film {
             film_channel_density.len()
@@ -1198,26 +1241,6 @@ impl Pipeline {
     }
 }
 
-fn select_illuminant(name: &str) -> &'static [f32] {
-    use spektrafilm_math::spectral;
-    match name {
-        "D50" => &spectral::ILLUMINANT_D50,
-        "D55" => &spectral::ILLUMINANT_D55,
-        "D65" => &spectral::ILLUMINANT_D65,
-        _ => &spectral::ILLUMINANT_D55,
-    }
-}
-
-fn select_illuminant_f64(name: &str) -> &'static [f64] {
-    use spektrafilm_math::spectral;
-    match name {
-        "D50" => &spectral::ILLUMINANT_D50_F64,
-        "D55" => &spectral::ILLUMINANT_D55_F64,
-        "D65" => &spectral::ILLUMINANT_D65_F64,
-        _ => &spectral::ILLUMINANT_D55_F64,
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1269,6 +1292,156 @@ mod tests {
                 dir.gamma_interlayer_b_to_rg,
             );
             assert_eq!(actual, expected, "wrong coupler values for {stock}");
+        }
+    }
+    fn data_dir() -> std::path::PathBuf {
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("../../data")
+    }
+
+    fn all_profiles() -> Vec<Profile> {
+        let mut profiles = Vec::new();
+        for entry in std::fs::read_dir(data_dir().join("profiles")).unwrap() {
+            let path = entry.unwrap().path();
+            if path.extension().is_some_and(|extension| extension == "json") {
+                profiles.push(crate::profile::load_profile(&path).unwrap());
+            }
+        }
+        assert!(!profiles.is_empty(), "no profiles found");
+        profiles
+    }
+
+    #[test]
+    fn all_profile_light_sources_are_known() {
+        for profile in all_profiles() {
+            let info = &profile.info;
+            find_illuminant(&info.viewing_illuminant).unwrap();
+            if profile.is_filming() {
+                find_illuminant(&info.reference_illuminant).unwrap();
+            } else {
+                enlarger::find_enlarger_illuminant(&info.reference_illuminant).unwrap();
+            }
+        }
+    }
+
+    const UNKNOWN_NAME: &str = "candle";
+
+    fn portra_and_endura() -> (Profile, Profile) {
+        let load = |stock| load_profile_by_name(&data_dir(), stock).unwrap();
+        (load("kodak_portra_400"), load("kodak_portra_endura"))
+    }
+
+    /// Check that both constructors reject the input and name the light source.
+    fn assert_constructors_reject(film: Profile, print: Profile, params: RuntimeParams) {
+        let simplified = Pipeline::new(film.clone(), print.clone(), params.clone());
+        let spectral = Pipeline::new_with_spectral(film, print, params, &data_dir());
+        for result in [simplified, spectral] {
+            let error = result.err().expect("the light source is unknown");
+            assert!(error.contains(UNKNOWN_NAME), "{error}");
+        }
+    }
+
+    #[test]
+    fn constructors_reject_unknown_film_light_source() {
+        let (mut film, print) = portra_and_endura();
+        film.info.reference_illuminant = UNKNOWN_NAME.into();
+        assert_constructors_reject(film, print, RuntimeParams::default());
+    }
+
+    #[test]
+    fn constructors_reject_unknown_viewing_light_source() {
+        let (film, mut print) = portra_and_endura();
+        print.info.viewing_illuminant = UNKNOWN_NAME.into();
+        assert_constructors_reject(film, print, RuntimeParams::default());
+    }
+
+    #[test]
+    fn constructors_reject_unknown_enlarger_light_source() {
+        let (film, print) = portra_and_endura();
+        let mut params = RuntimeParams::default();
+        params.enlarger.illuminant = UNKNOWN_NAME.into();
+        assert_constructors_reject(film, print, params);
+    }
+
+    #[test]
+    fn with_params_rejects_unknown_enlarger_light_source() {
+        let (film, print) = portra_and_endura();
+        let mut params = RuntimeParams::default();
+        let pipeline = Pipeline::new(film, print, params.clone()).unwrap();
+        params.enlarger.illuminant = UNKNOWN_NAME.into();
+
+        let error = pipeline.with_params(params).err().unwrap();
+
+        assert!(error.contains(UNKNOWN_NAME), "{error}");
+    }
+
+    #[test]
+    fn with_params_rejects_unknown_viewing_light_source() {
+        let (mut film, print) = portra_and_endura();
+        film.info.viewing_illuminant = UNKNOWN_NAME.into();
+        let mut params = RuntimeParams::default();
+        let pipeline = Pipeline::new(film, print, params.clone()).unwrap();
+        // The film becomes the scanned profile only now.
+        params.io.scan_film = true;
+
+        let error = pipeline.with_params(params).err().unwrap();
+
+        assert!(error.contains(UNKNOWN_NAME), "{error}");
+    }
+
+    /// Render a mid-gray pixel on the default path of the film, as 8-bit levels.
+    fn render_mid_gray(film: Profile) -> [f64; 3] {
+        let mut params = RuntimeParams::default();
+        params.io.scan_film = film.info.target_print.is_none();
+        params.camera.auto_exposure = false;
+        params.film_render.grain.active = false;
+        params.film_render.halation.active = false;
+        params.film_render.glare.active = false;
+        params.print_render.glare.active = false;
+        let print = match &film.info.target_print {
+            Some(stock) => load_profile_by_name(&data_dir(), stock).unwrap(),
+            None => film.clone(),
+        };
+        let mid_gray = spektrafilm_math::precision::from_f64(0.18);
+        let image = ImageBuf::from_data(1, 1, vec![mid_gray; 3]);
+
+        let output = Pipeline::new_with_spectral(film, print, params, &data_dir())
+            .unwrap()
+            .process(image, &spektrafilm_gpu::cpu_backend::CpuBackend);
+
+        output.get(0, 0).map(|value| value as f64 * 255.0)
+    }
+
+    /// Largest difference between the channels of a printed gray, in 8-bit levels.
+    /// Python gives (115, 116, 116) for the tungsten films. Rounded values that
+    /// differ by 1 come from values that differ by less than 2.
+    const PRINT_GRAY_TOLERANCE: f64 = 2.0;
+    /// Slide films have no print step that balances the gray, so the film keeps
+    /// its own small color cast. The largest is about 5 levels (Kodachrome 64).
+    /// The port agrees with Python for the slide films, so this is not a defect.
+    const SLIDE_GRAY_TOLERANCE: f64 = 6.0;
+
+    #[test]
+    fn mid_gray_stays_neutral_on_each_color_film() {
+        for film in all_profiles() {
+            if !(film.is_filming() && film.is_color()) {
+                continue;
+            }
+            let stock = film.info.stock.clone().unwrap();
+            let tolerance = if film.is_positive() {
+                SLIDE_GRAY_TOLERANCE
+            } else {
+                PRINT_GRAY_TOLERANCE
+            };
+
+            let levels = render_mid_gray(film);
+
+            println!("{stock}: {levels:.2?}");
+            let highest = levels.into_iter().fold(f64::MIN, f64::max);
+            let lowest = levels.into_iter().fold(f64::MAX, f64::min);
+            assert!(
+                highest - lowest < tolerance,
+                "{stock} must keep a neutral gray, but gives {levels:.2?}"
+            );
         }
     }
 }

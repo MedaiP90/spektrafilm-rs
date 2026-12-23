@@ -6,8 +6,7 @@ use spektrafilm_math::spectral::{self, N_WAVELENGTHS};
 
 /// TH-KG3 illuminant SPD (tungsten-halogen + Schott KG3 heat filter)
 /// at full f64 precision. Baked from Python's
-/// `standard_illuminant('TH-KG3')`. The f32 fallback drops ~7 digits
-/// per sample and accumulates ~3e-8 in the filtered illuminant.
+/// `standard_illuminant('TH-KG3')`.
 const ILLUMINANT_TH_KG3_F64: [f64; N_WAVELENGTHS] = [
     0.27115487737678473,
     0.2933630241983439,
@@ -90,20 +89,6 @@ const ILLUMINANT_TH_KG3_F64: [f64; N_WAVELENGTHS] = [
     0.4866761911161827,
     0.449539809526992,
     0.41455292589926274,
-];
-
-/// TH-KG3 illuminant SPD (tungsten-halogen + Schott KG3 heat filter).
-/// Baked from Python's `standard_illuminant('TH-KG3')`.
-const ILLUMINANT_TH_KG3: [f32; N_WAVELENGTHS] = [
-    0.271155, 0.293363, 0.315409, 0.336981, 0.358678, 0.380520, 0.403013, 0.426787, 0.451652,
-    0.478065, 0.506671, 0.536658, 0.568077, 0.599922, 0.630515, 0.661222, 0.692091, 0.723665,
-    0.757601, 0.793069, 0.829085, 0.865485, 0.902213, 0.938990, 0.974700, 1.008742, 1.040917,
-    1.071556, 1.100911, 1.131926, 1.163899, 1.196365, 1.230339, 1.268295, 1.306852, 1.342863,
-    1.375710, 1.404628, 1.430895, 1.455403, 1.477179, 1.496412, 1.513666, 1.528069, 1.538146,
-    1.545943, 1.551590, 1.554026, 1.553567, 1.550062, 1.540827, 1.532074, 1.519489, 1.503083,
-    1.479986, 1.459985, 1.436754, 1.403230, 1.371843, 1.340456, 1.301948, 1.264909, 1.226139,
-    1.180212, 1.136868, 1.092653, 1.045243, 1.000479, 0.948058, 0.902381, 0.854665, 0.792226,
-    0.734521, 0.689229, 0.652250, 0.607482, 0.571755, 0.526940, 0.486676, 0.449540, 0.414553,
 ];
 
 /// TH-KG3 + default CMY dichroic filters (C=0, M=65, Y=55) at full f64 precision.
@@ -206,26 +191,42 @@ pub const ILLUMINANT_TH_KG3_DEFAULT_FILTERS: [f32; N_WAVELENGTHS] = [
     0.734521, 0.689229, 0.652250, 0.607482, 0.571755, 0.526940, 0.486676, 0.449540, 0.414553,
 ];
 
+/// Find the light source of the enlarger by name.
+///
+/// `TH-KG3` is an enlarger lamp only, so the standard light sources do not contain it.
+///
+/// # Errors
+///
+/// Returns an error that contains `name` if the light source is unknown.
+pub(crate) fn find_enlarger_illuminant(name: &str) -> Result<&'static [f64], String> {
+    if name == "TH-KG3" {
+        return Ok(&ILLUMINANT_TH_KG3_F64);
+    }
+    Ok(spectral::find_illuminant(name)?.spd_f64)
+}
+
 /// Compute filtered enlarger illuminant with CMY dichroic filters.
 ///
 /// Filter values are in Kodak CC units: 100 = 1.0 density = 90% reduction.
 /// For the default TH-KG3 + (C=0, M=65, Y=55) configuration, uses the exact
 /// baked values from the Python reference to ensure parity.
+///
+/// # Errors
+///
+/// Returns an error if `illuminant_name` is unknown.
 pub fn enlarger_filtered_illuminant(
     illuminant_name: &str,
     c_filter: f32,
     m_filter: f32,
     y_filter: f32,
-) -> Vec<f32> {
-    enlarger_filtered_illuminant_f64(
+) -> Result<Vec<f32>, String> {
+    let filtered = enlarger_filtered_illuminant_f64(
         illuminant_name,
         c_filter as f64,
         m_filter as f64,
         y_filter as f64,
-    )
-    .into_iter()
-    .map(|v| v as f32)
-    .collect()
+    )?;
+    Ok(filtered.into_iter().map(|v| v as f32).collect())
 }
 
 /// Compute filtered enlarger illuminant in f64 (Python parity).
@@ -235,28 +236,26 @@ pub fn enlarger_filtered_illuminant(
 /// ~5-7 digit precision drop from `as f32` propagates through
 /// `10^(-cc/100)` to a ~4e-8 shift in the filtered illuminant, which
 /// is the seed of the print stage's parity drift.
+///
+/// # Errors
+///
+/// Returns an error if `illuminant_name` is unknown.
 pub fn enlarger_filtered_illuminant_f64(
     illuminant_name: &str,
     c_filter: f64,
     m_filter: f64,
     y_filter: f64,
-) -> Vec<f64> {
+) -> Result<Vec<f64>, String> {
     // Fast path: use baked f64 values for default TH-KG3 configuration
     if illuminant_name == "TH-KG3"
         && (c_filter - 0.0).abs() < 0.01
         && (m_filter - 65.0).abs() < 0.01
         && (y_filter - 55.0).abs() < 0.01
     {
-        return ILLUMINANT_TH_KG3_DEFAULT_FILTERS_F64.to_vec();
+        return Ok(ILLUMINANT_TH_KG3_DEFAULT_FILTERS_F64.to_vec());
     }
 
-    let light_source: Vec<f64> = match illuminant_name {
-        "TH-KG3" => ILLUMINANT_TH_KG3_F64.to_vec(),
-        "D50" => spectral::ILLUMINANT_D50_F64.to_vec(),
-        "D55" => spectral::ILLUMINANT_D55_F64.to_vec(),
-        "D65" => spectral::ILLUMINANT_D65_F64.to_vec(),
-        _ => ILLUMINANT_TH_KG3.iter().map(|&v| v as f64).collect(),
-    };
+    let light_source = find_enlarger_illuminant(illuminant_name)?;
 
     let dichroics = dichroic_filters_f64();
     let filter_cc = [c_filter, m_filter, y_filter];
@@ -281,7 +280,7 @@ pub fn enlarger_filtered_illuminant_f64(
         filtered[i] = light_source[i] * total;
     }
 
-    filtered
+    Ok(filtered)
 }
 
 /// Spatially-constant raw 3-vector added to every print pixel's exposure
@@ -293,6 +292,10 @@ pub fn enlarger_filtered_illuminant_f64(
 /// at neutral plus the preflash Y/M shifts), integrated against the print
 /// sensitivity, and scaled by `preflash_exposure`. Returns `[0; 3]` when
 /// preflash is off, so the runtime path stays inert by default.
+///
+/// # Errors
+///
+/// Returns an error if the enlarger light source is unknown.
 pub fn compute_preflash_raw(
     enlarger: &crate::params::EnlargerParams,
     c_neutral: f64,
@@ -300,16 +303,16 @@ pub fn compute_preflash_raw(
     y_neutral: f64,
     base_density: &[f64],
     print_sensitivity: &[[f64; 3]],
-) -> [f64; 3] {
+) -> Result<[f64; 3], String> {
     if enlarger.preflash_exposure <= 0.0 {
-        return [0.0; 3];
+        return Ok([0.0; 3]);
     }
     let preflash_illuminant = enlarger_filtered_illuminant_f64(
         &enlarger.illuminant,
         c_neutral,
         m_neutral + enlarger.preflash_m_filter_shift as f64,
         y_neutral + enlarger.preflash_y_filter_shift as f64,
-    );
+    )?;
     let n_wl = preflash_illuminant
         .len()
         .min(base_density.len())
@@ -325,7 +328,7 @@ pub fn compute_preflash_raw(
         }
     }
     let e = enlarger.preflash_exposure as f64;
-    [raw[0] * e, raw[1] * e, raw[2] * e]
+    Ok([raw[0] * e, raw[1] * e, raw[2] * e])
 }
 
 /// f64 dichroic filter curves.

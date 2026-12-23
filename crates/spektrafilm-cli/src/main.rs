@@ -1,7 +1,7 @@
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result, anyhow, bail};
 use clap::{Parser, Subcommand};
 use spektrafilm_core::params::RuntimeParams;
 use spektrafilm_core::pipeline::Pipeline;
@@ -245,21 +245,8 @@ fn cmd_process(
 
     // Run pipeline (with full Hanatos2025 spectral upsampling)
     let t = Instant::now();
-    let pipeline = Pipeline::new_with_spectral(film, print, params, data_dir).unwrap_or_else(|e| {
-        eprintln!("Warning: spectral LUT not available ({e}), using simplified path");
-        Pipeline::new(
-            profile::load_profile_by_name(data_dir, film_name).unwrap(),
-            profile::load_profile_by_name(data_dir, &print_stock).unwrap(),
-            {
-                let mut p = RuntimeParams::default();
-                p.io.scan_film = scan_film;
-                if ext == "png" {
-                    p.io.input_color_space = "sRGB".to_string();
-                }
-                p
-            },
-        )
-    });
+    let pipeline = Pipeline::new_with_spectral(film, print, params, data_dir)
+        .map_err(|e| anyhow!("cannot build the pipeline: {e}"))?;
     let result = if iters > 1 {
         // Warm-cache bench: process the image `iters` times in the same backend
         // instance. The first iteration pays shader-compile cost; subsequent ones
@@ -372,7 +359,8 @@ fn cmd_export_lut(
     params.camera.auto_exposure = false;
 
     let backend = spektrafilm_gpu::select_backend();
-    let pipeline = Pipeline::new(film, print, params);
+    let pipeline = Pipeline::new(film, print, params)
+        .map_err(|e| anyhow!("cannot build the pipeline: {e}"))?;
 
     // Generate LUT: sample the pipeline on a uniform grid
     let s = size as usize;

@@ -36,7 +36,7 @@ mod integration_tests {
         let backend = spektrafilm_gpu::cpu_backend::CpuBackend;
         let img = ImageBuf::from_data(8, 8, vec![from_f64(0.184); 8 * 8 * 3]);
 
-        let pipeline = Pipeline::new(film, print, params);
+        let pipeline = Pipeline::new(film, print, params).unwrap();
         let result = pipeline.process(img, &backend);
 
         assert_eq!(result.width, 8);
@@ -205,7 +205,7 @@ mod integration_tests {
         let backend = spektrafilm_gpu::cpu_backend::CpuBackend;
         let img = ImageBuf::from_data(4, 4, vec![from_f64(0.184); 4 * 4 * 3]);
 
-        let pipeline = Pipeline::new(film, print, params);
+        let pipeline = Pipeline::new(film, print, params).unwrap();
         let result = pipeline.process(img, &backend);
         let mean: Scalar =
             result.data.iter().copied().sum::<Scalar>() / result.data.len() as Scalar;
@@ -236,10 +236,11 @@ mod integration_tests {
 
         let pipeline = Pipeline::new_with_spectral(film, print, params.clone(), &dir)
             .unwrap()
-            .with_params(params);
+            .with_params(params)
+            .unwrap();
         assert_eq!(
             pipeline
-                .params
+                .params()
                 .film_render
                 .dir_couplers
                 .gamma_samelayer_rgb,
@@ -303,7 +304,9 @@ mod integration_tests {
         params.print_render.glare.active = glare_active;
 
         let img = ImageBuf::from_data(8, 8, vec![from_f64(0.001); 8 * 8 * 3]);
-        Pipeline::new(film, print, params).process(img, &spektrafilm_gpu::cpu_backend::CpuBackend)
+        Pipeline::new(film, print, params)
+            .unwrap()
+            .process(img, &spektrafilm_gpu::cpu_backend::CpuBackend)
     }
 
     #[test]
@@ -361,7 +364,7 @@ mod debug_tests {
         let img = ImageBuf::from_data(1, 1, vec![gray, gray, gray]);
         eprintln!("Input: {:?}", img.get(0, 0));
 
-        let ref_illuminant = stages::filming::select_illuminant(&film.info.reference_illuminant);
+        let ref_illuminant = &spektrafilm_math::spectral::ILLUMINANT_D55;
         let log_raw =
             stages::filming::expose(&img, &film, &params, &backend, None, None, ref_illuminant, 1.0);
         eprintln!("log_raw: {:?}", log_raw.get(0, 0));
@@ -370,16 +373,19 @@ mod debug_tests {
         eprintln!("density_cmy: {:?}", density_cmy.get(0, 0));
 
         // Use simplified printing path for debug trace
-        let printed = stages::printing::process(&density_cmy, &film, &print, &params, &backend);
+        let printed = stages::printing::process(&density_cmy, &film, &print, &params, &backend).unwrap();
         eprintln!("density_print: {:?}", printed.get(0, 0));
         let density_print = printed;
         let rgb_out = stages::scanning::scan(
             &density_print,
-            &print,
-            &params,
+            &stages::scanning::ScanInputs {
+                profile: &print,
+                params: &params,
+                color_ref: &crate::color_reference::ColorReference::identity(),
+                gamut: &crate::gamut_compression::OutputGamutCompress::identity(),
+                illuminant: &spektrafilm_math::spectral::ILLUMINANT_D50_F64,
+            },
             &backend,
-            &crate::color_reference::ColorReference::identity(),
-            &crate::gamut_compression::OutputGamutCompress::identity(),
         );
         eprintln!("rgb_out: {:?}", rgb_out.get(0, 0));
     }

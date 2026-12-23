@@ -155,14 +155,32 @@ fn scan_spectral_via_lut(
     out
 }
 
+/// What the scanner needs, in addition to the image and the backend.
+#[derive(Clone, Copy)]
+pub struct ScanInputs<'a> {
+    /// The scanned film or print.
+    pub profile: &'a Profile,
+    pub params: &'a RuntimeParams,
+    pub color_ref: &'a crate::color_reference::ColorReference,
+    pub gamut: &'a crate::gamut_compression::OutputGamutCompress,
+    /// Viewing light source of `profile`. It must have full f64 precision:
+    /// f32 values cause a drift of ~5e-6 after the sum over 81 wavelengths.
+    pub illuminant: &'a [f64],
+}
+
+/// Scan a developed film or print.
 pub fn scan(
     density_cmy: &ImageBuf,
-    profile: &Profile,
-    params: &RuntimeParams,
+    inputs: &ScanInputs<'_>,
     backend: &dyn ComputeBackend,
-    color_ref: &crate::color_reference::ColorReference,
-    gamut: &crate::gamut_compression::OutputGamutCompress,
 ) -> ImageBuf {
+    let ScanInputs {
+        profile,
+        params,
+        color_ref,
+        gamut,
+        illuminant,
+    } = *inputs;
     // Python parity — channel_density / base_density are f64 in the JSON profile.
     let channel_density: Vec<[f64; 3]> = profile
         .data
@@ -178,11 +196,6 @@ pub fn scan(
         .collect();
     let base_density: Vec<f64> = profile.data.base_density.clone();
 
-    let illuminant_f32 = select_illuminant(&profile.info.viewing_illuminant);
-    // Use the full-precision f64 illuminant — the f32 → f64 promotion of
-    // the f32 constants drops ~7 digits per sample and accumulates ~5e-6
-    // of drift in the scan stage after the 81-wavelength reduction.
-    let illuminant: Vec<f64> = select_illuminant_f64(&profile.info.viewing_illuminant).to_vec();
     let n_wl = illuminant
         .len()
         .min(channel_density.len())
@@ -246,7 +259,7 @@ pub fn scan(
             density_cmy,
             &channel_density,
             &base_density,
-            &illuminant,
+            illuminant,
             normalization,
             &adapt,
             &base_xyz_to_rgb,
@@ -261,7 +274,7 @@ pub fn scan(
             density_cmy,
             &channel_density,
             &base_density,
-            &illuminant,
+            illuminant,
             normalization,
             &adapt,
             &base_xyz_to_rgb,
@@ -416,31 +429,10 @@ fn rgb_to_rgb_identity_matrix(name: &str) -> [[f64; 3]; 3] {
 
 pub fn process(
     density_cmy: &ImageBuf,
-    profile: &Profile,
-    params: &RuntimeParams,
+    inputs: &ScanInputs<'_>,
     backend: &dyn ComputeBackend,
-    color_ref: &crate::color_reference::ColorReference,
-    gamut: &crate::gamut_compression::OutputGamutCompress,
 ) -> ImageBuf {
-    scan(density_cmy, profile, params, backend, color_ref, gamut)
-}
-
-fn select_illuminant(name: &str) -> &'static [f32] {
-    match name {
-        "D50" => &spectral::ILLUMINANT_D50,
-        "D55" => &spectral::ILLUMINANT_D55,
-        "D65" => &spectral::ILLUMINANT_D65,
-        _ => &spectral::ILLUMINANT_D50,
-    }
-}
-
-pub fn select_illuminant_f64(name: &str) -> &'static [f64] {
-    match name {
-        "D50" => &spectral::ILLUMINANT_D50_F64,
-        "D55" => &spectral::ILLUMINANT_D55_F64,
-        "D65" => &spectral::ILLUMINANT_D65_F64,
-        _ => &spectral::ILLUMINANT_D50_F64,
-    }
+    scan(density_cmy, inputs, backend)
 }
 
 fn output_colorspace_from_xyz_f64(name: &str) -> [[f64; 3]; 3] {

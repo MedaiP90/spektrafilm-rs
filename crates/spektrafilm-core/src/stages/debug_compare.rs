@@ -351,12 +351,12 @@ mod tests {
         let img = ImageBuf::from_data(1, 1, vec![from_f64(0.184); 3]);
         let log_raw = crate::stages::filming::expose(
             &img,
-            &pipeline.film,
-            &pipeline.params,
+            pipeline.film(),
+            pipeline.params(),
             &backend,
             pipeline.tc_lut(),
             None,
-            crate::stages::filming::select_illuminant(&pipeline.film.info.reference_illuminant),
+            &spectral::ILLUMINANT_D55,
             1.0,
         );
         check(
@@ -370,7 +370,7 @@ mod tests {
         );
 
         let density_cmy =
-            crate::stages::filming::develop(&log_raw, &pipeline.film, &pipeline.params, &backend);
+            crate::stages::filming::develop(&log_raw, pipeline.film(), pipeline.params(), &backend);
         check(
             "cmy_film",
             density_cmy.get(0, 0),
@@ -383,9 +383,9 @@ mod tests {
 
         let log_raw_print = crate::stages::printing::expose_calibrated(
             &density_cmy,
-            &pipeline.film,
-            &pipeline.print,
-            &pipeline.params,
+            pipeline.film(),
+            pipeline.print(),
+            pipeline.params(),
             &backend,
             pipeline.print_illuminant_slice(),
             pipeline.print_exposure_factor(),
@@ -404,8 +404,8 @@ mod tests {
 
         let density_print = crate::stages::printing::develop(
             &log_raw_print,
-            &pipeline.print,
-            &pipeline.params,
+            pipeline.print(),
+            pipeline.params(),
             &backend,
         );
         check(

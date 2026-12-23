@@ -25,6 +25,10 @@ Python reference: [andreavolpato/spektrafilm](https://github.com/andreavolpato/s
 - **No OpenBLAS on Linux.** The Linux build no longer downloads and compiles OpenBLAS. The CPU path uses the same pure Rust loop as the Windows build. macOS still uses Accelerate.
 - **Provia and Velvia.** Fujifilm Provia 100F and Velvia 100 now use their own DIR coupler values, as in the Python reference. Before, they used the general slide film values.
 - **No glare on direct film scans.** Viewing glare now applies only to prints, as in the Python reference. Before, it made the deep shadows of film scans too bright.
+- **Tungsten and projector light sources.** Kodak Vision3 200T and 500T now use tungsten light for the exposure. Prints on Kodak 2383 and 2393 now use the cinema projector light for viewing. Before, the port used daylight, and the tungsten films had a strong blue cast.
+- **Unknown light sources.** An unknown light source name is now an error. `Pipeline::new` and `Pipeline::with_params` now return a `Result`, as `Pipeline::new_with_spectral` does.
+- **Read-only pipeline fields.** The `film`, `print`, and `params` fields of `Pipeline` are now methods. Use `Pipeline::with_params` to change the parameters.
+- **Command line errors.** The command line tool now stops with an error if it cannot build the pipeline. Before, it rendered with a simplified path and default parameters.
 - **wgpu 27.** The GPU backend and the GUI now use wgpu 27 (before, wgpu 24).
 - **GPU failures.** After a GPU failure, the wgpu backend writes a warning and finishes the render on the CPU. Before, the render stopped with a panic.
 

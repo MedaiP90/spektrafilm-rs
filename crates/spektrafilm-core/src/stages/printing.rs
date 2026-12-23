@@ -360,19 +360,23 @@ pub fn process_with_calibration(
 }
 
 /// Full printing stage (simplified — computes illuminant internally).
+///
+/// # Errors
+///
+/// Returns an error if the enlarger light source is unknown.
 pub fn process(
     cmy_film: &ImageBuf,
     film: &Profile,
     print: &Profile,
     params: &RuntimeParams,
     backend: &dyn ComputeBackend,
-) -> ImageBuf {
+) -> Result<ImageBuf, String> {
     let illuminant: Vec<f64> = crate::enlarger::enlarger_filtered_illuminant_f64(
         &params.enlarger.illuminant,
         params.enlarger.c_filter_neutral as f64,
         (params.enlarger.m_filter_neutral + params.enlarger.m_filter_shift) as f64,
         (params.enlarger.y_filter_neutral + params.enlarger.y_filter_shift) as f64,
-    );
+    )?;
     // f64 throughout for Python parity.
     let channel_density: Vec<[f64; 3]> = film
         .data
@@ -430,7 +434,7 @@ pub fn process(
         // The simplified path predates calibration and has no preflash plumbing.
         [0.0; 3],
     );
-    develop(&log_raw, print, params, backend)
+    Ok(develop(&log_raw, print, params, backend))
 }
 
 fn compute_midgray_film_density(cmy_film: &ImageBuf) -> [f64; 3] {

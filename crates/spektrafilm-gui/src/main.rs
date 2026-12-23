@@ -406,7 +406,7 @@ impl App {
         if self.pipeline_cache_key.as_deref() == Some(key.as_str())
             && let Some(pipeline) = self.pipeline_cache.as_ref()
         {
-            return Ok((pipeline.clone().with_params(params.clone()), t.elapsed().as_secs_f32() * 1000.0));
+            return Ok((pipeline.clone().with_params(params.clone())?, t.elapsed().as_secs_f32() * 1000.0));
         }
 
         let film = profile::load_profile_by_name(&self.data_dir, film_name)
@@ -472,11 +472,11 @@ impl App {
                     };
                     let scale_ms = t_scale.elapsed().as_secs_f32() * 1000.0;
                     params.io.upscale_factor = 1.0;
-                    let pipeline = pipeline_template.with_params(params);
+                    let pipeline = pipeline_template.with_params(params)?;
                     let t = Instant::now();
                     let output = match scaled_image {
                         Some(image) => pipeline.process(image, backend.as_ref()),
-                        None if pipeline.params.io.scan_film && pipeline.film.is_positive() => {
+                        None if pipeline.params().io.scan_film && pipeline.film().is_positive() => {
                             pipeline.process((*image).clone(), backend.as_ref())
                         }
                         None => pipeline

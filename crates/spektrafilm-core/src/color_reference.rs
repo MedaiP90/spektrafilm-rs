@@ -35,7 +35,21 @@ use spektrafilm_math::spectral::{self, CMF_Y_F64};
 use crate::params::RuntimeParams;
 use crate::profile::Profile;
 use crate::stages::printing::compute_single_pixel_raw;
-use crate::stages::scanning::select_illuminant_f64;
+
+/// The stocks and the calibration values that a `ColorReference` depends on.
+#[derive(Clone, Copy)]
+pub struct ColorReferenceInputs<'a> {
+    pub film: &'a Profile,
+    pub print: &'a Profile,
+    pub params: &'a RuntimeParams,
+    /// Filtered light source of the enlarger, as the printing stage uses it.
+    pub print_illuminant: &'a [f64],
+    /// Midgray normalization, as the printing stage uses it.
+    pub print_exposure_factor: f64,
+    /// Viewing light source of the scanned profile: the film if `scan_film`
+    /// is set, else the print.
+    pub viewing_illuminant: &'a [f64],
+}
 
 /// Pre-computed scanner exposure correction for the active stocks/params.
 #[derive(Clone, Copy, Debug)]
@@ -90,34 +104,17 @@ impl ColorReference {
     /// scanner white/black correction is on AND one of the two faithful
     /// paths (slide or print) applies; other combos get no correction.
     ///
-    /// `print_illuminant` is the enlarger's filtered illuminant and
-    /// `print_exposure_factor` the midgray normalization — both already
-    /// computed by the pipeline for the printing stage and reused here so the
+    /// The inputs reuse the calibration values of the printing stage, so the
     /// print references match `_film_cmy_to_print_log_raw` exactly.
-    pub fn compute(
-        film: &Profile,
-        print: &Profile,
-        params: &RuntimeParams,
-        print_illuminant: &[f64],
-        print_exposure_factor: f64,
-    ) -> Self {
-        let white_corr = params.scanner.white_correction;
-        let black_corr = params.scanner.black_correction;
-        if !white_corr && !black_corr {
+    pub fn compute(inputs: &ColorReferenceInputs<'_>) -> Self {
+        let params = inputs.params;
+        if !params.scanner.white_correction && !params.scanner.black_correction {
             return Self::identity();
         }
-        if params.io.scan_film && film.is_positive() {
-            Self::compute_slide(film, params, white_corr, black_corr)
-        } else if !params.io.scan_film && print.is_negative() {
-            Self::compute_print(
-                film,
-                print,
-                params,
-                print_illuminant,
-                print_exposure_factor,
-                white_corr,
-                black_corr,
-            )
+        if params.io.scan_film && inputs.film.is_positive() {
+            Self::compute_slide(inputs)
+        } else if !params.io.scan_film && inputs.print.is_negative() {
+            Self::compute_print(inputs)
         } else {
             // scan_film+negative ("do not correct negative film scans"), or
             // a combo Python doesn't support (positive paper) — no correction.
@@ -127,24 +124,24 @@ impl ColorReference {
 
     /// Slide path: scan the film directly; references are the film at zero /
     /// maximum dye density and the correction shifts the *filming* exposure.
-    fn compute_slide(
-        film: &Profile,
-        params: &RuntimeParams,
-        white_corr: bool,
-        black_corr: bool,
-    ) -> Self {
+    fn compute_slide(inputs: &ColorReferenceInputs<'_>) -> Self {
+        let ColorReferenceInputs {
+            film,
+            params,
+            viewing_illuminant,
+            ..
+        } = *inputs;
         // Scan spectral inputs come from the film (scan_film scans the film).
         let channel_density = profile_channel_density(film);
         let base_density = film.data.base_density.clone();
-        let illuminant: Vec<f64> = select_illuminant_f64(&film.info.viewing_illuminant).to_vec();
-        let normalization = scan_normalization(&illuminant, &channel_density);
+        let normalization = scan_normalization(viewing_illuminant, &channel_density);
 
         let scan_y = |cmy: [f64; 3]| -> f64 {
             scan_reference_y(
                 cmy,
                 &channel_density,
                 &base_density,
-                &illuminant,
+                viewing_illuminant,
                 normalization,
             )
         };
@@ -155,8 +152,7 @@ impl ColorReference {
         let y_white = scan_y([0.0, 0.0, 0.0]);
         let y_black = scan_y(cmy_black);
 
-        let (m, q, midgray_corrected) =
-            build_remap(y_white, y_black, params, white_corr, black_corr);
+        let (m, q, midgray_corrected) = build_remap(y_white, y_black, params);
 
         // Filming exposure correction: find the log-exposure that yields the
         // corrected vs uncorrected midgray density, shift by the ratio.
@@ -193,16 +189,15 @@ impl ColorReference {
     /// the references are *print* densities. The correction shifts the
     /// *printing* raw exposure. Mirrors the `in_print=True` branch of
     /// `_update_cmy_black_white_references` + `black_white_printing_exposure_correction`.
-    #[allow(clippy::too_many_arguments)]
-    fn compute_print(
-        film: &Profile,
-        print: &Profile,
-        params: &RuntimeParams,
-        print_illuminant: &[f64],
-        print_exposure_factor: f64,
-        white_corr: bool,
-        black_corr: bool,
-    ) -> Self {
+    fn compute_print(inputs: &ColorReferenceInputs<'_>) -> Self {
+        let ColorReferenceInputs {
+            film,
+            print,
+            params,
+            print_illuminant,
+            print_exposure_factor,
+            viewing_illuminant,
+        } = *inputs;
         // Reference film densities, mirroring `PrintingStage.expose`:
         //   black = -grain.density_min, white = nanmax(film.density_curves).
         let gmin = params.film_render.grain.density_min;
@@ -253,22 +248,20 @@ impl ColorReference {
         // Scan those densities through the print profile → reference luminances.
         let print_channel_density = profile_channel_density(print);
         let print_base_density = print.data.base_density.clone();
-        let illuminant: Vec<f64> = select_illuminant_f64(&print.info.viewing_illuminant).to_vec();
-        let normalization = scan_normalization(&illuminant, &print_channel_density);
+        let normalization = scan_normalization(viewing_illuminant, &print_channel_density);
         let scan_y = |cmy: [f64; 3]| -> f64 {
             scan_reference_y(
                 cmy,
                 &print_channel_density,
                 &print_base_density,
-                &illuminant,
+                viewing_illuminant,
                 normalization,
             )
         };
         let y_black = scan_y(cmy_black);
         let y_white = scan_y(cmy_white);
 
-        let (m, q, midgray_corrected) =
-            build_remap(y_white, y_black, params, white_corr, black_corr);
+        let (m, q, midgray_corrected) = build_remap(y_white, y_black, params);
 
         // Printing exposure correction: interp the corrected vs uncorrected
         // midgray density against the *print* curve, which rises with
@@ -340,9 +333,9 @@ fn build_remap(
     y_white: f64,
     y_black: f64,
     params: &RuntimeParams,
-    white_corr: bool,
-    black_corr: bool,
 ) -> (f64, f64, f64) {
+    let white_corr = params.scanner.white_correction;
+    let black_corr = params.scanner.black_correction;
     let mut white_level = remove_srgb_cctf(params.scanner.white_level as f64);
     let mut black_level = remove_srgb_cctf(params.scanner.black_level as f64);
     if black_corr && !white_corr {
@@ -528,13 +521,14 @@ mod parity_tests {
         params.film_render.grain.active = false;
 
         let pipeline = Pipeline::new_with_spectral(film, print, params, &dir).unwrap();
-        let cref = ColorReference::compute(
-            &pipeline.film,
-            &pipeline.print,
-            &pipeline.params,
-            pipeline.print_illuminant_slice(),
-            pipeline.print_exposure_factor(),
-        );
+        let cref = ColorReference::compute(&ColorReferenceInputs {
+            film: pipeline.film(),
+            print: pipeline.print(),
+            params: pipeline.params(),
+            print_illuminant: pipeline.print_illuminant_slice(),
+            print_exposure_factor: pipeline.print_exposure_factor(),
+            viewing_illuminant: &spectral::ILLUMINANT_D50_F64,
+        });
 
         assert!(cref.has_remap(), "print path must build a luminance remap");
         let (m, q) = cref.xyz_remap.unwrap();
