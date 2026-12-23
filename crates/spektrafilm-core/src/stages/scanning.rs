@@ -281,12 +281,9 @@ pub fn scan(
     // glare in RGB space by pre-multiplying the illuminant XYZ through the same matrix.
     //   Python: rgb = M @ (xyz + g*illu) = M@xyz + g*(M@illu)
     //   Rust:   rgb = M @ xyz; then rgb += g * (M@illu)
-    let glare = if params.io.scan_film {
-        &params.film_render.glare
-    } else {
-        &params.print_render.glare
-    };
-    if glare.active && glare.percent > 0.0 {
+    // A direct film scan gets no glare, as in Python.
+    let glare = &params.print_render.glare;
+    if !params.io.scan_film && glare.active && glare.percent > 0.0 {
         // Illuminant XYZ (Y=1) from the SPD (matches Python `contract('k,kl->l', illu, CMFs)/norm`).
         // Use the unnormalized integration here — the scaling cancels because we apply M next.
         let mut illu_xyz = [0.0f64; 3];

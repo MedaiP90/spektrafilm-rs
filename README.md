@@ -24,6 +24,7 @@ Python reference: [andreavolpato/spektrafilm](https://github.com/andreavolpato/s
 - **Rust version.** The minimum Rust version is now 1.88.
 - **No OpenBLAS on Linux.** The Linux build no longer downloads and compiles OpenBLAS. The CPU path uses the same pure Rust loop as the Windows build. macOS still uses Accelerate.
 - **Provia and Velvia.** Fujifilm Provia 100F and Velvia 100 now use their own DIR coupler values, as in the Python reference. Before, they used the general slide film values.
+- **No glare on direct film scans.** Viewing glare now applies only to prints, as in the Python reference. Before, it made the deep shadows of film scans too bright.
 
 ## What it does
 

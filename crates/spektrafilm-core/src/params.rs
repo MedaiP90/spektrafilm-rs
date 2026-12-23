@@ -447,6 +447,8 @@ pub struct FilmRenderingParams {
     pub halation: HalationParams,
     #[serde(default)]
     pub dir_couplers: DirCouplersParams,
+    /// The engine does not use this field, because only a print gets glare.
+    /// It stays here so that old parameter files continue to load.
     #[serde(default)]
     pub glare: GlareParams,
 }

@@ -1042,16 +1042,10 @@ impl Pipeline {
         };
 
         // Glare in the resident chain — applied after scan_spectral on the
-        // final RGB buffer. Mirrors the CPU lognormal + blur + add. The CPU
-        // scanning stage reads `film_render.glare` on the scan_film path and
-        // `print_render.glare` on the print path — follow the same choice.
-        let glare_params = if self.params.io.scan_film {
-            &self.params.film_render.glare
-        } else {
-            &self.params.print_render.glare
-        };
-        let glare = if glare_params.active && glare_params.percent > 0.0 {
-            let g = glare_params;
+        // final RGB buffer. Mirrors the CPU lognormal + blur + add. As on the
+        // CPU, only a print gets glare. A direct film scan gets none.
+        let g = &self.params.print_render.glare;
+        let glare = if !self.params.io.scan_film && g.active && g.percent > 0.0 {
             // LogNormal parameters (same derivation as `compute_random_glare_amount`).
             let m = g.percent as f64;
             let s = (g.roughness * g.percent) as f64;

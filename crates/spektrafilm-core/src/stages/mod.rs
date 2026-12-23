@@ -281,6 +281,52 @@ mod integration_tests {
             "slide scan has too many white-clipped samples: {clipped_high}/{total}"
         );
     }
+
+    /// Render a dark image on the CPU, without grain and halation.
+    /// `glare_active` sets the film glare and the print glare.
+    fn render_dark_image(
+        film_name: &str,
+        print_name: &str,
+        scan_film: bool,
+        glare_active: bool,
+    ) -> ImageBuf {
+        let dir = data_dir();
+        let film = profile::load_profile_by_name(&dir, film_name).unwrap();
+        let print = profile::load_profile_by_name(&dir, print_name).unwrap();
+
+        let mut params = RuntimeParams::default();
+        params.io.scan_film = scan_film;
+        params.camera.auto_exposure = false;
+        params.film_render.grain.active = false;
+        params.film_render.halation.active = false;
+        params.film_render.glare.active = glare_active;
+        params.print_render.glare.active = glare_active;
+
+        let img = ImageBuf::from_data(8, 8, vec![from_f64(0.001); 8 * 8 * 3]);
+        Pipeline::new(film, print, params).process(img, &spektrafilm_gpu::cpu_backend::CpuBackend)
+    }
+
+    #[test]
+    fn slide_film_scan_gets_no_glare() {
+        let render = |glare_active| {
+            let film = "kodak_ektachrome_100";
+            render_dark_image(film, film, true, glare_active)
+        };
+        assert!(
+            RuntimeParams::default().film_render.glare.active,
+            "film glare must be on by default, or this test checks nothing"
+        );
+        assert_eq!(render(true).data, render(false).data);
+    }
+
+    #[test]
+    fn print_gets_glare() {
+        let render = |glare_active| {
+            let (film, print) = ("kodak_portra_400", "kodak_portra_endura");
+            render_dark_image(film, print, false, glare_active)
+        };
+        assert_ne!(render(true).data, render(false).data);
+    }
 }
 
 #[cfg(test)]
