@@ -142,7 +142,7 @@ GPU preview path uses wgpu compute shaders (`crates/spektrafilm-shaders/wgsl/`).
 
 ```
 crates/
-  spektrafilm-math/    f64 reference math (spectral, interp, PCHIP, RNG, vForce bindings)
+  spektrafilm-math/    f64 reference math (spectral, interp, PCHIP, RNG, matrix multiplication, vForce bindings)
   spektrafilm-model/   stochastic + physical models (grain, halation, DIR couplers, glare)
   spektrafilm-core/    pipeline orchestration, profiles, stage definitions
   spektrafilm-gpu/     ComputeBackend trait + CPU (rayon, plus Accelerate on macOS) and wgpu backends

@@ -3770,8 +3770,6 @@ dependencies = [
 name = "spektrafilm-core"
 version = "0.1.2"
 dependencies = [
- "blas-src",
- "cblas",
  "image 0.25.10",
  "libm",
  "rayon",
@@ -3788,10 +3786,7 @@ dependencies = [
 name = "spektrafilm-gpu"
 version = "0.1.2"
 dependencies = [
- "accelerate-src",
- "blas-src",
  "bytemuck",
- "cblas",
  "cudarc",
  "pollster",
  "rayon",
@@ -3831,7 +3826,9 @@ dependencies = [
 name = "spektrafilm-math"
 version = "0.1.2"
 dependencies = [
+ "blas-src",
  "byteorder",
+ "cblas",
  "half",
  "libm",
  "rand",

@@ -4,54 +4,9 @@
 /// Port of Python `compute_hanatos2025_tc_lut` and `_load_hanatos2025_spectra_lut`.
 use std::path::Path;
 
+use spektrafilm_math::gemm::{Transpose, dgemm};
 use spektrafilm_math::npy;
 use spektrafilm_math::spectral::{self, N_WAVELENGTHS, TcLut};
-
-// Link Accelerate on macOS for the spectra→tc_lut contraction (matches
-// Python's opt_einsum + numpy summation pattern bit-for-bit). Other systems
-// use the Rust loop in `dgemm_no_transpose`.
-#[cfg(target_os = "macos")]
-#[allow(unused_imports)]
-use blas_src as _;
-
-fn dgemm_no_transpose(a: &[f64], b: &[f64], c: &mut [f64], m: usize, n: usize, k: usize) {
-    assert_eq!(a.len(), m * k, "dgemm_no_transpose: a.len() != m*k");
-    assert_eq!(b.len(), k * n, "dgemm_no_transpose: b.len() != k*n");
-    assert_eq!(c.len(), m * n, "dgemm_no_transpose: c.len() != m*n");
-
-    #[cfg(target_os = "macos")]
-    unsafe {
-        cblas::dgemm(
-            cblas::Layout::RowMajor,
-            cblas::Transpose::None,
-            cblas::Transpose::None,
-            m as i32,
-            n as i32,
-            k as i32,
-            1.0,
-            a,
-            k as i32,
-            b,
-            n as i32,
-            0.0,
-            c,
-            n as i32,
-        );
-    }
-
-    #[cfg(not(target_os = "macos"))]
-    {
-        for row in 0..m {
-            for col in 0..n {
-                let mut sum = 0.0f64;
-                for kk in 0..k {
-                    sum += a[row * k + kk] * b[kk * n + col];
-                }
-                c[row * n + col] = sum;
-            }
-        }
-    }
-}
 
 /// Load the spectra LUT from the .npy file.
 /// Shape: (size, size, 81) — maps tc coordinates → 81-wavelength spectra.
@@ -312,7 +267,15 @@ pub fn compute_tc_lut_with_window(
         }
     }
     let mut data = vec![0.0f64; n_pix * channels];
-    dgemm_no_transpose(&spec_f64, &sw_flat, &mut data, n_pix, channels, n_wl);
+    dgemm(
+        &spec_f64,
+        &sw_flat,
+        &mut data,
+        n_pix,
+        channels,
+        n_wl,
+        Transpose::None,
+    );
 
     TcLut {
         size,

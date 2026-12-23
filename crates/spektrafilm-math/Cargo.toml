@@ -19,3 +19,9 @@ half = "2.7"
 libm.workspace = true
 rand_mt = "5"
 rustfft.workspace = true
+
+[target.'cfg(target_os = "macos")'.dependencies]
+# Native BLAS for CPU spectral integration — matches numpy's
+# Accelerate-backed einsum bit-exactly on macOS.
+cblas = "0.4"
+blas-src = { version = "0.10", features = ["accelerate"] }

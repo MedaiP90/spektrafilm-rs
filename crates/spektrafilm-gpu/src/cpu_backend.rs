@@ -1,95 +1,12 @@
 use rayon::prelude::*;
+use spektrafilm_math::gemm::{Transpose, dgemm};
 use spektrafilm_math::image::ImageBuf;
 use spektrafilm_math::precision::{Scalar, from_f32, from_f64, to_f32};
 use spektrafilm_math::spectral;
 
 use crate::{ComputeBackend, Lut3D};
 
-// Link Accelerate on macOS, so that `cblas_dgemm` is available. Other
-// systems use the Rust loop in `dgemm_blas` and need no native BLAS.
-#[cfg(target_os = "macos")]
-#[allow(unused_imports)]
-use blas_src as _;
-
 use spektrafilm_math::vforce::exp10_inplace;
-
-#[derive(Clone, Copy)]
-enum Transpose {
-    None,
-    Ordinary,
-}
-
-/// Single-call dgemm `C[M×N] = A[M×K] · op(B)` in row-major layout.
-///
-/// We deliberately issue ONE `cblas_dgemm` over the full M rather than
-/// splitting M across rayon and dispatching one dgemm per chunk: macOS
-/// Accelerate's BLAS is not safe to enter concurrently from multiple
-/// threads — concurrent calls corrupt memory and segfault
-/// intermittently (reproduced on the scan_film path; latent for every
-/// concurrent caller). A single call lets Accelerate parallelise
-/// internally and keeps numpy bit-parity, since each output row's
-/// K-element dot product was always computed inside one dgemm anyway.
-///
-/// Systems other than macOS use a Rust loop that is parallel over the rows.
-///
-/// `trans_b` controls whether B is transposed on the fly; `b` is
-/// passed verbatim to BLAS in row-major layout with leading dimension
-/// `ldb`.
-#[allow(clippy::too_many_arguments)]
-fn dgemm_blas(
-    a: &[f64],
-    b: &[f64],
-    c: &mut [f64],
-    m: usize,
-    n: usize,
-    k: usize,
-    trans_b: Transpose,
-    ldb: i32,
-) {
-    assert_eq!(a.len(), m * k, "dgemm_blas: a.len() != m*k");
-    assert_eq!(c.len(), m * n, "dgemm_blas: c.len() != m*n");
-    #[cfg(target_os = "macos")]
-    unsafe {
-        cblas::dgemm(
-            cblas::Layout::RowMajor,
-            cblas::Transpose::None,
-            match trans_b {
-                Transpose::None => cblas::Transpose::None,
-                Transpose::Ordinary => cblas::Transpose::Ordinary,
-            },
-            m as i32,
-            n as i32,
-            k as i32,
-            1.0,
-            a,
-            k as i32,
-            b,
-            ldb,
-            0.0,
-            c,
-            n as i32,
-        );
-    }
-    #[cfg(not(target_os = "macos"))]
-    {
-        let _ = ldb;
-        c.par_chunks_exact_mut(n)
-            .enumerate()
-            .for_each(|(row, crow)| {
-                for col in 0..n {
-                    let mut sum = 0.0f64;
-                    for kk in 0..k {
-                        let bv = match trans_b {
-                            Transpose::None => b[kk * n + col],
-                            Transpose::Ordinary => b[col * k + kk],
-                        };
-                        sum += a[row * k + kk] * bv;
-                    }
-                    crow[col] = sum;
-                }
-            });
-    }
-}
 
 pub struct CpuBackend;
 
@@ -218,7 +135,7 @@ fn spectral_to_proj_tiled(
         let tpx = (n_pix - start).min(TILE);
         let spec = &mut spectral[..tpx * n_wl];
         // GEMM 1: spec [tpx × n_wl] = density [tpx × 3] · channel_densityᵀ [3 × n_wl]
-        dgemm_blas(
+        dgemm(
             &density_f64[start * 3..(start + tpx) * 3],
             cd_flat,
             spec,
@@ -226,7 +143,6 @@ fn spectral_to_proj_tiled(
             n_wl,
             3,
             Transpose::Ordinary,
-            3,
         );
         // Three-pass vForce: -(d + base) → 10^x → ×illuminant (NaN→0).
         spec.par_chunks_mut(ROWS_PER_TASK * n_wl).for_each(|chunk| {
@@ -250,7 +166,7 @@ fn spectral_to_proj_tiled(
             }
         });
         // GEMM 2: out [tpx × 3] = spec [tpx × n_wl] · proj [n_wl × 3]
-        dgemm_blas(
+        dgemm(
             spec,
             proj_flat,
             &mut out[start * 3..(start + tpx) * 3],
@@ -258,7 +174,6 @@ fn spectral_to_proj_tiled(
             3,
             n_wl,
             Transpose::None,
-            3,
         );
         start += tpx;
     }
@@ -411,7 +326,7 @@ pub fn scan_spectral_cpu(
     // ── rgb = xyz_adapted @ xyz_to_rgb.T
     let xyz_to_rgb_flat: Vec<f64> = xyz_to_rgb.iter().flat_map(|r| [r[0], r[1], r[2]]).collect();
     let mut rgb_flat = vec![0.0f64; n_pix * 3];
-    dgemm_blas(
+    dgemm(
         &xyz_flat,
         &xyz_to_rgb_flat,
         &mut rgb_flat,
@@ -419,7 +334,6 @@ pub fn scan_spectral_cpu(
         3,
         3,
         Transpose::Ordinary,
-        3,
     );
 
     let mut rgb = ImageBuf::new(density_cmy.width, density_cmy.height);
