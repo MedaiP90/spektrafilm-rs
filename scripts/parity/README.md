@@ -46,7 +46,12 @@ The GPU test renders 3 films in sRGB. If no GPU is available, it prints a
 `SKIPPED` message and passes. Set `SPEKTRAFILM_REQUIRE_GPU=1` in CI to make a
 missing GPU a failure.
 
-Auto exposure, grain, halation, glare, the unsharp mask, and all blurs are off.
+Two more GPU tests set halation or the DIR coupler blur to on, with the same
+limits. They enlarge the test image 8 times and use a small film format, so that
+the blurs are many pixels wide.
+
+In the other tests, auto exposure, grain, halation, glare, the unsharp mask, and
+all blurs are off. No test here compares halation with Python.
 Thus these tests do not find an error in those effects.
 
 ## Scripts

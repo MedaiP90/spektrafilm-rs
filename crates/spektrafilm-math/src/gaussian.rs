@@ -2,6 +2,40 @@ use crate::image::ImageBuf;
 use crate::precision::{Scalar, ZERO, from_f32, from_f64};
 use rayon::prelude::*;
 
+/// From this sigma, the blur uses the recursive filter.
+const RECURSIVE_MIN_SIGMA: f64 = 3.0;
+/// Prevents a division by zero. A kernel this narrow does not blur.
+const MIN_KERNEL_SIGMA: f32 = 1e-6;
+
+/// The filter that `gaussian_blur_channel` uses for a sigma. A GPU backend can
+/// run the same filter to get the same result.
+pub enum GaussianFilter {
+    /// Convolution with a kernel of odd length.
+    Kernel(Vec<Scalar>),
+    /// Recursive filter, forward and then backward along each line.
+    Recursive(RecursiveCoefficients),
+}
+
+impl GaussianFilter {
+    pub fn for_sigma(sigma: f32) -> Self {
+        let sigma = from_f32(sigma.max(MIN_KERNEL_SIGMA));
+        if sigma < from_f64(RECURSIVE_MIN_SIGMA) {
+            Self::Kernel(make_gaussian_kernel(sigma, fir_radius(sigma)))
+        } else {
+            Self::Recursive(RecursiveCoefficients::for_sigma(sigma))
+        }
+    }
+}
+
+/// Coefficients of `w[j] = a * x[j] + b1 * w[j-1] + b2 * w[j-2] + b3 * w[j-3]`.
+#[derive(Clone, Copy, Debug)]
+pub struct RecursiveCoefficients {
+    pub a: Scalar,
+    pub b1: Scalar,
+    pub b2: Scalar,
+    pub b3: Scalar,
+}
+
 /// Separable Gaussian blur on an ImageBuf.
 ///
 /// Uses FIR convolution for small sigma (<= 3.0) and recursive IIR
@@ -28,6 +62,11 @@ pub fn gaussian_blur_channel(data: &[Scalar], w: u32, h: u32, sigma: f32) -> Vec
     chan
 }
 
+/// Gaussians that approximate an exponential: amplitude, and sigma / decay length.
+/// Python: `_EXPONENTIAL_GAUSSIAN_FITS[3]`.
+pub const EXPONENTIAL_GAUSSIAN_FIT: [(f64, f64); 3] =
+    [(0.1633, 0.5360), (0.6496, 1.5236), (0.1870, 2.7684)];
+
 /// Sum-of-3-Gaussians approximation of an isotropic 2D exponential PSF
 /// `exp(-r / decay) / (2π · decay²)`. Matches Python's
 /// `fast_exponential_filter` with `n_gaussians=3` bit-for-bit (same
@@ -40,12 +79,10 @@ pub fn exponential_filter_channel(
     h: u32,
     decay_constant: f32,
 ) -> Vec<Scalar> {
-    // Python `_EXPONENTIAL_GAUSSIAN_FITS[3]` — amplitude, σ / decay.
-    const FIT: [(f64, f64); 3] = [(0.1633, 0.5360), (0.6496, 1.5236), (0.1870, 2.7684)];
     let n = data.len();
     let mut result = vec![ZERO; n];
     let decay_f64 = decay_constant as f64;
-    for &(amp, ratio) in &FIT {
+    for &(amp, ratio) in &EXPONENTIAL_GAUSSIAN_FIT {
         let sigma_k = (ratio * decay_f64) as f32;
         let component = gaussian_blur_channel(data, w, h, sigma_k);
         let amp_s = from_f64(amp);
@@ -95,11 +132,24 @@ fn blur_1d_parallel(
     // Python `_dispatch_2d`: `sigma >= SMALL_SIGMA_MAX (=3.0) → IIR`,
     // strictly less → FIR. We use the same `>=` boundary so σ exactly
     // at 3.0 doesn't pick a different branch than Python.
-    if sigma < from_f64(3.0) {
+    if sigma < from_f64(RECURSIVE_MIN_SIGMA) {
         fir_blur_1d(src, dst, w, h, sigma, horizontal);
     } else {
         iir_blur_1d(src, dst, w, h, sigma, horizontal);
     }
+}
+
+/// Half-width of the FIR kernel.
+fn fir_radius(sigma: Scalar) -> usize {
+    // Python `_gaussian_kernel_1d`: `radius = int(truncate * sigma + 0.5)`
+    // with `truncate=3.0`. `int(x)` on a non-negative float truncates
+    // toward zero, which for `truncate·sigma + 0.5` is the standard
+    // "round half up" rule. `(x + 0.5) as usize` produces the same
+    // value as Python's `int(x + 0.5)` for all positive inputs we
+    // care about. Rust used to use `.ceil()` here, which biases the
+    // radius up by 1 when `truncate·sigma` lands at a half-integer
+    // and changes the FIR kernel size — measurable parity drift.
+    (from_f64(3.0) * sigma + from_f64(0.5)) as usize
 }
 
 /// FIR Gaussian blur (truncated kernel). Good for small sigma.
@@ -111,15 +161,7 @@ fn fir_blur_1d(
     sigma: Scalar,
     horizontal: bool,
 ) {
-    // Python `_gaussian_kernel_1d`: `radius = int(truncate * sigma + 0.5)`
-    // with `truncate=3.0`. `int(x)` on a non-negative float truncates
-    // toward zero, which for `truncate·sigma + 0.5` is the standard
-    // "round half up" rule. `(x + 0.5) as usize` produces the same
-    // value as Python's `int(x + 0.5)` for all positive inputs we
-    // care about. Rust used to use `.ceil()` here, which biases the
-    // radius up by 1 when `truncate·sigma` lands at a half-integer
-    // and changes the FIR kernel size — measurable parity drift.
-    let radius = (from_f64(3.0) * sigma + from_f64(0.5)) as usize;
+    let radius = fir_radius(sigma);
     let kernel = make_gaussian_kernel(sigma, radius);
 
     if horizontal {
@@ -156,6 +198,28 @@ fn fir_blur_1d(
     }
 }
 
+impl RecursiveCoefficients {
+    fn for_sigma(sigma: Scalar) -> Self {
+        // Compute IIR coefficients (Young-van Vliet, 3rd order)
+        let q = if sigma >= from_f64(2.5) {
+            from_f64(0.98711) * sigma - from_f64(0.96330)
+        } else {
+            from_f64(3.97156) - from_f64(4.14554) * (from_f64(1.0) - from_f64(0.26891) * sigma).sqrt()
+        };
+
+        let q2 = q * q;
+        let q3 = q2 * q;
+
+        let b0 =
+            from_f64(1.57825) + from_f64(2.44413) * q + from_f64(1.4281) * q2 + from_f64(0.422205) * q3;
+        let b1 = (from_f64(2.44413) * q + from_f64(2.85619) * q2 + from_f64(1.26661) * q3) / b0;
+        let b2 = -(from_f64(1.4281) * q2 + from_f64(1.26661) * q3) / b0;
+        let b3 = (from_f64(0.422205) * q3) / b0;
+        let a = from_f64(1.0) - b1 - b2 - b3;
+        Self { a, b1, b2, b3 }
+    }
+}
+
 /// Young-van Vliet recursive IIR Gaussian blur. Good for large sigma.
 ///
 /// Reference: I.T. Young, L.J. van Vliet, "Recursive implementation of the
@@ -168,22 +232,7 @@ fn iir_blur_1d(
     sigma: Scalar,
     horizontal: bool,
 ) {
-    // Compute IIR coefficients (Young-van Vliet, 3rd order)
-    let q = if sigma >= from_f64(2.5) {
-        from_f64(0.98711) * sigma - from_f64(0.96330)
-    } else {
-        from_f64(3.97156) - from_f64(4.14554) * (from_f64(1.0) - from_f64(0.26891) * sigma).sqrt()
-    };
-
-    let q2 = q * q;
-    let q3 = q2 * q;
-
-    let b0 =
-        from_f64(1.57825) + from_f64(2.44413) * q + from_f64(1.4281) * q2 + from_f64(0.422205) * q3;
-    let b1 = (from_f64(2.44413) * q + from_f64(2.85619) * q2 + from_f64(1.26661) * q3) / b0;
-    let b2 = -(from_f64(1.4281) * q2 + from_f64(1.26661) * q3) / b0;
-    let b3 = (from_f64(0.422205) * q3) / b0;
-    let a = from_f64(1.0) - b1 - b2 - b3;
+    let RecursiveCoefficients { a, b1, b2, b3 } = RecursiveCoefficients::for_sigma(sigma);
 
     if horizontal {
         dst.par_chunks_exact_mut(w)

@@ -1,11 +1,7 @@
 // Per-channel variant of add_scaled: `dst[i,c] += scale[c] * src[i,c]`.
 //
-// Used by halation's final additive step where the halation strength
-// `a_tot[c] = halation_strength[c] * halation_amount` differs per
-// channel (e.g. Portra is `(0.05, 0.015, 0.0)` — blue gets no halation
-// at all). Averaging the scalar value produces a uniform cool halo
-// around bright edges; the per-channel variant preserves the film's
-// chromatic halation signature.
+// Used by the diffusion filter, where the weight of each Gaussian is
+// different for each channel.
 
 struct Params {
     n_pixels: u32,

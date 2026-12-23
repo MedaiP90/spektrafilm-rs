@@ -107,6 +107,11 @@ fn gaussian_kernel_f32(sigma: f32) -> (u32, Vec<f32>) {
     )
 }
 
+/// The blur kernels have one width for all channels.
+fn channel_mean(widths: [f32; 3]) -> f32 {
+    widths.iter().sum::<f32>() / 3.0
+}
+
 fn launch_2d(width: u32, height: u32) -> LaunchConfig {
     LaunchConfig {
         grid_dim: (width.div_ceil(16), height.div_ceil(16), 1),
@@ -1487,8 +1492,8 @@ impl CudaBackend {
         let mut tail = self.alloc_f32(n_pixels as usize * 3)?;
         let mut acc = self.alloc_f32(n_pixels as usize * 3)?;
 
-        self.blur_device(img, scratch, &mut core, width, height, hp.scatter_core_px)?;
-        self.blur_device(img, scratch, &mut tail, width, height, hp.scatter_tail_px)?;
+        self.blur_device(img, scratch, &mut core, width, height, channel_mean(hp.scatter_core_px))?;
+        self.blur_device(img, scratch, &mut tail, width, height, channel_mean(hp.scatter_tail_px))?;
         {
             let [tr, tg, tb] = hp.scatter_tail_weight;
             let mut launch = self.stream.launch_builder(&self.scatter_mix_kernel);
@@ -1516,7 +1521,7 @@ impl CudaBackend {
                 }
             }
             for (k, wk) in decay.into_iter().enumerate() {
-                let sigma = hp.halation_first_sigma_px * ((k as f32) + 1.0).sqrt();
+                let sigma = channel_mean(hp.halation_first_sigma_px) * ((k as f32) + 1.0).sqrt();
                 self.blur_device(img, scratch, &mut core, width, height, sigma)?;
                 self.add_scaled(&core, n_pixels, wk, k == 0, &mut acc)?;
             }

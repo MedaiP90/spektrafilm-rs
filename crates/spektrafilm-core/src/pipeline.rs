@@ -925,9 +925,8 @@ impl Pipeline {
         let print_norm_factor = self.print_exposure_factor * print_exposure_scale;
 
         // Halation in the resident chain — only built when the halation
-        // stage is active. Mirrors `apply_halation_um`: averages the
-        // per-channel µm sigmas, converts to pixel space, and passes the
-        // resulting scalars to the shaders.
+        // stage is active. Mirrors `apply_halation_um`, with the per-channel
+        // widths converted from µm to pixels.
         let halation = if self.params.film_render.halation.active {
             let pix_um = stages::filming::pixel_size_um(
                 self.params.camera.film_format_mm,
@@ -936,8 +935,9 @@ impl Pipeline {
             );
             let h = &self.params.film_render.halation;
             // GPU shaders take f32 — narrow at the boundary.
-            let avg_f64 = |a: [f64; 3]| (a[0] + a[1] + a[2]) / 3.0;
-            let strength_avg = (avg_f64(h.halation_strength) * h.halation_amount) as f32;
+            let to_px = |widths_um: [f64; 3], spatial_scale: f64| {
+                widths_um.map(|width| (width * spatial_scale / pix_um as f64) as f32)
+            };
             let a_tot = [
                 (h.halation_strength[0] * h.halation_amount) as f32,
                 (h.halation_strength[1] * h.halation_amount) as f32,
@@ -945,21 +945,18 @@ impl Pipeline {
             ];
             Some(spektrafilm_gpu::HalationGpuParams {
                 scatter_amount: h.scatter_amount as f32,
-                scatter_core_px: (avg_f64(h.scatter_core_um) * h.scatter_spatial_scale
-                    / pix_um as f64) as f32,
-                scatter_tail_px: (avg_f64(h.scatter_tail_um) * h.scatter_spatial_scale
-                    / pix_um as f64) as f32,
+                scatter_core_px: to_px(h.scatter_core_um, h.scatter_spatial_scale),
+                scatter_tail_px: to_px(h.scatter_tail_um, h.scatter_spatial_scale),
                 scatter_tail_weight: [
                     h.scatter_tail_weight[0] as f32,
                     h.scatter_tail_weight[1] as f32,
                     h.scatter_tail_weight[2] as f32,
                 ],
-                halation_amount: h.halation_amount as f32,
-                halation_strength_avg: strength_avg,
                 halation_a_tot: a_tot,
-                halation_first_sigma_px: (avg_f64(h.halation_first_sigma_um)
-                    * h.halation_spatial_scale
-                    / pix_um as f64) as f32,
+                halation_first_sigma_px: to_px(
+                    h.halation_first_sigma_um,
+                    h.halation_spatial_scale,
+                ),
                 halation_n_bounces: h.halation_n_bounces,
                 halation_bounce_decay: h.halation_bounce_decay as f32,
                 halation_renormalize: h.halation_renormalize,
@@ -981,6 +978,12 @@ impl Pipeline {
                 image.height,
             );
             let dir = &self.params.film_render.dir_couplers;
+            // As on the CPU, a size of 0 also disables the tail.
+            let diffusion_tail_weight = if dir.diffusion_size_um > 0.0 {
+                dir.diffusion_tail_weight
+            } else {
+                0.0
+            };
             let matrix = spektrafilm_model::couplers::compute_dir_couplers_matrix(
                 dir.gamma_samelayer_rgb,
                 dir.gamma_interlayer_r_to_gb,
@@ -1036,7 +1039,7 @@ impl Pipeline {
                 pix_um,
                 dir.diffusion_size_um,
                 dir.diffusion_tail_um,
-                dir.diffusion_tail_weight,
+                diffusion_tail_weight,
                 self.film.is_positive(),
                 self.params.film_render.density_curve_gamma as f64,
             ))

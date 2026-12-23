@@ -36,6 +36,13 @@ const GPU_FILMS: [&str; 3] = [
     "fujifilm_provia_100f",
 ];
 
+/// Each pixel of the test image becomes a square of this size, which gives hard
+/// color edges with space for the blurs.
+const BLUR_TEST_SCALE: u32 = 8;
+/// A small film format gives the pixel size of a crop from a large photo (about
+/// 8 um). The blurs then have a width of many pixels.
+const BLUR_TEST_FILM_FORMAT_MM: f32 = 4.0;
+
 /// When this variable is set, a missing GPU is a failure and not a skipped test.
 const REQUIRE_GPU_VARIABLE: &str = "SPEKTRAFILM_REQUIRE_GPU";
 
@@ -129,13 +136,36 @@ fn reference_params(film: &Profile, output_space: &str) -> RuntimeParams {
 }
 
 fn reference_pipeline(film: &str, output_space: &str) -> Pipeline {
+    adjusted_pipeline(film, output_space, |_| {})
+}
+
+/// The reference pipeline with some changed settings.
+fn adjusted_pipeline(
+    film: &str,
+    output_space: &str,
+    adjust: impl Fn(&mut RuntimeParams),
+) -> Pipeline {
     let film = load_profile_by_name(&data_dir(), film).unwrap();
     let print = match &film.info.target_print {
         Some(stock) => load_profile_by_name(&data_dir(), stock).unwrap(),
         None => film.clone(),
     };
-    let params = reference_params(&film, output_space);
+    let mut params = reference_params(&film, output_space);
+    adjust(&mut params);
     Pipeline::new_with_spectral(film, print, params, &data_dir()).unwrap()
+}
+
+/// Make each pixel a square of `scale` x `scale` pixels.
+fn enlarge(image: &ImageBuf, scale: u32) -> ImageBuf {
+    let (width, height) = (image.width * scale, image.height * scale);
+    let mut data = Vec::with_capacity((width * height * 3) as usize);
+    for y in 0..height {
+        for x in 0..width {
+            let start = ((y / scale * image.width + x / scale) * 3) as usize;
+            data.extend_from_slice(&image.data[start..start + 3]);
+        }
+    }
+    ImageBuf::from_data(width, height, data)
 }
 
 #[test]
@@ -171,8 +201,8 @@ fn cpu_matches_python_reference() {
     );
 }
 
-#[test]
-fn gpu_matches_cpu() {
+/// Compare the GPU with the CPU for each film in `GPU_FILMS`.
+fn assert_gpu_matches_cpu(test: &str, input: &ImageBuf, adjust: impl Fn(&mut RuntimeParams)) {
     // The backend reports the cause of a GPU failure only as a log message.
     let _log_guard = tracing_subscriber::fmt().with_test_writer().set_default();
 
@@ -182,17 +212,16 @@ fn gpu_matches_cpu() {
             "no GPU is available, but {REQUIRE_GPU_VARIABLE} is set"
         );
         // Cargo hides the output of `eprintln!` when a test passes.
-        writeln!(io::stderr(), "SKIPPED gpu_matches_cpu: no GPU is available").unwrap();
+        writeln!(io::stderr(), "SKIPPED {test}: no GPU is available").unwrap();
         return;
     };
-    let input = read_image("input.f32");
 
     for film in GPU_FILMS {
-        let pipeline = reference_pipeline(film, "sRGB");
+        let pipeline = adjusted_pipeline(film, "sRGB", &adjust);
         let expected = pipeline.process(input.clone(), &CpuBackend);
         // `process` continues on the CPU after a GPU failure, which hides the failure.
         let output = pipeline
-            .process_resident_borrowed(&input, &gpu)
+            .process_resident_borrowed(input, &gpu)
             .unwrap_or_else(|| panic!("{film}, sRGB: the {} render failed", gpu.name()));
 
         let Difference { mean, max } = Difference::between(&output, &expected);
@@ -203,4 +232,28 @@ fn gpu_matches_cpu() {
              maximum difference {max:.4} (limit {GPU_MAX_LIMIT}) levels"
         );
     }
+}
+
+#[test]
+fn gpu_matches_cpu() {
+    assert_gpu_matches_cpu("gpu_matches_cpu", &read_image("input.f32"), |_| {});
+}
+
+#[test]
+fn gpu_matches_cpu_with_halation() {
+    let input = enlarge(&read_image("input.f32"), BLUR_TEST_SCALE);
+    assert_gpu_matches_cpu("gpu_matches_cpu_with_halation", &input, |params| {
+        params.camera.film_format_mm = BLUR_TEST_FILM_FORMAT_MM;
+        params.film_render.halation.active = true;
+    });
+}
+
+#[test]
+fn gpu_matches_cpu_with_coupler_diffusion() {
+    let input = enlarge(&read_image("input.f32"), BLUR_TEST_SCALE);
+    let default_size_um = RuntimeParams::default().film_render.dir_couplers.diffusion_size_um;
+    assert_gpu_matches_cpu("gpu_matches_cpu_with_coupler_diffusion", &input, |params| {
+        params.camera.film_format_mm = BLUR_TEST_FILM_FORMAT_MM;
+        params.film_render.dir_couplers.diffusion_size_um = default_size_um;
+    });
 }

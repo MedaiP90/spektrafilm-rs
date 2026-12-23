@@ -4,6 +4,18 @@ This file lists the changes of this fork. The fork starts from
 [turbasvin/spektrafilm-rs](https://github.com/turbasvin/spektrafilm-rs)
 version 0.1.2, commit `9dd59b0`.
 
+## Unreleased
+
+### Changes that can break a caller
+
+- `HalationGpuParams`: `scatter_core_px`, `scatter_tail_px`, and `halation_first_sigma_px` now have one value for each channel. The fields `halation_amount` and `halation_strength_avg` do not exist any more, because no backend used them.
+
+### Fixed
+
+- Halation on the wgpu backend now agrees with the CPU. Before, it used one Gaussian for the scatter tail (the CPU uses a sum of three), the mean blur width of the three channels, and a different filter for large blurs.
+- The DIR coupler blur on the wgpu backend now also uses the sum of three Gaussians for its tail.
+- A coupler `diffusion_size_um` of 0 now also disables the tail of the blur on the GPU backends, as on the CPU.
+
 ## 0.1.2-inverso.1
 
 The Python reference is
