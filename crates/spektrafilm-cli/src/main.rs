@@ -6,7 +6,7 @@ use clap::{Parser, Subcommand};
 use spektrafilm_core::data_source::DirSource;
 use spektrafilm_core::params::RuntimeParams;
 use spektrafilm_core::pipeline::Pipeline;
-use spektrafilm_core::profile::{self, ListedProfile};
+use spektrafilm_core::profile::{self, ListedProfile, Profile};
 use spektrafilm_math::image::ImageBuf;
 
 #[derive(Parser)]
@@ -23,7 +23,7 @@ struct Cli {
 enum Commands {
     /// Process an image through the film simulation pipeline.
     Process {
-        /// Input image (TIFF, EXR, or PNG).
+        /// Input image (TIFF, PNG, or camera RAW).
         input: PathBuf,
         /// Output image path.
         #[arg(short, long)]
@@ -72,7 +72,7 @@ enum Commands {
         #[arg(long)]
         paper: Option<String>,
         /// LUT cube size (e.g. 33, 65).
-        #[arg(long, default_value = "33")]
+        #[arg(long, default_value = "33", value_parser = clap::value_parser!(u32).range(2..=256))]
         size: u32,
         /// Output .cube file path.
         #[arg(short, long)]
@@ -136,6 +136,24 @@ fn main() -> Result<()> {
     Ok(())
 }
 
+/// Load the film profile and the print profile, and give the name of the print
+/// profile. Without `paper_name`, it is the target print of the film.
+fn load_film_and_print(
+    data_dir: &Path,
+    film_name: &str,
+    paper_name: Option<&str>,
+) -> Result<(Profile, Profile, String)> {
+    let film = profile::load_profile_by_name(data_dir, film_name)
+        .with_context(|| format!("loading film profile: {film_name}"))?;
+    let print_stock = paper_name
+        .or(film.info.target_print.as_deref())
+        .map(str::to_string)
+        .context("no paper specified and film has no target_print — use --paper, or --scan-film with `process`")?;
+    let print = profile::load_profile_by_name(data_dir, &print_stock)
+        .with_context(|| format!("loading print profile: {print_stock}"))?;
+    Ok((film, print, print_stock))
+}
+
 #[allow(clippy::too_many_arguments)]
 fn cmd_process(
     input: &Path,
@@ -153,21 +171,9 @@ fn cmd_process(
 
     // Load profiles
     let t = Instant::now();
-    let film = profile::load_profile_by_name(data_dir, film_name)
-        .with_context(|| format!("loading film profile: {film_name}"))?;
-
-    let print_stock = if scan_film {
-        film_name.to_string()
-    } else if let Some(p) = paper_name {
-        p.to_string()
-    } else if let Some(ref target) = film.info.target_print {
-        target.clone()
-    } else {
-        bail!("no paper specified and film has no target_print — use --paper or --scan-film");
-    };
-
-    let print = profile::load_profile_by_name(data_dir, &print_stock)
-        .with_context(|| format!("loading print profile: {print_stock}"))?;
+    // A film scan has no paper: the film profile takes its place.
+    let paper_name = if scan_film { Some(film_name) } else { paper_name };
+    let (film, print, _) = load_film_and_print(data_dir, film_name, paper_name)?;
     eprintln!("Profiles loaded: {} ms", t.elapsed().as_millis());
 
     // Load params (defaults + optional overrides)
@@ -331,62 +337,20 @@ fn cmd_export_lut(
     output: &Path,
     data_dir: &Path,
 ) -> Result<()> {
-    let film = profile::load_profile_by_name(data_dir, film_name)
-        .with_context(|| format!("loading film profile: {film_name}"))?;
-
-    let print_stock = if let Some(p) = paper_name {
-        p.to_string()
-    } else if let Some(ref target) = film.info.target_print {
-        target.clone()
-    } else {
-        bail!("no paper specified and film has no target_print");
-    };
-    let print = profile::load_profile_by_name(data_dir, &print_stock)
-        .with_context(|| format!("loading print profile: {print_stock}"))?;
-
-    let mut params = RuntimeParams::default();
-    params.film_render.grain.active = false;
-    params.film_render.halation.active = false;
-    params.film_render.dir_couplers.active = false;
-    params.camera.auto_exposure = false;
+    let (film, print, print_stock) = load_film_and_print(data_dir, film_name, paper_name)?;
 
     let backend = spektrafilm_gpu::select_backend();
-    let pipeline = Pipeline::new(film, print, params)
+    let pipeline = Pipeline::new_with_spectral(film, print, lut_params(), data_dir)
         .map_err(|e| anyhow!("cannot build the pipeline: {e}"))?;
 
-    // Generate LUT: sample the pipeline on a uniform grid
-    let s = size as usize;
-    let mut cube_data = String::new();
-    cube_data.push_str(&format!("# Created by spektrafilm-rs\n"));
-    cube_data.push_str(&format!(
-        "TITLE \"spektrafilm {film_name} → {print_stock}\"\n"
-    ));
-    cube_data.push_str(&format!("LUT_3D_SIZE {size}\n"));
-    cube_data.push_str("\n");
+    eprintln!("Generating {size}x{size}x{size} CUBE LUT...");
+    let rendered = pipeline.process(lut_grid_image(size), backend.as_ref());
 
-    eprintln!("Generating {s}x{s}x{s} CUBE LUT...");
-
-    for bi in 0..s {
-        for gi in 0..s {
-            for ri in 0..s {
-                let r = ri as f32 / (s - 1) as f32;
-                let g = gi as f32 / (s - 1) as f32;
-                let b = bi as f32 / (s - 1) as f32;
-
-                let img = ImageBuf::from_data(
-                    1,
-                    1,
-                    vec![
-                        spektrafilm_math::precision::from_f32(r),
-                        spektrafilm_math::precision::from_f32(g),
-                        spektrafilm_math::precision::from_f32(b),
-                    ],
-                );
-                let out = pipeline.process(img, backend.as_ref());
-                let px = out.get(0, 0);
-                cube_data.push_str(&format!("{:.6} {:.6} {:.6}\n", px[0], px[1], px[2]));
-            }
-        }
+    let mut cube_data = format!(
+        "# Created by spektrafilm-rs\nTITLE \"spektrafilm {film_name} → {print_stock}\"\nLUT_3D_SIZE {size}\n\n"
+    );
+    for px in rendered.pixels() {
+        cube_data.push_str(&format!("{:.6} {:.6} {:.6}\n", px[0], px[1], px[2]));
     }
 
     std::fs::write(output, &cube_data)
@@ -396,6 +360,36 @@ fn cmd_export_lut(
 }
 
 /// Load an image from TIFF or PNG into an ImageBuf (f32, linear, [0-1]).
+/// Parameters for a LUT. A LUT maps each color alone, so all effects that are
+/// random or that mix adjacent pixels are off.
+fn lut_params() -> RuntimeParams {
+    let mut params = RuntimeParams::default();
+    params.camera.auto_exposure = false;
+    params.camera.lens_blur_um = 0.0;
+    params.film_render.grain.active = false;
+    params.film_render.halation.active = false;
+    params.film_render.dir_couplers.active = false;
+    params.print_render.glare.active = false;
+    params.scanner.lens_blur = 0.0;
+    params.scanner.unsharp_mask = [0.0, 0.0];
+    params
+}
+
+/// One pixel for each LUT point, in the order of a CUBE file: red changes
+/// fastest, then green, then blue.
+fn lut_grid_image(size: u32) -> ImageBuf {
+    let level = |i: u32| spektrafilm_math::precision::from_f32(i as f32 / (size - 1) as f32);
+    let mut data = Vec::with_capacity((size as usize).pow(3) * 3);
+    for blue in 0..size {
+        for green in 0..size {
+            for red in 0..size {
+                data.extend([level(red), level(green), level(blue)]);
+            }
+        }
+    }
+    ImageBuf::from_data(size, size * size, data)
+}
+
 fn load_image(path: &Path) -> Result<ImageBuf> {
     let ext = path
         .extension()
@@ -607,4 +601,36 @@ fn save_png(img: &ImageBuf, path: &Path) -> Result<()> {
     buf.save(path)
         .with_context(|| format!("saving PNG: {}", path.display()))?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use spektrafilm_gpu::cpu_backend::CpuBackend;
+
+    #[test]
+    fn lut_grid_changes_red_first() {
+        let grid = lut_grid_image(2);
+
+        assert_eq!(grid.pixel_count(), 8);
+        assert_eq!(grid.data[3..6], [1.0, 0.0, 0.0]);
+        assert_eq!(grid.data[6..9], [0.0, 1.0, 0.0]);
+        assert_eq!(grid.data[12..15], [0.0, 0.0, 1.0]);
+    }
+
+    /// Without the print calibration, mid-gray becomes dark and gets a color cast.
+    #[test]
+    fn lut_pipeline_keeps_mid_gray_neutral() {
+        let data_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../data");
+        let film = profile::load_profile_by_name(&data_dir, "kodak_portra_400").unwrap();
+        let print = profile::load_profile_by_name(&data_dir, "kodak_portra_endura").unwrap();
+        let pipeline = Pipeline::new_with_spectral(film, print, lut_params(), &data_dir).unwrap();
+        let gray = spektrafilm_math::precision::from_f32(0.184);
+
+        let output = pipeline.process(ImageBuf::from_data(1, 1, vec![gray; 3]), &CpuBackend);
+
+        for value in output.data {
+            assert!((0.40..0.55).contains(&value), "mid-gray became {value}");
+        }
+    }
 }

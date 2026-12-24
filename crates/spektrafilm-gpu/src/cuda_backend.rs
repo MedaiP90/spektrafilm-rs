@@ -1183,6 +1183,15 @@ pub struct CudaBackend {
 
 impl CudaBackend {
     pub fn new() -> Option<Self> {
+        // SAFETY: these calls only try to load the shared libraries.
+        let has_libraries = unsafe {
+            cudarc::driver::sys::is_culib_present() && cudarc::nvrtc::sys::is_culib_present()
+        };
+        // `cudarc` panics when it needs a library that is not installed.
+        if !has_libraries {
+            return None;
+        }
+
         let ordinal = std::env::var("SPEKTRAFILM_CUDA_DEVICE")
             .ok()
             .and_then(|v| v.parse::<usize>().ok())
@@ -2135,7 +2144,8 @@ impl CudaBackend {
             Some((m, q)) => (m as f32, q as f32, 1u32),
             None => (1.0f32, 0.0f32, 0u32),
         };
-        let skip_clamp = 0u32;
+        // The gamut compression needs the values outside [0, 1].
+        let skip_clamp = u32::from(p.gamut.is_some());
         {
             let mut launch = self.stream.launch_builder(&self.scan_kernel);
             launch
