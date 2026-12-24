@@ -249,7 +249,7 @@ Upstream has only a release workflow, for Windows and macOS.
    - `cargo check` for the target `x86_64-apple-darwin`, because Inverso makes a universal macOS binary
 2. On Linux, install `mesa-vulkan-drivers`. This package gives a software GPU, and the GPU tests can run.
 3. Do not make Clippy warnings an error at first. `spektrafilm-core` alone has 219 warnings.
-4. Do not reformat the full code. A reformat makes later merges from upstream difficult. **Decision:** do not add a `cargo fmt` job, because the present code fails that check.
+4. Do not add a `cargo fmt` job in this task, because the code of that time fails that check. **Later decision:** a full reformat and large diffs are permitted, because the fork does not merge upstream code again (see section 4).
 
 **Done when:** all jobs pass on the `inverso` branch.
 
@@ -325,12 +325,13 @@ Do this task only if the CPU preview of Inverso is too slow.
 
 ## 4. Upstream
 
-1. Send F-03, F-04, and F-12 to upstream as pull requests. They correct errors for all users.
-2. Send F-05 and F-13 as separate pull requests.
-3. Keep F-02 and F-07 in the fork if upstream does not want them.
-4. Look at upstream one time each month. Merge changes only when all parity tests pass.
+**Decision:** the fork is independent. This decision replaces the first plan, which sent changes to upstream and looked at upstream each month.
 
-If the author changes a profile, the look of old Inverso projects can change. Write the data version in each Inverso project file.
+- Do not merge upstream code again.
+- The plan has no pull requests to upstream any more.
+- The fork can take new film and paper profiles. Thus the profile file format must stay compatible.
+
+If a new version of a profile replaces an old one, the look of old Inverso projects can change. Write the data version in each Inverso project file.
 
 ## 5. Test results
 
