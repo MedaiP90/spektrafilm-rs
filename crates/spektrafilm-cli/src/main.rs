@@ -626,7 +626,7 @@ mod tests {
         let film = profile::load_profile_by_name(&data_dir, "kodak_portra_400").unwrap();
         let print = profile::load_profile_by_name(&data_dir, "kodak_portra_endura").unwrap();
         let pipeline = Pipeline::new_with_spectral(film, print, lut_params(), &data_dir).unwrap();
-        let gray = spektrafilm_math::precision::from_f32(0.184);
+        let gray = spektrafilm_math::precision::from_f64(spektrafilm_math::spectral::MID_GRAY);
 
         let output = pipeline.process(ImageBuf::from_data(1, 1, vec![gray; 3]), &CpuBackend);
 

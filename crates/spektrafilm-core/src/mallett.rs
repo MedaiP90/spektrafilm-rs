@@ -23,6 +23,7 @@
 
 use spektrafilm_math::colorspace::ColorSpace;
 use spektrafilm_math::matrix::matrix_product;
+use spektrafilm_math::spectral::MID_GRAY;
 
 /// sRGB Mallett2019 reflectance basis functions, aligned to 380–780 nm step 5.
 /// Baked from `colour.recovery.MSDS_BASIS_FUNCTIONS_sRGB_MALLETT2019`.
@@ -394,13 +395,10 @@ pub const MALLETT2019_BASIS: [[f64; 3]; 81] = [
     [0.33356951340559093, 0.3333094249577751, 0.33311108308149712],
 ];
 
-/// Midgray reference reflectance (upstream uses 0.184).
-const MIDGRAY: f64 = 0.184;
-
 /// Core matrix mapping linear-sRGB RGB to film raw (green-midgray normalised).
 ///
 /// `core[m][k] = (Σ_λ basis[λ][k] · illuminant[λ] · sensitivity[λ][m]) / midgray_g`,
-/// with `midgray_g = Σ_λ illuminant[λ] · 0.184 · sensitivity[λ][1]`.
+/// with `midgray_g = Σ_λ illuminant[λ] · MID_GRAY · sensitivity[λ][1]`.
 pub fn compute_core_matrix(sensitivity: &[[f64; 3]], illuminant: &[f64]) -> [[f64; 3]; 3] {
     let n_wl = sensitivity
         .len()
@@ -422,7 +420,7 @@ pub fn compute_core_matrix(sensitivity: &[[f64; 3]], illuminant: &[f64]) -> [[f6
             }
         }
         for m in 0..3 {
-            midgray[m] += illu * MIDGRAY * sensitivity[wl][m];
+            midgray[m] += illu * MID_GRAY * sensitivity[wl][m];
         }
     }
     let g = midgray[1];
@@ -687,7 +685,7 @@ mod parity_tests {
             crate::pipeline::Pipeline::new_with_spectral(film, print, params, &dir).unwrap();
         assert!(pipeline.tc_lut().is_none(), "mallett path builds no tc LUT");
 
-        let g = from_f64(0.184);
+        let g = from_f64(MID_GRAY);
         let img = ImageBuf::from_data(2, 2, vec![g; 12]);
         let out = pipeline.process(img, &spektrafilm_gpu::cpu_backend::CpuBackend);
         assert_eq!((out.width, out.height), (2, 2));

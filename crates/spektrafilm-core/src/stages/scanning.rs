@@ -226,17 +226,7 @@ pub fn scan(
     // A direct film scan gets no glare, as in Python.
     let glare = &params.print_render.glare;
     if !params.io.scan_film && glare.active && glare.percent > 0.0 {
-        // Illuminant XYZ (Y=1) from the SPD (matches Python `contract('k,kl->l', illu, CMFs)/norm`).
-        // Use the unnormalized integration here — the scaling cancels because we apply M next.
-        let mut illu_xyz = [0.0f64; 3];
-        for i in 0..n_wl {
-            illu_xyz[0] += illuminant[i] * spectral::CMF_X[i] as f64;
-            illu_xyz[1] += illuminant[i] * spectral::CMF_Y[i] as f64;
-            illu_xyz[2] += illuminant[i] * spectral::CMF_Z[i] as f64;
-        }
-        for c in 0..3 {
-            illu_xyz[c] /= normalization;
-        }
+        let illu_xyz = glare_illuminant_xyz(illuminant, n_wl, normalization);
         // Two-step: M_base @ M_cat @ illu_xyz — same order as the
         // per-pixel scan path so the glare offset stays consistent.
         let glare_rgb_offset =
@@ -305,6 +295,22 @@ pub fn scan(
     }
 
     rgb
+}
+
+/// XYZ of the viewing light source for the glare, from the first `n_wl`
+/// wavelengths (Python: `contract('k,kl->l', illu, CMFs) / norm`).
+pub(crate) fn glare_illuminant_xyz(
+    illuminant: &[f64],
+    n_wl: usize,
+    normalization: f64,
+) -> [f64; 3] {
+    let mut xyz = [0.0f64; 3];
+    for i in 0..n_wl {
+        xyz[0] += illuminant[i] * spectral::CMF_X[i] as f64;
+        xyz[1] += illuminant[i] * spectral::CMF_Y[i] as f64;
+        xyz[2] += illuminant[i] * spectral::CMF_Z[i] as f64;
+    }
+    xyz.map(|v| v / normalization)
 }
 
 /// Replicate Python `colour.matrix_RGB_to_RGB(cs, cs, 'CAT02')` —

@@ -30,6 +30,11 @@ pub fn compute_dir_couplers_matrix(
     m
 }
 
+/// Multiply the DIR couplers matrix by the coupler `amount`.
+pub fn scale_dir_couplers_matrix(matrix: &[[f64; 3]; 3], amount: f64) -> [[f64; 3]; 3] {
+    matrix.map(|row| row.map(|v| v * amount))
+}
+
 /// Apply exposure correction from DIR couplers.
 ///
 /// density_cmy contributes inhibitor to other layers through the couplers matrix.
@@ -146,34 +151,13 @@ pub fn apply_density_correction(
     gamma_factor: f32,
     backend: &dyn ComputeBackend,
 ) -> ImageBuf {
-    let mut matrix_scaled = *couplers_matrix;
-    for row in &mut matrix_scaled {
-        for v in row.iter_mut() {
-            *v *= amount;
-        }
-    }
+    let matrix_scaled = scale_dir_couplers_matrix(couplers_matrix, amount);
 
     // Compute density curves before DIR couplers — still uses f32
     // density_curves from the profile because that's how the curves
     // come in; we promote to f64 just for the matrix coupling.
     let norm_curves = normalize_density_curves(density_curves);
-    let matrix_scaled_f32: [[f32; 3]; 3] = [
-        [
-            matrix_scaled[0][0] as f32,
-            matrix_scaled[0][1] as f32,
-            matrix_scaled[0][2] as f32,
-        ],
-        [
-            matrix_scaled[1][0] as f32,
-            matrix_scaled[1][1] as f32,
-            matrix_scaled[1][2] as f32,
-        ],
-        [
-            matrix_scaled[2][0] as f32,
-            matrix_scaled[2][1] as f32,
-            matrix_scaled[2][2] as f32,
-        ],
-    ];
+    let matrix_scaled_f32 = matrix_scaled.map(|row| row.map(|v| v as f32));
     let density_curves_0 =
         compute_curves_before_dir(&norm_curves, log_exposure, &matrix_scaled_f32, positive);
     let density_max_f32 = crate::density_curves::max_density(&norm_curves);

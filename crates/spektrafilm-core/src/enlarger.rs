@@ -322,7 +322,7 @@ pub fn midgray_raw_hanatos(
     scale: f64,
 ) -> [f64; 3] {
     use spektrafilm_math::image::ImageBuf;
-    let gray = spektrafilm_math::precision::from_f64(0.184 * scale);
+    let gray = spektrafilm_math::precision::from_f64(spectral::MID_GRAY * scale);
     let img = ImageBuf::from_data(1, 1, vec![gray, gray, gray]);
     let raw = spektrafilm_math::spectral::hanatos2025_rgb_to_raw(
         &img,

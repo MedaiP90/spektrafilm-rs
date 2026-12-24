@@ -4,6 +4,7 @@ use spektrafilm_gpu::ComputeBackend;
 use spektrafilm_math::image::ImageBuf;
 use spektrafilm_math::interp::interp_clamped;
 use spektrafilm_math::precision::{Scalar, ZERO, from_f32, from_f64};
+use spektrafilm_math::spectral::MID_GRAY;
 
 /// Apply unsharp mask to an image. `backend` provides the Gaussian blur
 /// implementation (CPU rayon or wgpu compute shader).
@@ -549,6 +550,22 @@ fn diffusion_filter_psf(
     })
 }
 
+/// Apply a lens diffusion filter with the method that is best for `backend`.
+/// A GPU uses a downsampled sum of Gaussians (fast preview). The CPU uses the
+/// exact FFT convolution (export parity).
+pub fn apply_diffusion_filter(
+    image: &ImageBuf,
+    df: &DiffusionFilter,
+    pixel_size_um: f64,
+    backend: &dyn ComputeBackend,
+) -> ImageBuf {
+    if backend.is_gpu() {
+        apply_diffusion_filter_blur(image, df, pixel_size_um, backend)
+    } else {
+        apply_diffusion_filter_um(image, df, pixel_size_um)
+    }
+}
+
 /// Apply a lens diffusion-filter PSF to an RGB image. Port of Python's
 /// `apply_diffusion_filter_um`. Returns the input unchanged when the filter
 /// is effectively a no-op (strength/spatial_scale ≤ 0, p_s ≤ 0, or an
@@ -608,7 +625,6 @@ pub fn boost_highlights(
     protect_ev: f64,
 ) -> ImageBuf {
     use rayon::prelude::*;
-    const MIDGRAY: f64 = 0.184;
     if boost_ev == 0.0 {
         return image.clone();
     }
@@ -620,7 +636,7 @@ pub fn boost_highlights(
     if max_raw == 0.0 {
         return ImageBuf::new(image.width, image.height);
     }
-    let raw_x0 = (MIDGRAY * 2f64.powf(protect_ev)).clamp(0.0, max_raw);
+    let raw_x0 = (MID_GRAY * 2f64.powf(protect_ev)).clamp(0.0, max_raw);
     if raw_x0 == max_raw {
         return image.clone();
     }

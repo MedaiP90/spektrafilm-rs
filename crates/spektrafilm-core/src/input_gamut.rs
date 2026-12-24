@@ -11,6 +11,7 @@
 use spektrafilm_math::spectral::{self, CMF_X_F64, CMF_Y_F64, CMF_Z_F64, TcLut};
 
 use crate::gamut_compression::reinhard_knee;
+use crate::params::InputGamutCompressParams;
 
 /// CIE 1931 2° visible spectral locus as a closed xy polygon, sampled at 5 nm
 /// from 380 to 700 nm (65 vertices + the first repeated). Mirrors upstream
@@ -188,6 +189,25 @@ fn bilinear_sample(lut: &TcLut, ci: f64, cj: f64) -> [f64; 3] {
             + v11 * fi * fj;
     }
     out
+}
+
+/// Bake the input gamut compression into `tc_lut`, around the white point of
+/// `illuminant`. Returns `tc_lut` unchanged if the compression is off.
+///
+/// # Errors
+///
+/// Returns an error if the algorithm or the knee is not valid.
+pub(crate) fn compress_tc_lut(
+    tc_lut: TcLut,
+    params: &InputGamutCompressParams,
+    illuminant: &[f32],
+) -> Result<TcLut, String> {
+    let input_gamut = InputGamutCompress::build(&params.algorithm, params.knee)?;
+    if !input_gamut.is_active() {
+        return Ok(tc_lut);
+    }
+    let (white_x, white_y) = spectral::illuminant_to_xy(illuminant);
+    Ok(input_gamut.remap(&tc_lut, [white_x, white_y]))
 }
 
 #[cfg(test)]

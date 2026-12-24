@@ -12,7 +12,7 @@ use spektrafilm_gpu::ComputeBackend;
 use spektrafilm_math::colorspace::{ColorSpace, find_color_space};
 use spektrafilm_math::image::ImageBuf;
 use spektrafilm_math::matrix::{matrix_product, matrix_vector_product};
-use spektrafilm_math::spectral::{Illuminant, TcLut, find_illuminant};
+use spektrafilm_math::spectral::{Illuminant, MID_GRAY, TcLut, find_illuminant};
 use spektrafilm_math::timing::{print_stage_timing, stage_timings_enabled};
 
 /// Diagnostic helper: when env var `$var` is set, dump the image's f64
@@ -348,17 +348,11 @@ impl Pipeline {
                     // Bake input gamut compression into the LUT at build time, around
                     // the film reference illuminant (the runtime's achromatic axis).
                     // The per-pixel path then stays compression-agnostic.
-                    let input_gamut = crate::input_gamut::InputGamutCompress::build(
-                        &params.io.input_gamut_compress.algorithm,
-                        params.io.input_gamut_compress.knee,
+                    let tc_lut = crate::input_gamut::compress_tc_lut(
+                        tc_lut,
+                        &params.io.input_gamut_compress,
+                        ref_illuminant.spd,
                     )?;
-                    let tc_lut = if input_gamut.is_active() {
-                        let (rx, ry) =
-                            spektrafilm_math::spectral::illuminant_to_xy(ref_illuminant.spd);
-                        input_gamut.remap(&tc_lut, [rx, ry])
-                    } else {
-                        tc_lut
-                    };
                     (Some(tc_lut), None)
                 }
                 "arctic2026alpha02" => {
@@ -370,17 +364,11 @@ impl Pipeline {
                         &sensitivity,
                         ref_illuminant.spd_f64,
                     );
-                    let input_gamut = crate::input_gamut::InputGamutCompress::build(
-                        &params.io.input_gamut_compress.algorithm,
-                        params.io.input_gamut_compress.knee,
+                    let tc_lut = crate::input_gamut::compress_tc_lut(
+                        tc_lut,
+                        &params.io.input_gamut_compress,
+                        front_illuminant.spd,
                     )?;
-                    let tc_lut = if input_gamut.is_active() {
-                        let (rx, ry) =
-                            spektrafilm_math::spectral::illuminant_to_xy(front_illuminant.spd);
-                        input_gamut.remap(&tc_lut, [rx, ry])
-                    } else {
-                        tc_lut
-                    };
                     (Some(tc_lut), None)
                 }
                 "mallett2019" => (
@@ -424,7 +412,7 @@ impl Pipeline {
                     .as_ref()
                     .expect("one upsampler is always built");
                 let m = crate::mallett::film_matrix(core, ColorSpace::Srgb);
-                let g = 0.184 * scale;
+                let g = MID_GRAY * scale;
                 matrix_vector_product(&m, [g, g, g])
             }
         };
@@ -775,34 +763,10 @@ impl Pipeline {
 
         let print_sens = self.print.sensitivity_f64();
         let print_log_exp = self.print.log_exposure_f64();
-        // Print density curves: model-evaluated at gamma 1 whenever the
-        // profile carries a fitted `density_curves_model` (identity when the
-        // morph is inactive, morphed when active — matching the CPU
-        // `develop_print_morph` path); stored RAW curves at the configured
-        // gamma only for model-less profiles. Computed once on CPU here so
-        // the resident print density pass needs no shader change.
-        let morph = &self.params.print_render.density_curves_morph;
-        let (print_curves, print_gamma_eff) = match self.print.data.density_curves_model.as_ref() {
-            Some(model) => match crate::print_morph::morph_density_curves(
-                &print_log_exp,
-                model,
-                morph,
-                self.print.is_positive(),
-            ) {
-                Ok(curves) => (curves, 1.0),
-                Err(e) => {
-                    tracing::error!(error = %e, "print-curve model eval failed; using stored curves");
-                    (
-                        self.print.density_curves_f64(),
-                        self.params.print_render.density_curve_gamma as f64,
-                    )
-                }
-            },
-            None => (
-                self.print.density_curves_f64(),
-                self.params.print_render.density_curve_gamma as f64,
-            ),
-        };
+        // Computed once on the CPU, so the resident print density pass needs no
+        // shader change.
+        let (print_curves, print_gamma_eff) =
+            stages::printing::print_density_curves(&self.print, &self.params, &print_log_exp);
         let print_channel_density = self.print.channel_density_f64();
         let print_base_density = self.print.data.base_density.clone();
 
@@ -906,35 +870,15 @@ impl Pipeline {
                 dir.inhibition_samelayer,
                 dir.inhibition_interlayer,
             );
-            let mut matrix_scaled = matrix;
-            for row in &mut matrix_scaled {
-                for v in row.iter_mut() {
-                    *v *= dir.amount;
-                }
-            }
+            let matrix_scaled =
+                spektrafilm_model::couplers::scale_dir_couplers_matrix(&matrix, dir.amount);
             let film_curves_f32 = self.film.density_curves_f32();
             let film_log_exp_f32 = self.film.log_exposure_f32();
             let norm_curves_f32 =
                 spektrafilm_model::density_curves::normalize_density_curves(&film_curves_f32);
             // Narrow matrix to f32 just for the compute_curves_before_dir helper
             // (which still operates on f32 density curves from the profile).
-            let matrix_scaled_f32: [[f32; 3]; 3] = [
-                [
-                    matrix_scaled[0][0] as f32,
-                    matrix_scaled[0][1] as f32,
-                    matrix_scaled[0][2] as f32,
-                ],
-                [
-                    matrix_scaled[1][0] as f32,
-                    matrix_scaled[1][1] as f32,
-                    matrix_scaled[1][2] as f32,
-                ],
-                [
-                    matrix_scaled[2][0] as f32,
-                    matrix_scaled[2][1] as f32,
-                    matrix_scaled[2][2] as f32,
-                ],
-            ];
+            let matrix_scaled_f32 = matrix_scaled.map(|row| row.map(|v| v as f32));
             let density_curves_0_f32 = spektrafilm_model::couplers::compute_curves_before_dir(
                 &norm_curves_f32,
                 &film_log_exp_f32,
@@ -962,11 +906,7 @@ impl Pipeline {
         };
         let dir_couplers = dir_inputs.as_ref().map(|d| {
             // GPU shader path is f32 — narrow at the boundary.
-            let matrix_f32: [[f32; 3]; 3] = [
-                [d.1[0][0] as f32, d.1[0][1] as f32, d.1[0][2] as f32],
-                [d.1[1][0] as f32, d.1[1][1] as f32, d.1[1][2] as f32],
-                [d.1[2][0] as f32, d.1[2][1] as f32, d.1[2][2] as f32],
-            ];
+            let matrix_f32 = d.1.map(|row| row.map(|v| v as f32));
             spektrafilm_gpu::DirCouplersGpuParams {
                 couplers_matrix_scaled: matrix_f32,
                 density_max: d.2,
@@ -1034,22 +974,9 @@ impl Pipeline {
         // CPU, only a print gets glare. A direct film scan gets none.
         let g = &self.params.print_render.glare;
         let glare = if !self.params.io.scan_film && g.active && g.percent > 0.0 {
-            // LogNormal parameters (same derivation as `compute_random_glare_amount`).
-            let m = g.percent as f64;
-            let s = (g.roughness * g.percent) as f64;
-            let sigma2 = (1.0 + (s * s) / (m * m)).ln();
-            let sigma = sigma2.sqrt();
-            let mu = m.ln() - sigma2 / 2.0;
+            let (mu, sigma) = spektrafilm_model::glare::glare_distribution(g.percent, g.roughness);
             // glare_rgb_offset = (XYZ→RGB) · illuminant_xyz / 100.
-            let mut illu_xyz = [0.0f64; 3];
-            for i in 0..n_wl {
-                illu_xyz[0] += viewing_illu[i] * spektrafilm_math::spectral::CMF_X[i] as f64;
-                illu_xyz[1] += viewing_illu[i] * spektrafilm_math::spectral::CMF_Y[i] as f64;
-                illu_xyz[2] += viewing_illu[i] * spektrafilm_math::spectral::CMF_Z[i] as f64;
-            }
-            for c in 0..3 {
-                illu_xyz[c] /= scan_norm;
-            }
+            let illu_xyz = stages::scanning::glare_illuminant_xyz(&viewing_illu, n_wl, scan_norm);
             let offset_rgb =
                 matrix_vector_product(&scan_xyz_to_rgb, illu_xyz).map(|v| (v / 100.0) as f32);
             Some(spektrafilm_gpu::GlareGpuParams {

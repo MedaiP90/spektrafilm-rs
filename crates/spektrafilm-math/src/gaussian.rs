@@ -346,6 +346,21 @@ fn make_gaussian_kernel(sigma: Scalar, radius: usize) -> Vec<Scalar> {
 mod tests {
     use super::*;
 
+    /// The glare and the grain blur one channel in place of an image.
+    #[test]
+    fn channel_blur_is_equal_to_image_blur() {
+        let (w, h) = (24u32, 16u32);
+        let channel: Vec<Scalar> = (0..w * h)
+            .map(|i| from_f32((i * 37 % 101) as f32))
+            .collect();
+        let rgb = channel.iter().flat_map(|&v| [v, v, v]).collect();
+        let image = ImageBuf::from_data(w, h, rgb);
+        for sigma in [0.5, 2.0, 12.0] {
+            let expected = gaussian_blur(&image, sigma).extract_channel(0);
+            assert_eq!(gaussian_blur_channel(&channel, w, h, sigma), expected);
+        }
+    }
+
     #[test]
     fn test_gaussian_kernel_normalized() {
         let k = make_gaussian_kernel(from_f64(1.0), 3);

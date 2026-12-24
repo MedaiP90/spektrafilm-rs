@@ -29,27 +29,32 @@ impl ComputeBackend for CpuBackend {
 /// For each pixel: `proj · (10^(-(density·channel_densityᵀ + base)) · illuminant)`,
 /// i.e. GEMM(density, channel_densityᵀ) → `10^(-…)·illuminant` (NaN→0) →
 /// GEMM(·, proj). Returns the projected `n_pix × 3` buffer (XYZ via the CMFs,
-/// or raw via the print sensitivity).
+/// or raw via the print sensitivity). The number of wavelengths is the length
+/// of the shortest spectral table. A shorter `base_density` is ignored.
 ///
 /// Tiles over pixels so the `tile × n_wl` spectral intermediate stays bounded —
 /// the full `n_pix × n_wl` buffer is ~15 GB at 24 MP and thrashes swap. BLAS is
 /// internally threaded so tiles run sequentially with no throughput loss, and
 /// the vForce passes still parallelise within each tile. Bit-identical to the
 /// untiled version (each output pixel is computed independently).
-#[allow(clippy::too_many_arguments)]
 fn spectral_to_proj_tiled(
-    density_f64: &[f64],
-    cd_flat: &[f64],
+    density_cmy: &ImageBuf,
+    channel_density: &[[f64; 3]],
     base_density: &[f64],
-    has_base: bool,
     illuminant: &[f64],
-    proj_flat: &[f64],
-    n_pix: usize,
-    n_wl: usize,
+    proj: &[[f64; 3]],
 ) -> Vec<f64> {
     // ~256K px/tile → 256K × 81 × 8 B ≈ 170 MB spectral scratch, reused.
     const TILE: usize = 1 << 18;
     const ROWS_PER_TASK: usize = 4096;
+    let n_wl = channel_density.len().min(illuminant.len()).min(proj.len());
+    let has_base = !base_density.is_empty() && base_density.len() >= n_wl;
+    let n_pix = density_cmy.pixel_count();
+    // Promote to f64 directly. A step through f32 (`to_f32(v) as f64`) loses
+    // precision when Scalar is f64.
+    let density_f64: Vec<f64> = density_cmy.data.par_iter().map(|&v| v as f64).collect();
+    let cd_flat = channel_density[..n_wl].as_flattened();
+    let proj_flat = proj[..n_wl].as_flattened();
     let mut out = vec![0.0f64; n_pix * 3];
     let mut spectral = vec![0.0f64; TILE.min(n_pix.max(1)) * n_wl];
     let mut start = 0;
@@ -102,6 +107,18 @@ fn spectral_to_proj_tiled(
     out
 }
 
+/// The color matching functions, one row for each wavelength. They are f64: the
+/// f32 tables cause a drift of ~5e-6 after the sum over 81 wavelengths.
+fn cmf_rows() -> [[f64; 3]; spectral::N_WAVELENGTHS] {
+    std::array::from_fn(|wl| {
+        [
+            spectral::CMF_X_F64[wl],
+            spectral::CMF_Y_F64[wl],
+            spectral::CMF_Z_F64[wl],
+        ]
+    })
+}
+
 /// Same spectral-integration core as `scan_spectral_cpu`, but stops at
 /// `log_xyz = log10(max(xyz / normalization, 0) + 1e-10)` — i.e. it
 /// mirrors Python's `cmy_to_log_xyz` *exactly*. Used to build the
@@ -117,33 +134,12 @@ pub fn scan_log_xyz_cpu(
     illuminant: &[f64],
     normalization: f64,
 ) -> Vec<f64> {
-    let n_wl = channel_density
-        .len()
-        .min(illuminant.len())
-        .min(spectral::N_WAVELENGTHS);
-    let has_base = !base_density.is_empty() && base_density.len() >= n_wl;
-    let n_pix = (density_cmy.width as usize) * (density_cmy.height as usize);
-
-    let density_f64: Vec<f64> = density_cmy.data.par_iter().map(|&v| v as f64).collect();
-    let cd_flat: Vec<f64> = channel_density[..n_wl]
-        .iter()
-        .flat_map(|r| [r[0], r[1], r[2]])
-        .collect();
-    let mut cmf_flat = Vec::with_capacity(n_wl * 3);
-    for wl in 0..n_wl {
-        cmf_flat.push(spectral::CMF_X_F64[wl]);
-        cmf_flat.push(spectral::CMF_Y_F64[wl]);
-        cmf_flat.push(spectral::CMF_Z_F64[wl]);
-    }
     let mut xyz_flat = spectral_to_proj_tiled(
-        &density_f64,
-        &cd_flat,
+        density_cmy,
+        channel_density,
         base_density,
-        has_base,
         illuminant,
-        &cmf_flat,
-        n_pix,
-        n_wl,
+        &cmf_rows(),
     );
 
     // Final step — exactly Python's `np.log10(np.fmax(xyz, 0.0) + 1e-10)`
@@ -178,43 +174,13 @@ pub fn scan_spectral_cpu(
     cat: &[[f64; 3]; 3],
     xyz_to_rgb: &[[f64; 3]; 3],
 ) -> ImageBuf {
-    let n_wl = channel_density
-        .len()
-        .min(illuminant.len())
-        .min(spectral::N_WAVELENGTHS);
-    let has_base = !base_density.is_empty() && base_density.len() >= n_wl;
-    let n_pix = (density_cmy.width as usize) * (density_cmy.height as usize);
-
-    // ── density_spectral = density_cmy @ channel_density.T + base_density
-    // Promote density_cmy to f64 directly — never round-trip through
-    // f32, even with Scalar=f64 (`to_f32(v) as f64` quietly narrows).
-    // The `as f64` conversion is per-element and embarrassingly parallel;
-    // the prior serial collect ran ~60M conversions on one core.
-    // ── xyz = (10^(-(density·channel_densityᵀ + base)) · illuminant) @ CMF.
-    // Use f64 CMF constants — the f32 ones drop ~7 digits per sample and
-    // accumulate ~5e-6 of drift after the 81-wavelength reduction. The
-    // spectral integration is tiled (see `spectral_to_proj_tiled`) so the
-    // intermediate stays bounded at high resolution.
-    let density_f64: Vec<f64> = density_cmy.data.par_iter().map(|&v| v as f64).collect();
-    let cd_flat: Vec<f64> = channel_density[..n_wl]
-        .iter()
-        .flat_map(|r| [r[0], r[1], r[2]])
-        .collect();
-    let mut cmf_flat = Vec::with_capacity(n_wl * 3);
-    for wl in 0..n_wl {
-        cmf_flat.push(spectral::CMF_X_F64[wl]);
-        cmf_flat.push(spectral::CMF_Y_F64[wl]);
-        cmf_flat.push(spectral::CMF_Z_F64[wl]);
-    }
+    // xyz = (10^(-(density·channel_densityᵀ + base)) · illuminant) @ CMF.
     let mut xyz_flat = spectral_to_proj_tiled(
-        &density_f64,
-        &cd_flat,
+        density_cmy,
+        channel_density,
         base_density,
-        has_base,
         illuminant,
-        &cmf_flat,
-        n_pix,
-        n_wl,
+        &cmf_rows(),
     );
 
     // Python's `_density_to_rgb` does:
@@ -244,6 +210,7 @@ pub fn scan_spectral_cpu(
     });
 
     // ── rgb = xyz_adapted @ xyz_to_rgb.T
+    let n_pix = density_cmy.pixel_count();
     let xyz_to_rgb_flat: Vec<f64> = xyz_to_rgb.iter().flat_map(|r| [r[0], r[1], r[2]]).collect();
     let mut rgb_flat = vec![0.0f64; n_pix * 3];
     dgemm(
@@ -284,42 +251,13 @@ pub fn print_spectral_cpu(
     normalization_factor: f64,
     preflash: [f64; 3],
 ) -> ImageBuf {
-    let n_wl = channel_density
-        .len()
-        .min(illuminant.len())
-        .min(sensitivity.len());
-    let has_base = !base_density.is_empty() && base_density.len() >= n_wl;
-    let n_pix = (density_cmy.width as usize) * (density_cmy.height as usize);
-
-    // density_cmy stored as Scalar (interleaved RGB). Promote to f64
-    // directly — `to_f32(v) as f64` quietly round-trips through f32
-    // even with Scalar=f64 and was the seed of ~1e-9 print drift.
-    let density_f64: Vec<f64> = density_cmy.data.par_iter().map(|&v| v as f64).collect();
-
-    // channel_density: Vec<[f64; 3]> is already row-major [n_wl × 3].
-    // For the GEMM density_cmy @ channel_density.T we pass TransB so BLAS
-    // transposes channel_density on the fly.
-    let cd_flat: Vec<f64> = channel_density[..n_wl]
-        .iter()
-        .flat_map(|r| [r[0], r[1], r[2]])
-        .collect();
-
     // raw [n_pix × 3] = (10^(-(density·channel_densityᵀ + base)) · illuminant) @ sensitivity.
-    // Tiled over pixels so the [tile × n_wl] spectral intermediate stays bounded
-    // at high resolution (see `spectral_to_proj_tiled`).
-    let sens_flat: Vec<f64> = sensitivity[..n_wl]
-        .iter()
-        .flat_map(|r| [r[0], r[1], r[2]])
-        .collect();
     let raw_flat = spectral_to_proj_tiled(
-        &density_f64,
-        &cd_flat,
+        density_cmy,
+        channel_density,
         base_density,
-        has_base,
         illuminant,
-        &sens_flat,
-        n_pix,
-        n_wl,
+        sensitivity,
     );
 
     // Apply normalization, add the constant preflash exposure, then

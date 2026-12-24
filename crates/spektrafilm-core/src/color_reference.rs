@@ -157,7 +157,7 @@ impl ColorReference {
         // Filming exposure correction: find the log-exposure that yields the
         // corrected vs uncorrected midgray density, shift by the ratio.
         // Mirrors `black_white_filming_exposure_correction`.
-        let density_midgray = -(0.184f64.log10());
+        let density_midgray = -(spectral::MID_GRAY.log10());
         let density_midgray_corrected = -(midgray_corrected.log10());
         let density_curve_av = nanmean_per_step(&curves);
         let density_min_av = nanmean(&base_density);
@@ -267,7 +267,7 @@ impl ColorReference {
         // midgray density against the *print* curve, which rises with
         // exposure (paper is negative-working) — so np.interp sees an
         // ascending x directly, and the factor is applied (not inverted).
-        let density_midgray = -(0.184f64.log10());
+        let density_midgray = -(spectral::MID_GRAY.log10());
         let density_midgray_corrected = -(midgray_corrected.log10());
         let density_curve_av = nanmean_per_step(&print_curves);
         let density_min_av = nanmean(&print_base_density);
@@ -342,7 +342,7 @@ fn build_remap(y_white: f64, y_black: f64, params: &RuntimeParams) -> (f64, f64,
     }
     let m = (white_level - black_level) / (y_white - y_black + 1e-10);
     let q = black_level - m * y_black;
-    let midgray_corrected = (0.184 - q) / m;
+    let midgray_corrected = (spectral::MID_GRAY - q) / m;
     (m, q, midgray_corrected)
 }
 

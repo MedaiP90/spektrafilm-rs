@@ -11,6 +11,7 @@ mod integration_tests {
     use crate::profile;
     use spektrafilm_math::image::ImageBuf;
     use spektrafilm_math::precision::{Scalar, from_f64};
+    use spektrafilm_math::spectral::MID_GRAY;
     use std::path::Path;
 
     fn data_dir() -> std::path::PathBuf {
@@ -35,7 +36,7 @@ mod integration_tests {
         params.camera.auto_exposure = false;
 
         let backend = spektrafilm_gpu::cpu_backend::CpuBackend;
-        let img = ImageBuf::from_data(8, 8, vec![from_f64(0.184); 8 * 8 * 3]);
+        let img = ImageBuf::from_data(8, 8, vec![from_f64(MID_GRAY); 8 * 8 * 3]);
 
         let pipeline = Pipeline::new(film, print, params).unwrap();
         let result = pipeline.process(img, &backend);
@@ -70,7 +71,7 @@ mod integration_tests {
         params.io.input_color_space = "sRGB".to_string();
 
         let backend = spektrafilm_gpu::cpu_backend::CpuBackend;
-        let img = ImageBuf::from_data(8, 8, vec![from_f64(0.184); 8 * 8 * 3]);
+        let img = ImageBuf::from_data(8, 8, vec![from_f64(MID_GRAY); 8 * 8 * 3]);
 
         let pipeline = Pipeline::new_with_spectral(film, print, params, &dir);
         match pipeline {
@@ -130,7 +131,7 @@ mod integration_tests {
         const TOL: f64 = 3e-3;
 
         // 1×1 midgray.
-        let img = ImageBuf::from_data(1, 1, vec![from_f64(0.184); 3]);
+        let img = ImageBuf::from_data(1, 1, vec![from_f64(MID_GRAY); 3]);
         let out = pipeline.process(img, &backend);
         let want = [
             0.17518024973220059,
@@ -204,7 +205,7 @@ mod integration_tests {
         params.camera.auto_exposure = false;
 
         let backend = spektrafilm_gpu::cpu_backend::CpuBackend;
-        let img = ImageBuf::from_data(4, 4, vec![from_f64(0.184); 4 * 4 * 3]);
+        let img = ImageBuf::from_data(4, 4, vec![from_f64(MID_GRAY); 4 * 4 * 3]);
 
         let pipeline = Pipeline::new(film, print, params).unwrap();
         let result = pipeline.process(img, &backend);

@@ -8,7 +8,7 @@ use spektrafilm_math::colorspace::ColorSpace;
 use spektrafilm_math::image::ImageBuf;
 use spektrafilm_math::matrix::matrix_vector_product;
 use spektrafilm_math::precision::{from_f32, from_f64, to_f32};
-use spektrafilm_math::spectral::TcLut;
+use spektrafilm_math::spectral::{MID_GRAY, TcLut};
 use spektrafilm_math::timing::{print_stage_timing, stage_timings_enabled};
 use std::time::Instant;
 
@@ -84,7 +84,7 @@ pub fn measure_autoexposure_ev(image: &ImageBuf, rgb_to_xyz: &[[f32; 3]; 3], met
         .collect();
 
     let metered = meter_luminance(&lum, sw, sh, method);
-    let exposure = (metered / 0.184) as f32;
+    let exposure = (metered / MID_GRAY) as f32;
     if exposure <= 0.0 || exposure.is_infinite() {
         return 0.0;
     }
@@ -244,7 +244,7 @@ fn meter_luminance(lum: &[f64], sw: usize, sh: usize, method: &str) -> f64 {
 
         // Python's `else` branch sets `exposure = 1.0` (already post-`/0.184`),
         // i.e. 0 EV. Returning the mid-grey target makes that division cancel.
-        _ => 0.184,
+        _ => MID_GRAY,
     }
 }
 
@@ -348,21 +348,14 @@ pub fn expose(
     }
 
     // Diffusion filter (camera): lens diffusion-filter PSF on linear raw.
-    // GPU uses a downsampled sum-of-Gaussians (fast preview); CPU keeps the
-    // exact FFT convolution (export parity).
     let df = &params.camera.diffusion_filter;
     if df.active {
-        let dm = df.to_model();
-        raw = if backend.is_gpu() {
-            spektrafilm_model::diffusion::apply_diffusion_filter_blur(
-                &raw,
-                &dm,
-                pix_um as f64,
-                backend,
-            )
-        } else {
-            spektrafilm_model::diffusion::apply_diffusion_filter_um(&raw, &dm, pix_um as f64)
-        };
+        raw = spektrafilm_model::diffusion::apply_diffusion_filter(
+            &raw,
+            &df.to_model(),
+            pix_um as f64,
+            backend,
+        );
     }
 
     // Lens blur

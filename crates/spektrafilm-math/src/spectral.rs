@@ -13,6 +13,10 @@ pub const WAVELENGTH_MAX: f32 = 780.0;
 pub const WAVELENGTH_STEP: f32 = 5.0;
 pub const N_WAVELENGTHS: usize = 81;
 
+/// Linear reflectance of mid-gray. The highlight boost shaders for wgpu and CUDA
+/// have their own copy of this value.
+pub const MID_GRAY: f64 = 0.184;
+
 pub const CMF_X: [f32; N_WAVELENGTHS] = [
     0.001368, 0.002236, 0.004243, 0.007650, 0.014310, 0.023190, 0.043510, 0.077630, 0.134380,
     0.214770, 0.283900, 0.328500, 0.348280, 0.348060, 0.336200, 0.318700, 0.290800, 0.251100,

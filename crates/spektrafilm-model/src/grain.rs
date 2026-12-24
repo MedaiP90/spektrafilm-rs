@@ -74,13 +74,7 @@ pub fn layer_particle_model(
         // — keep the multiplication in f64 and narrow at the end.
         let sigma = (blur_particle as f64 * od_particle.sqrt()) as f32;
         if sigma > 0.1 {
-            let mut img = ImageBuf::from_data(
-                width,
-                height,
-                grain.iter().flat_map(|&v| [v, v, v]).collect(),
-            );
-            img = gaussian::gaussian_blur(&img, sigma);
-            grain = img.extract_channel(0);
+            grain = gaussian::gaussian_blur_channel(&grain, width, height, sigma);
         }
     }
 

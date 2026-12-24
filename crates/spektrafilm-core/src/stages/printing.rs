@@ -169,17 +169,12 @@ pub fn expose_calibrated(
             lin.width,
             lin.height,
         );
-        let dm = edf.to_model();
-        lin = if backend.is_gpu() {
-            spektrafilm_model::diffusion::apply_diffusion_filter_blur(
-                &lin,
-                &dm,
-                pix_um as f64,
-                backend,
-            )
-        } else {
-            spektrafilm_model::diffusion::apply_diffusion_filter_um(&lin, &dm, pix_um as f64)
-        };
+        lin = spektrafilm_model::diffusion::apply_diffusion_filter(
+            &lin,
+            &edf.to_model(),
+            pix_um as f64,
+            backend,
+        );
         lin.data.par_iter_mut().for_each(|v| {
             let x = *v as f64;
             *v = spektrafilm_math::precision::from_f64((x.max(0.0) + 1e-10).log10());
@@ -198,6 +193,39 @@ pub fn expose_calibrated(
     log_raw_print
 }
 
+/// Select the print density curves and the gamma that goes with them.
+///
+/// Mirrors Python `develop_print_morph`: when the profile carries a fitted
+/// `density_curves_model`, the print density curves always come from
+/// evaluating it (identity evaluation when the morph is inactive, the s023
+/// coupled-gamma morph when active), interpolated at gamma 1. Upstream
+/// 0.3.4 has no stored-curve print path at all; the fallback covers
+/// model-less custom profiles and evaluation errors. It uses the RAW
+/// (un-normalized) curves, with no nanmin subtraction.
+pub(crate) fn print_density_curves(
+    print: &Profile,
+    params: &RuntimeParams,
+    log_exposure: &[f64],
+) -> (Vec<[f64; 3]>, f64) {
+    if let Some(model) = print.data.density_curves_model.as_ref() {
+        match crate::print_morph::morph_density_curves(
+            log_exposure,
+            model,
+            &params.print_render.density_curves_morph,
+            print.is_positive(),
+        ) {
+            Ok(curves) => return (curves, 1.0),
+            Err(e) => {
+                tracing::error!(error = %e, "print-curve model eval failed; using stored curves")
+            }
+        }
+    }
+    (
+        print.density_curves_f64(),
+        params.print_render.density_curve_gamma as f64,
+    )
+}
+
 pub fn develop(
     log_raw_print: &ImageBuf,
     print: &Profile,
@@ -205,39 +233,8 @@ pub fn develop(
     backend: &dyn ComputeBackend,
 ) -> ImageBuf {
     let log_exposure = print.log_exposure_f64();
-
-    // Mirrors Python `develop_print_morph`: when the profile carries a fitted
-    // `density_curves_model`, the print density curves always come from
-    // evaluating it (identity evaluation when the morph is inactive, the s023
-    // coupled-gamma morph when active), interpolated at gamma 1. Upstream
-    // 0.3.4 has no stored-curve print path at all; the fallback below covers
-    // model-less custom profiles and evaluation errors.
-    let morph = &params.print_render.density_curves_morph;
-    if let Some(model) = print.data.density_curves_model.as_ref() {
-        match crate::print_morph::morph_density_curves(
-            &log_exposure,
-            model,
-            morph,
-            print.is_positive(),
-        ) {
-            Ok(curves) => {
-                return backend.density_curve_interp(log_raw_print, &log_exposure, &curves, 1.0);
-            }
-            Err(e) => {
-                tracing::error!(error = %e, "print-curve model eval failed; using stored curves")
-            }
-        }
-    }
-
-    // Stored-curve fallback (profiles without a fitted model). Python parity
-    // note for this path: print's `develop` uses `develop_simple` directly with
-    // RAW (un-normalized) density curves — no nanmin subtraction.
-    backend.density_curve_interp(
-        log_raw_print,
-        &log_exposure,
-        &print.density_curves_f64(),
-        params.print_render.density_curve_gamma as f64,
-    )
+    let (curves, gamma) = print_density_curves(print, params, &log_exposure);
+    backend.density_curve_interp(log_raw_print, &log_exposure, &curves, gamma)
 }
 
 /// Full printing stage with pre-calibrated enlarger.

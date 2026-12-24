@@ -65,7 +65,11 @@ mod tests {
         let backend = spektrafilm_gpu::cpu_backend::CpuBackend;
         let pipeline = Pipeline::new_with_spectral(film, print, params, &dir).unwrap();
 
-        let img = ImageBuf::from_data(1, 1, vec![from_f64(0.184); 3]);
+        let img = ImageBuf::from_data(
+            1,
+            1,
+            vec![from_f64(spektrafilm_math::spectral::MID_GRAY); 3],
+        );
         let log_raw = crate::stages::filming::expose(
             &img,
             &crate::stages::filming::ExposeInputs {
