@@ -189,7 +189,7 @@ crates/
   spektrafilm-model/   stochastic + physical models (grain, halation, DIR couplers, glare)
   spektrafilm-core/    pipeline orchestration, profiles, stage definitions
   spektrafilm-gpu/     ComputeBackend trait + CPU (rayon, plus Accelerate on macOS) and wgpu backends
-  spektrafilm-shaders/ WGSL / Metal / CUDA compute shaders
+  spektrafilm-shaders/ WGSL compute shaders
   spektrafilm-image-io/ RAW decoding, image load and save for the CLI and the GUI
   spektrafilm-cli/     `spektrafilm` (process, list-profiles, gen-lut) + `decode_raw_gui`
   spektrafilm-gui/     egui/eframe preview (wgpu renderer, Metal-backed on macOS)
