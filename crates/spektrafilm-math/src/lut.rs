@@ -3,16 +3,15 @@
 /// Bit-identical port of Python `_cubic_interp_lut_at_2d`. Argument
 /// naming follows Python: `x` indexes the first LUT axis, `y` the
 /// second. The data buffer must be laid out so offset
-/// `(x_idx * second_dim + y_idx) * channels + c` retrieves
+/// `(x_idx * second_dim + y_idx) * 3 + c` retrieves
 /// `lut[x_idx, y_idx, c]` — that is what `compute_tc_lut` produces.
 pub fn bicubic_2d_f64(
     data: &[f64],
     first_dim: usize,
     second_dim: usize,
-    channels: usize,
     x: f64,
     y: f64,
-) -> Vec<f64> {
+) -> [f64; 3] {
     let max_x = (first_dim - 1) as f64;
     let max_y = (second_dim - 1) as f64;
     let xf = x.clamp(0.0, max_x);
@@ -41,7 +40,7 @@ pub fn bicubic_2d_f64(
         mitchell_weight(fy - 1.0),
         mitchell_weight(fy - 2.0),
     ];
-    let mut result = vec![0.0f64; channels];
+    let mut result = [0.0f64; 3];
     let mut weight_sum = 0.0f64;
     for i in 0..4usize {
         let xi_idx = reflect_index(xi as isize + i as isize - 1, first_dim);
@@ -49,14 +48,14 @@ pub fn bicubic_2d_f64(
             let yj_idx = reflect_index(yi as isize + j as isize - 1, second_dim);
             let weight = wx[i] * wy[j];
             weight_sum += weight;
-            let base = (xi_idx * second_dim + yj_idx) * channels;
-            for c in 0..channels {
+            let base = (xi_idx * second_dim + yj_idx) * 3;
+            for c in 0..3 {
                 result[c] += weight * data[base + c];
             }
         }
     }
     if weight_sum != 0.0 {
-        for c in 0..channels {
+        for c in 0..3 {
             result[c] /= weight_sum;
         }
     }

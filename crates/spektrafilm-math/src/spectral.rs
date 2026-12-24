@@ -1152,8 +1152,7 @@ pub fn hanatos2025_rgb_to_raw_prepared(
 ) -> ImageBuf {
     use rayon::prelude::*;
     let size = tc_lut.size;
-    let channels = tc_lut.channels;
-    assert_eq!(channels, 3);
+    assert_eq!(tc_lut.channels, 3);
 
     let mut output = ImageBuf::new(image.width, image.height);
 
@@ -1176,7 +1175,7 @@ pub fn hanatos2025_rgb_to_raw_prepared(
             let lut_x = tc.0 * (size - 1) as f64;
             let lut_y = tc.1 * (size - 1) as f64;
 
-            let interp = lut::bicubic_2d_f64(&tc_lut.data, size, size, channels, lut_x, lut_y);
+            let interp = lut::bicubic_2d_f64(&tc_lut.data, size, size, lut_x, lut_y);
 
             out[0] = crate::precision::from_f64(interp[0] * brightness);
             out[1] = crate::precision::from_f64(interp[1] * brightness);

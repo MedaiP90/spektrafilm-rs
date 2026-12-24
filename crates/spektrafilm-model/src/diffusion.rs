@@ -1,5 +1,6 @@
 // Halation, optical diffusion, and blur effects.
 
+use rayon::prelude::*;
 use spektrafilm_gpu::ComputeBackend;
 use spektrafilm_math::image::ImageBuf;
 use spektrafilm_math::interp::interp_clamped;
@@ -19,15 +20,13 @@ pub fn apply_unsharp_mask(
     }
     let blurred = backend.gaussian_blur(image, sigma);
     let amount_s = from_f32(amount);
-    let mut result = image.clone();
-    for (r, (o, b)) in result
+    let sharpened = image
         .data
-        .iter_mut()
-        .zip(image.data.iter().zip(blurred.data.iter()))
-    {
-        *r = o + amount_s * (o - b);
-    }
-    result
+        .par_iter()
+        .zip(blurred.data.par_iter())
+        .map(|(o, b)| o + amount_s * (o - b))
+        .collect();
+    ImageBuf::from_data(image.width, image.height, sharpened)
 }
 
 /// Apply Gaussian blur in physical units (micrometers).
@@ -624,7 +623,6 @@ pub fn boost_highlights(
     boost_range: f64,
     protect_ev: f64,
 ) -> ImageBuf {
-    use rayon::prelude::*;
     if boost_ev == 0.0 {
         return image.clone();
     }
@@ -666,7 +664,6 @@ pub fn boost_highlights(
 
 /// Downsample an image by an integer factor via box (area) averaging.
 fn downsample_area(img: &ImageBuf, d: usize) -> ImageBuf {
-    use rayon::prelude::*;
     let w = img.width as usize;
     let h = img.height as usize;
     let sw = w.div_ceil(d);
@@ -706,7 +703,6 @@ fn upsample_bilinear(
     out_h: usize,
     d: usize,
 ) -> Vec<f64> {
-    use rayon::prelude::*;
     let sample = |sx: usize, sy: usize, c: usize| small[(sy * sw + sx) * 3 + c];
     let mut out = vec![0.0f64; out_w * out_h * 3];
     out.par_chunks_mut(out_w * 3)
@@ -842,7 +838,6 @@ pub fn apply_diffusion_filter_blur(
     pixel_size_um: f64,
     backend: &dyn ComputeBackend,
 ) -> ImageBuf {
-    use rayon::prelude::*;
     if df.strength <= 0.0 || df.spatial_scale <= 0.0 {
         return image.clone();
     }

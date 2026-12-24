@@ -7,9 +7,10 @@ use spektrafilm_gpu::ComputeBackend;
 use spektrafilm_math::colorspace::ColorSpace;
 use spektrafilm_math::image::ImageBuf;
 use spektrafilm_math::matrix::matrix_vector_product;
-use spektrafilm_math::precision::{from_f32, from_f64, to_f32};
+use spektrafilm_math::precision::{Scalar, from_f32, from_f64, to_f32};
 use spektrafilm_math::spectral::{MID_GRAY, TcLut};
 use spektrafilm_math::timing::{print_stage_timing, stage_timings_enabled};
+use std::borrow::Cow;
 use std::time::Instant;
 
 use crate::params::RuntimeParams;
@@ -250,7 +251,7 @@ fn meter_luminance(lum: &[f64], sw: usize, sh: usize, method: &str) -> f64 {
 
 /// Per-pixel `raw = m · rgb` for the Mallett2019 path (f64 matmul, rayon-parallel).
 fn apply_mallett_matrix(image: &ImageBuf, m: &[[f64; 3]; 3]) -> ImageBuf {
-    let mut out = image.clone();
+    let mut out = ImageBuf::new(image.width, image.height);
     out.data
         .par_chunks_exact_mut(3)
         .zip(image.data.par_chunks_exact(3))
@@ -262,6 +263,15 @@ fn apply_mallett_matrix(image: &ImageBuf, m: &[[f64; 3]; 3]) -> ImageBuf {
             dst[2] = from_f64(v[2]);
         });
     out
+}
+
+/// Multiply all values by `factor`. Makes no copy if `factor` is exactly 1.
+fn scale_exposure(image: Cow<'_, ImageBuf>, factor: Scalar) -> Cow<'_, ImageBuf> {
+    if factor == 1.0 {
+        return image;
+    }
+    let scaled = image.data.par_iter().map(|v| v * factor).collect();
+    Cow::Owned(ImageBuf::from_data(image.width, image.height, scaled))
 }
 
 /// What the film exposure needs, in addition to the image and the backend.
@@ -302,16 +312,16 @@ pub fn expose(
     let rgb_to_xyz = metering_matrix(input_color_space);
 
     // Auto-exposure
-    let mut rgb = image.clone();
+    let mut rgb = Cow::Borrowed(image);
     if params.camera.auto_exposure {
-        let ae_ev = measure_autoexposure_ev(&rgb, &rgb_to_xyz, &params.camera.auto_exposure_method);
-        let scale = from_f32(2.0f32.powf(ae_ev));
-        rgb.data.par_iter_mut().for_each(|v| *v *= scale);
+        let ae_ev =
+            measure_autoexposure_ev(image, &rgb_to_xyz, &params.camera.auto_exposure_method);
+        rgb = scale_exposure(rgb, from_f32(2.0f32.powf(ae_ev)));
     }
 
     // Exposure compensation
     let exp_comp = from_f32(2.0f32.powf(params.camera.exposure_compensation_ev));
-    rgb.data.par_iter_mut().for_each(|v| *v *= exp_comp);
+    let rgb = scale_exposure(rgb, exp_comp);
 
     // RGB → film raw exposure
     let mut raw = if let Some(core) = mallett_core {
@@ -330,7 +340,7 @@ pub fn expose(
         )
     } else {
         // Simplified fallback: treat RGB values as proportional to raw exposure
-        rgb.clone()
+        rgb.into_owned()
     };
 
     // Order mirrors Python filming: boost → diffusion → lens_blur → halation.

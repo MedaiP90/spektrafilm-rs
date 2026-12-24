@@ -30,6 +30,7 @@ version 0.1.2, commit `9dd59b0`.
   - `spektrafilm-core`: `mallett::apply` (use `spektrafilm_math::matrix::matrix_vector_product`)
   - `spektrafilm-math`: `colorspace::chromatic_adaptation_matrix` and `spectral::illuminant_xyz` (use the `_f64` versions)
 - `diffusion::apply_halation_um` and `couplers::compute_exposure_correction` do not have the argument `backend` any more, because they did not use it.
+- `lut::bicubic_2d_f64` returns `[f64; 3]` in place of a `Vec`. The argument `channels` does not exist any more, because the table always has 3 channels.
 
 ### Added
 

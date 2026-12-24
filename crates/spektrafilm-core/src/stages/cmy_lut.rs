@@ -54,7 +54,7 @@ pub(super) fn apply_pchip_lut(
         scale / (data_max[1] - data_min[1]),
         scale / (data_max[2] - data_min[2]),
     ];
-    let mut out = image.clone();
+    let mut out = ImageBuf::new(image.width, image.height);
     out.data
         .par_chunks_exact_mut(3)
         .zip(image.data.par_chunks_exact(3))
