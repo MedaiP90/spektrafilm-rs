@@ -234,6 +234,21 @@ fn default_uniformity_f64() -> [f64; 3] {
     [0.97, 0.99, 0.97]
 }
 
+impl GrainParams {
+    /// The settings that the grain model of the CPU uses.
+    pub fn to_model(&self) -> spektrafilm_model::grain::Grain {
+        spektrafilm_model::grain::Grain {
+            particle_area_um2: self.agx_particle_area_um2,
+            particle_scale: self.agx_particle_scale,
+            density_min: self.density_min,
+            uniformity: self.uniformity,
+            blur: self.blur,
+            n_sub_layers: self.n_sub_layers,
+            monochrome: self.monochrome,
+        }
+    }
+}
+
 impl Default for GrainParams {
     fn default() -> Self {
         Self {
@@ -312,6 +327,26 @@ fn default_halation_strength_f64() -> [f64; 3] {
 }
 fn default_halation_sigma_f64() -> [f64; 3] {
     [65.0, 65.0, 65.0]
+}
+
+impl HalationParams {
+    /// The scatter and halation settings, without the highlight boost.
+    pub fn to_model(&self) -> spektrafilm_model::diffusion::Halation {
+        spektrafilm_model::diffusion::Halation {
+            scatter_amount: self.scatter_amount,
+            scatter_spatial_scale: self.scatter_spatial_scale,
+            scatter_core_um: self.scatter_core_um,
+            scatter_tail_um: self.scatter_tail_um,
+            scatter_tail_weight: self.scatter_tail_weight,
+            halation_amount: self.halation_amount,
+            halation_spatial_scale: self.halation_spatial_scale,
+            halation_strength: self.halation_strength,
+            halation_first_sigma_um: self.halation_first_sigma_um,
+            halation_n_bounces: self.halation_n_bounces,
+            halation_bounce_decay: self.halation_bounce_decay,
+            halation_renormalize: self.halation_renormalize,
+        }
+    }
 }
 
 impl Default for HalationParams {

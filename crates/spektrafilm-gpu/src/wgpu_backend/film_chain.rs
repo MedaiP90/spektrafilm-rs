@@ -4,9 +4,9 @@ use spektrafilm_math::image::ImageBuf;
 
 use super::chain_images::ChainImages;
 use super::gaussian_blur::SeparableBlur;
-use super::pixel_passes::{DensityCurves, PrintExposure, Scan, SpectralDensity};
+use super::pixel_passes::{DensityCurves, Scan};
 use super::{GpuError, WgpuBackend, pixel_count};
-use crate::{FilmChainParams, FrontPass};
+use crate::{FilmChainParams, FrontPass, PrintExposure, SpectralDensity};
 
 /// The highlight boost processes each channel value and not each pixel.
 const BOOST_ITEMS_PER_PIXEL: u64 = 3;

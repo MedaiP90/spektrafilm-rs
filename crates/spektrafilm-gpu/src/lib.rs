@@ -25,54 +25,14 @@ pub trait ComputeBackend: Send + Sync {
 
     /// Spectral scanning: density CMY → RGB via spectral integration.
     /// GPU backends override this with a compute shader.
-    ///
-    /// The `cat` and `xyz_to_rgb` matrices are kept separate so the CPU
-    /// path can apply them as two sequential matmuls (matching Python's
-    /// `colour.XYZ_to_RGB` step-by-step). Pre-combining loses ~1 ULP per
-    /// output channel which compounds to ~5e-6 of drift in the bare
-    /// chain. GPU may collapse for performance.
-    fn scan_spectral(
-        &self,
-        density_cmy: &ImageBuf,
-        channel_density: &[[f64; 3]],
-        base_density: &[f64],
-        illuminant: &[f64],
-        normalization: f64,
-        cat: &[[f64; 3]; 3],
-        xyz_to_rgb: &[[f64; 3]; 3],
-    ) -> ImageBuf {
-        cpu_backend::scan_spectral_cpu(
-            density_cmy,
-            channel_density,
-            base_density,
-            illuminant,
-            normalization,
-            cat,
-            xyz_to_rgb,
-        )
+    fn scan_spectral(&self, density_cmy: &ImageBuf, scan: &SpectralScan<'_>) -> ImageBuf {
+        cpu_backend::scan_spectral_cpu(density_cmy, scan)
     }
 
     /// Spectral printing: film density CMY → print log-exposure via spectral integration.
     /// GPU backends override this with a compute shader.
-    fn print_spectral(
-        &self,
-        density_cmy: &ImageBuf,
-        channel_density: &[[f64; 3]],
-        base_density: &[f64],
-        illuminant: &[f64],
-        sensitivity: &[[f64; 3]],
-        normalization_factor: f64,
-        preflash: [f64; 3],
-    ) -> ImageBuf {
-        cpu_backend::print_spectral_cpu(
-            density_cmy,
-            channel_density,
-            base_density,
-            illuminant,
-            sensitivity,
-            normalization_factor,
-            preflash,
-        )
+    fn print_spectral(&self, density_cmy: &ImageBuf, exposure: &PrintExposure<'_>) -> ImageBuf {
+        cpu_backend::print_spectral_cpu(density_cmy, exposure)
     }
 
     /// Hanatos2025 RGB → film raw exposure (the per-pixel bicubic LUT lookup).
@@ -145,6 +105,44 @@ pub trait ComputeBackend: Send + Sync {
     }
 
     fn name(&self) -> &str;
+}
+
+/// Spectral density of the dyes and of the base.
+#[derive(Debug, Clone, Copy)]
+pub struct SpectralDensity<'a> {
+    pub channels: &'a [[f64; 3]],
+    pub base: &'a [f64],
+}
+
+/// What `print_spectral` needs, in addition to the film density.
+#[derive(Debug, Clone, Copy)]
+pub struct PrintExposure<'a> {
+    pub film: SpectralDensity<'a>,
+    /// Filtered light of the enlarger.
+    pub illuminant: &'a [f64],
+    pub sensitivity: &'a [[f64; 3]],
+    pub normalization_factor: f64,
+    /// Constant exposure that is added before the log10. `[0; 3]` is off.
+    pub preflash: [f64; 3],
+}
+
+/// What `scan_spectral` needs, in addition to the density of the film or print.
+///
+/// The `cat` and `xyz_to_rgb` matrices are kept separate so the CPU
+/// path can apply them as two sequential matmuls (matching Python's
+/// `colour.XYZ_to_RGB` step-by-step). Pre-combining loses ~1 ULP per
+/// output channel which compounds to ~5e-6 of drift in the bare
+/// chain. GPU may collapse for performance.
+#[derive(Debug, Clone, Copy)]
+pub struct SpectralScan<'a> {
+    /// The scanned film or print.
+    pub medium: SpectralDensity<'a>,
+    /// Viewing light source.
+    pub illuminant: &'a [f64],
+    pub normalization: f64,
+    /// Adaptation from the viewing light source to the output white.
+    pub cat: &'a [[f64; 3]; 3],
+    pub xyz_to_rgb: &'a [[f64; 3]; 3],
 }
 
 /// All inputs to the GPU-resident film chain. Bundled into a struct so the

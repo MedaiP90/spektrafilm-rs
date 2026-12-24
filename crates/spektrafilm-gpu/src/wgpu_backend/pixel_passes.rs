@@ -6,6 +6,7 @@ use spektrafilm_math::spectral::{CMF_X, CMF_Y, CMF_Z, TcLut};
 use super::chain_images::ChainImages;
 use super::compute_pass::ComputePass;
 use super::{WgpuBackend, narrow_to_f32};
+use crate::{PrintExposure, SpectralDensity};
 
 /// Density added at a wavelength without data. `pow(10, -density)` is then 0.
 const OPAQUE_DENSITY: f32 = 1000.0;
@@ -15,20 +16,6 @@ pub(super) struct DensityCurves<'a> {
     pub(super) log_exposure: &'a [f64],
     pub(super) densities: &'a [[f64; 3]],
     pub(super) gamma: f64,
-}
-
-/// Spectral density of the dyes and of the base.
-pub(super) struct SpectralDensity<'a> {
-    pub(super) channels: &'a [[f64; 3]],
-    pub(super) base: &'a [f64],
-}
-
-pub(super) struct PrintExposure<'a> {
-    pub(super) film: SpectralDensity<'a>,
-    pub(super) illuminant: &'a [f64],
-    pub(super) sensitivity: &'a [[f64; 3]],
-    pub(super) normalization_factor: f64,
-    pub(super) preflash: [f64; 3],
 }
 
 pub(super) struct Scan<'a> {

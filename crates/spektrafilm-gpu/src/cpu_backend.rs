@@ -5,7 +5,7 @@ use spektrafilm_math::matrix::matrix_vector_product;
 use spektrafilm_math::precision::from_f64;
 use spektrafilm_math::spectral;
 
-use crate::ComputeBackend;
+use crate::{ComputeBackend, PrintExposure, SpectralScan};
 
 use spektrafilm_math::vforce::{exp10, exp10_inplace};
 
@@ -165,21 +165,13 @@ pub fn scan_log_xyz_cpu(
 ///   2. light             = 10^(-density_spectral) * illuminant   (NaN → 0)
 ///   3. xyz               = light @ CMF                            (CMF = [n_wl × 3] of X,Y,Z)
 ///   4. rgb               = (xyz / normalization) @ xyz_to_rgb.T
-pub fn scan_spectral_cpu(
-    density_cmy: &ImageBuf,
-    channel_density: &[[f64; 3]],
-    base_density: &[f64],
-    illuminant: &[f64],
-    normalization: f64,
-    cat: &[[f64; 3]; 3],
-    xyz_to_rgb: &[[f64; 3]; 3],
-) -> ImageBuf {
+pub fn scan_spectral_cpu(density_cmy: &ImageBuf, scan: &SpectralScan<'_>) -> ImageBuf {
     // xyz = (10^(-(density·channel_densityᵀ + base)) · illuminant) @ CMF.
     let mut xyz_flat = spectral_to_proj_tiled(
         density_cmy,
-        channel_density,
-        base_density,
-        illuminant,
+        scan.medium.channels,
+        scan.medium.base,
+        scan.illuminant,
         &cmf_rows(),
     );
 
@@ -197,7 +189,7 @@ pub fn scan_spectral_cpu(
     // multiply. xyz_flat is interleaved [X,Y,Z]; one parallel chunk
     // per pixel handles all three components, replacing two serial
     // passes (3·n_pix scalar log10+powf, then 9·n_pix muls).
-    let inv_norm = 1.0 / normalization;
+    let inv_norm = 1.0 / scan.normalization;
     xyz_flat.par_chunks_exact_mut(3).for_each(|px| {
         let mut tmp = [0.0f64; 3];
         for k in 0..3 {
@@ -208,12 +200,16 @@ pub fn scan_spectral_cpu(
         // Apply CAT (xyz_adapted = cat @ xyz). Python's `colour.XYZ_to_RGB`
         // calls `vecmul(M_CAT, XYZ)` and `vecmul(matrix_XYZ_to_RGB, ...)`
         // as two sequential matmuls; collapsing loses ~1 ULP per output.
-        px.copy_from_slice(&matrix_vector_product(cat, tmp));
+        px.copy_from_slice(&matrix_vector_product(scan.cat, tmp));
     });
 
     // ── rgb = xyz_adapted @ xyz_to_rgb.T
     let n_pix = density_cmy.pixel_count();
-    let xyz_to_rgb_flat: Vec<f64> = xyz_to_rgb.iter().flat_map(|r| [r[0], r[1], r[2]]).collect();
+    let xyz_to_rgb_flat: Vec<f64> = scan
+        .xyz_to_rgb
+        .iter()
+        .flat_map(|r| [r[0], r[1], r[2]])
+        .collect();
     let mut rgb_flat = vec![0.0f64; n_pix * 3];
     dgemm(
         &xyz_flat,
@@ -244,22 +240,14 @@ pub fn scan_spectral_cpu(
 ///   2. light             = 10^(-density_spectral) * illuminant   (NaN → 0)
 ///   3. raw               = light @ sensitivity
 ///   4. output            = log10(max(raw * normalization, 0) + 1e-10)
-pub fn print_spectral_cpu(
-    density_cmy: &ImageBuf,
-    channel_density: &[[f64; 3]],
-    base_density: &[f64],
-    illuminant: &[f64],
-    sensitivity: &[[f64; 3]],
-    normalization_factor: f64,
-    preflash: [f64; 3],
-) -> ImageBuf {
+pub fn print_spectral_cpu(density_cmy: &ImageBuf, exposure: &PrintExposure<'_>) -> ImageBuf {
     // raw [n_pix × 3] = (10^(-(density·channel_densityᵀ + base)) · illuminant) @ sensitivity.
     let raw_flat = spectral_to_proj_tiled(
         density_cmy,
-        channel_density,
-        base_density,
-        illuminant,
-        sensitivity,
+        exposure.film.channels,
+        exposure.film.base,
+        exposure.illuminant,
+        exposure.sensitivity,
     );
 
     // Apply normalization, add the constant preflash exposure, then
@@ -274,7 +262,7 @@ pub fn print_spectral_cpu(
         .zip(raw_flat.par_chunks_exact(3))
         .for_each(|(dst, src)| {
             for c in 0..3 {
-                let v = src[c] * normalization_factor + preflash[c];
+                let v = src[c] * exposure.normalization_factor + exposure.preflash[c];
                 dst[c] = from_f64((v.max(0.0) + 1e-10).log10());
             }
         });

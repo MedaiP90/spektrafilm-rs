@@ -114,14 +114,16 @@ mod tests {
         .unwrap();
         let log_raw_print = crate::stages::printing::expose_calibrated(
             &density_cmy,
-            pipeline.film(),
-            pipeline.print(),
-            pipeline.params(),
+            &crate::stages::printing::PrintInputs {
+                film: pipeline.film(),
+                print: pipeline.print(),
+                params: pipeline.params(),
+                print_illuminant: &print_illuminant,
+                exposure_factor: pipeline.print_exposure_factor(),
+                preflash: pipeline.preflash_raw(),
+                exposure_correction: 1.0,
+            },
             &backend,
-            &print_illuminant,
-            pipeline.print_exposure_factor(),
-            pipeline.preflash_raw(),
-            1.0,
         );
         check(
             "log_e_print",

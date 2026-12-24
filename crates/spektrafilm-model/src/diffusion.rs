@@ -2,6 +2,7 @@
 
 use rayon::prelude::*;
 use spektrafilm_gpu::ComputeBackend;
+use spektrafilm_math::gaussian::{exponential_filter_channel, gaussian_blur_channel};
 use spektrafilm_math::image::ImageBuf;
 use spektrafilm_math::interp::interp_clamped;
 use spektrafilm_math::precision::{Scalar, ZERO, from_f32, from_f64};
@@ -44,6 +45,27 @@ pub fn apply_gaussian_blur_um(
     }
 }
 
+/// Scatter and halation settings (mirrors core's `HalationParams`, as
+/// `DiffusionFilter` does). An array has one value for each channel.
+#[derive(Debug, Clone, Copy)]
+pub struct Halation {
+    pub scatter_amount: f64,
+    pub scatter_spatial_scale: f64,
+    pub scatter_core_um: [f64; 3],
+    pub scatter_tail_um: [f64; 3],
+    pub scatter_tail_weight: [f64; 3],
+    pub halation_amount: f64,
+    pub halation_spatial_scale: f64,
+    pub halation_strength: [f64; 3],
+    pub halation_first_sigma_um: [f64; 3],
+    pub halation_n_bounces: u32,
+    pub halation_bounce_decay: f64,
+    pub halation_renormalize: bool,
+}
+
+/// Smallest blur width in pixels, so that a width of 0 has a valid kernel.
+const MIN_SIGMA_PX: f64 = 1e-6;
+
 /// Apply in-emulsion scatter and back-reflection halation.
 ///
 /// Port of Python `apply_halation_um`.
@@ -51,135 +73,121 @@ pub fn apply_gaussian_blur_um(
 /// Ordering: scatter → halation.
 /// Scatter: energy-preserving mixture of Gaussian core + exponential tail.
 /// Halation: additive multi-bounce sum of Gaussians with sqrt(k)-spaced widths.
-#[allow(clippy::too_many_arguments)]
-pub fn apply_halation_um(
-    raw: &ImageBuf,
-    pixel_size_um: f32,
-    scatter_amount: f64,
-    scatter_spatial_scale: f64,
-    scatter_core_um: [f64; 3],
-    scatter_tail_um: [f64; 3],
-    scatter_tail_weight: [f64; 3],
-    halation_amount: f64,
-    halation_spatial_scale: f64,
-    halation_strength: [f64; 3],
-    halation_first_sigma_um: [f64; 3],
-    halation_n_bounces: u32,
-    halation_bounce_decay: f64,
-    halation_renormalize: bool,
-) -> ImageBuf {
-    // Per-channel implementation matching Python's `apply_halation_um`.
-    // It operates channel by channel with `gaussian_blur_channel` and
-    // `exponential_filter_channel` so that:
-    //   * scatter blur σ is per-channel (Python passes a length-3
-    //     `sigma_c_px` array to `fast_gaussian_filter`).
-    //   * scatter tail is the proper exponential filter (3-Gaussian
-    //     mixture, matching Python `fast_exponential_filter`).
-    //   * halation σ is per-channel.
-    //   * halation strength is per-channel.
-    //   * tail weight is per-channel.
-    // i.e. every place Python takes a length-3 array, we treat it as a
-    // length-3 array, not as `(sum / 3.0)`.
-    use spektrafilm_math::gaussian::{exponential_filter_channel, gaussian_blur_channel};
+///
+/// Each width, weight, and strength is per-channel, as the length-3 arrays in
+/// Python. The widths stay in f64 until the blur, which takes f32.
+pub fn apply_halation_um(raw: &ImageBuf, pixel_size_um: f32, halation: &Halation) -> ImageBuf {
+    let (width, height) = (raw.width, raw.height);
+    let pixel_size_um = pixel_size_um as f64;
+    let mut channels: [Vec<Scalar>; 3] = std::array::from_fn(|c| raw.extract_channel(c));
 
-    let w = raw.width;
-    let h = raw.height;
-    let n_pix = (w as usize) * (h as usize);
-    let mut channels: [Vec<Scalar>; 3] = [
-        raw.extract_channel(0),
-        raw.extract_channel(1),
-        raw.extract_channel(2),
-    ];
-
-    // 1. Scatter pass — per-channel core gaussian + tail exponential.
-    // f64 sigmas/lambdas — Python casts these via
-    // `np.asarray(..., dtype=np.float64) * s_scale / pixel_size_um`.
-    let pix_um_f64 = pixel_size_um as f64;
-    if scatter_amount > 0.0 {
-        for c in 0..3 {
-            let sigma_c_px_f64 = scatter_core_um[c] * scatter_spatial_scale / pix_um_f64;
-            let lambda_t_px_f64 = scatter_tail_um[c] * scatter_spatial_scale / pix_um_f64;
-            if sigma_c_px_f64 <= 0.0 && lambda_t_px_f64 <= 0.0 {
+    if halation.scatter_amount > 0.0 {
+        for (c, channel) in channels.iter_mut().enumerate() {
+            let to_px = |width_um: f64| width_um * halation.scatter_spatial_scale / pixel_size_um;
+            let core_px = to_px(halation.scatter_core_um[c]);
+            let tail_px = to_px(halation.scatter_tail_um[c]);
+            if core_px <= 0.0 && tail_px <= 0.0 {
                 continue;
             }
-            // gaussian_blur/exponential_filter take f32 sigma — narrow at the
-            // boundary (the kernel itself produces the same bits for any
-            // f32-representable sigma, this is just so we don't break the API).
-            let sigma_c_px = sigma_c_px_f64.max(1e-6) as f32;
-            let lambda_t_px = lambda_t_px_f64.max(1e-6) as f32;
-            let core = gaussian_blur_channel(&channels[c], w, h, sigma_c_px);
-            let tail = exponential_filter_channel(&channels[c], w, h, lambda_t_px);
-            let one = from_f64(1.0);
-            let wt = from_f64(scatter_tail_weight[c]);
-            let sa = from_f64(scatter_amount);
-            for i in 0..n_pix {
-                let scattered = (one - wt) * core[i] + wt * tail[i];
-                channels[c][i] = (one - sa) * channels[c][i] + sa * scattered;
-            }
+            let core = gaussian_blur_channel(channel, width, height, sigma_f32(core_px));
+            let tail = exponential_filter_channel(channel, width, height, sigma_f32(tail_px));
+            mix_scatter(
+                channel,
+                &core,
+                &tail,
+                halation.scatter_tail_weight[c],
+                halation.scatter_amount,
+            );
         }
     }
 
-    // 2. Halation pass — per-channel σ + per-channel strength.
-    let a_tot: [f64; 3] = [
-        halation_strength[0] * halation_amount,
-        halation_strength[1] * halation_amount,
-        halation_strength[2] * halation_amount,
-    ];
-
-    if halation_n_bounces >= 1 && (a_tot[0] > 0.0 || a_tot[1] > 0.0 || a_tot[2] > 0.0) {
-        let n_bounces = halation_n_bounces as usize;
-        // Decay computed in f64 to match Python's `rho ** (k - 1)` and
-        // subsequent normalize-by-sum at full f64 precision.
-        let mut decay = vec![0.0f64; n_bounces];
-        for (k, slot) in decay.iter_mut().enumerate() {
-            *slot = halation_bounce_decay.powi(k as i32);
-        }
-        let decay_sum: f64 = decay.iter().sum();
-        for d in &mut decay {
-            *d /= decay_sum;
-        }
-
-        for c in 0..3 {
-            if a_tot[c] == 0.0 {
+    let strength = halation
+        .halation_strength
+        .map(|strength| strength * halation.halation_amount);
+    if halation.halation_n_bounces >= 1 && strength.iter().any(|&s| s > 0.0) {
+        let bounce_weights =
+            bounce_weights(halation.halation_n_bounces, halation.halation_bounce_decay);
+        for (c, channel) in channels.iter_mut().enumerate() {
+            let first_sigma_px = halation.halation_first_sigma_um[c]
+                * halation.halation_spatial_scale
+                / pixel_size_um;
+            if strength[c] == 0.0 || first_sigma_px <= 0.0 {
                 continue;
             }
-            let sigma_first_px_f64 =
-                halation_first_sigma_um[c] * halation_spatial_scale / pix_um_f64;
-            if sigma_first_px_f64 <= 0.0 {
-                continue;
-            }
-            let mut hb = vec![ZERO; n_pix];
-            for (k, &wk) in decay.iter().enumerate() {
-                let sigma_k = (sigma_first_px_f64 * ((k as f64) + 1.0).sqrt()).max(1e-6) as f32;
-                let blurred = gaussian_blur_channel(&channels[c], w, h, sigma_k);
-                let wk_s = from_f64(wk);
-                for i in 0..n_pix {
-                    hb[i] += wk_s * blurred[i];
-                }
-            }
-            let a_c = from_f64(a_tot[c]);
-            for i in 0..n_pix {
-                channels[c][i] += a_c * hb[i];
+            let bounces = sum_bounces(channel, width, height, first_sigma_px, &bounce_weights);
+            let strength = from_f64(strength[c]);
+            for (value, bounce) in channel.iter_mut().zip(&bounces) {
+                *value += strength * bounce;
             }
         }
-
-        if halation_renormalize {
-            let one = from_f64(1.0);
-            for c in 0..3 {
-                let denom = one + from_f64(a_tot[c]);
-                for v in channels[c].iter_mut() {
-                    *v /= denom;
+        if halation.halation_renormalize {
+            for (channel, strength) in channels.iter_mut().zip(strength) {
+                let total = from_f64(1.0) + from_f64(strength);
+                for value in channel {
+                    *value /= total;
                 }
             }
         }
     }
 
-    // Pack channels back into a single interleaved ImageBuf.
-    let mut out = ImageBuf::new(w, h);
-    for c in 0..3 {
-        out.write_channel(c, &channels[c]);
+    let mut out = ImageBuf::new(width, height);
+    for (c, channel) in channels.iter().enumerate() {
+        out.write_channel(c, channel);
     }
     out
+}
+
+fn sigma_f32(sigma_px: f64) -> f32 {
+    sigma_px.max(MIN_SIGMA_PX) as f32
+}
+
+/// Mix `amount` of the scattered light into `channel`.
+fn mix_scatter(
+    channel: &mut [Scalar],
+    core: &[Scalar],
+    tail: &[Scalar],
+    tail_weight: f64,
+    amount: f64,
+) {
+    let one = from_f64(1.0);
+    let tail_weight = from_f64(tail_weight);
+    let amount = from_f64(amount);
+    for (value, (core, tail)) in channel.iter_mut().zip(core.iter().zip(tail)) {
+        let scattered = (one - tail_weight) * core + tail_weight * tail;
+        *value = (one - amount) * *value + amount * scattered;
+    }
+}
+
+/// Weight of each bounce. The sum is 1.
+///
+/// Computed in f64, as `rho ** (k - 1)` and the normalization in Python.
+fn bounce_weights(n_bounces: u32, decay: f64) -> Vec<f64> {
+    let mut weights: Vec<f64> = (0..n_bounces).map(|k| decay.powi(k as i32)).collect();
+    let total: f64 = weights.iter().sum();
+    for weight in &mut weights {
+        *weight /= total;
+    }
+    weights
+}
+
+/// Weighted sum of one Gaussian for each bounce. The widths grow with sqrt(k).
+fn sum_bounces(
+    channel: &[Scalar],
+    width: u32,
+    height: u32,
+    first_sigma_px: f64,
+    bounce_weights: &[f64],
+) -> Vec<Scalar> {
+    let mut sum = vec![ZERO; channel.len()];
+    for (k, &weight) in bounce_weights.iter().enumerate() {
+        let sigma_px = first_sigma_px * ((k as f64) + 1.0).sqrt();
+        let blurred = gaussian_blur_channel(channel, width, height, sigma_f32(sigma_px));
+        let weight = from_f64(weight);
+        for (total, value) in sum.iter_mut().zip(&blurred) {
+            *total += weight * value;
+        }
+    }
+    sum
 }
 
 // ===========================================================================

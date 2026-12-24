@@ -81,97 +81,109 @@ pub fn layer_particle_model(
     grain
 }
 
-/// Apply grain to a CMY density image.
+/// Grain settings (mirrors core's `GrainParams`). An array has one value for each channel.
+///
+/// The values are f64, as in Python. An f32 value shifts each Poisson lambda by
+/// about 5e-8, and the grain pattern is then visibly different.
+#[derive(Debug, Clone, Copy)]
+pub struct Grain {
+    pub particle_area_um2: f64,
+    pub particle_scale: [f64; 3],
+    pub density_min: [f64; 3],
+    pub uniformity: [f64; 3],
+    /// Width of the final blur, in pixels.
+    pub blur: f32,
+    pub n_sub_layers: u32,
+    /// One noise field for all channels, because a B&W film has one emulsion.
+    pub monochrome: bool,
+}
+
+/// Apply grain to a CMY density image. `density_max` is the maximum of each density curve.
 ///
 /// Port of Python `apply_grain_to_density`.
-#[allow(clippy::too_many_arguments)]
 pub fn apply_grain_to_density(
     density_cmy: &ImageBuf,
     pixel_size_um: f32,
-    agx_particle_area_um2: f64,
-    agx_particle_scale: [f64; 3],
-    density_min: [f64; 3],
-    density_max_curves: [f64; 3],
-    grain_uniformity: [f64; 3],
-    grain_blur: f32,
-    n_sub_layers: u32,
-    monochrome: bool,
+    grain: &Grain,
+    density_max: [f64; 3],
     backend: &dyn ComputeBackend,
 ) -> ImageBuf {
     let stage_timings = stage_timings_enabled();
-    let w = density_cmy.width;
-    let h = density_cmy.height;
-    let pixel_area = (pixel_size_um as f64) * (pixel_size_um as f64);
-    let density_max: [f64; 3] = [
-        density_max_curves[0] + density_min[0],
-        density_max_curves[1] + density_min[1],
-        density_max_curves[2] + density_min[2],
-    ];
+    let pixel_area_um2 = (pixel_size_um as f64) * (pixel_size_um as f64);
 
-    let channels: Vec<(usize, Vec<Scalar>)> = (0..3)
+    let channels: Vec<Vec<Scalar>> = (0..3)
         .into_par_iter()
-        .map(|ch| {
-            let t_ch = Instant::now();
-            let particle_area = agx_particle_area_um2 * agx_particle_scale[ch];
-            let mut n_particles = pixel_area / particle_area;
-            if n_sub_layers > 1 {
-                n_particles /= n_sub_layers as f64;
-            }
-
-            // Add density_min to input (kept in Scalar precision)
-            let dmin_s = from_f64(density_min[ch]);
-            let t = Instant::now();
-            let density_ch: Vec<Scalar> = density_cmy.pixels().map(|px| px[ch] + dmin_s).collect();
-            print_stage_timing(stage_timings, "grain.extract_channel", t);
-
-            let mut grain_sum = vec![ZERO; density_ch.len()];
-
-            for sl in 0..n_sub_layers {
-                let t = Instant::now();
-                // Monochrome (B&W): one shared noise field — every lane draws
-                // from channel 0's RNG stream (upstream n_channels==1 has a
-                // single emulsion, seed ch=0).
-                let seed_ch = if monochrome { 0 } else { ch as u64 };
-                let seed = seed_ch + (sl as u64) * 10;
-                let g = layer_particle_model(
-                    &density_ch,
-                    w,
-                    h,
-                    density_max[ch],
-                    n_particles,
-                    grain_uniformity[ch],
-                    seed,
-                    0.0,
-                );
-                print_stage_timing(stage_timings, "grain.layer_particle_model", t);
-                for (s, &v) in grain_sum.iter_mut().zip(g.iter()) {
-                    *s += v;
-                }
-            }
-
-            // Average sub-layers
-            let scale = from_f64(1.0 / n_sub_layers as f64);
-            for v in &mut grain_sum {
-                *v = *v * scale - dmin_s;
-            }
-
-            print_stage_timing(stage_timings, "grain.channel_total", t_ch);
-            (ch, grain_sum)
-        })
+        .map(|ch| grain_channel(density_cmy, ch, pixel_area_um2, grain, density_max[ch]))
         .collect();
 
-    let mut out = ImageBuf::new(w, h);
-    for (ch, grain_sum) in channels {
-        out.write_channel(ch, &grain_sum);
+    let mut out = ImageBuf::new(density_cmy.width, density_cmy.height);
+    for (ch, channel) in channels.iter().enumerate() {
+        out.write_channel(ch, channel);
     }
 
     // Final blur — typically a few px sigma at 1–6 MP, big enough that the
     // GPU separable kernel wins.
-    if grain_blur > 0.4 {
+    if grain.blur > 0.4 {
         let t = Instant::now();
-        out = backend.gaussian_blur(&out, grain_blur);
+        out = backend.gaussian_blur(&out, grain.blur);
         print_stage_timing(stage_timings, "grain.final_blur", t);
     }
 
     out
+}
+
+/// Grain of channel `ch`: the mean of the sub-layers.
+fn grain_channel(
+    density_cmy: &ImageBuf,
+    ch: usize,
+    pixel_area_um2: f64,
+    grain: &Grain,
+    density_max: f64,
+) -> Vec<Scalar> {
+    let stage_timings = stage_timings_enabled();
+    let t_ch = Instant::now();
+    let particle_area_um2 = grain.particle_area_um2 * grain.particle_scale[ch];
+    let mut n_particles = pixel_area_um2 / particle_area_um2;
+    if grain.n_sub_layers > 1 {
+        n_particles /= grain.n_sub_layers as f64;
+    }
+
+    // Add density_min to input (kept in Scalar precision)
+    let density_min = from_f64(grain.density_min[ch]);
+    let t = Instant::now();
+    let density: Vec<Scalar> = density_cmy
+        .pixels()
+        .map(|px| px[ch] + density_min)
+        .collect();
+    print_stage_timing(stage_timings, "grain.extract_channel", t);
+
+    let mut grain_sum = vec![ZERO; density.len()];
+    for sub_layer in 0..grain.n_sub_layers {
+        let t = Instant::now();
+        // Monochrome: every channel draws from the RNG stream of channel 0.
+        let seed_ch = if grain.monochrome { 0 } else { ch as u64 };
+        let layer = layer_particle_model(
+            &density,
+            density_cmy.width,
+            density_cmy.height,
+            density_max + grain.density_min[ch],
+            n_particles,
+            grain.uniformity[ch],
+            seed_ch + (sub_layer as u64) * 10,
+            0.0,
+        );
+        print_stage_timing(stage_timings, "grain.layer_particle_model", t);
+        for (sum, &value) in grain_sum.iter_mut().zip(&layer) {
+            *sum += value;
+        }
+    }
+
+    // Average sub-layers
+    let scale = from_f64(1.0 / grain.n_sub_layers as f64);
+    for value in &mut grain_sum {
+        *value = *value * scale - density_min;
+    }
+
+    print_stage_timing(stage_timings, "grain.channel_total", t_ch);
+    grain_sum
 }

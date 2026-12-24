@@ -16,7 +16,7 @@ use spektrafilm_math::image::ImageBuf;
 use spektrafilm_math::matrix::matrix_product;
 use spektrafilm_math::precision::Scalar;
 
-use crate::{ComputeBackend, FilmChainParams, FrontPass, cpu_backend};
+use crate::{ComputeBackend, FilmChainParams, FrontPass, PrintExposure, SpectralScan, cpu_backend};
 
 #[cfg(not(feature = "precision-f64"))]
 fn scalars_to_f32(v: &[Scalar]) -> std::borrow::Cow<'_, [f32]> {
@@ -1828,22 +1828,18 @@ impl CudaBackend {
     fn run_scan_spectral(
         &self,
         density_cmy: &ImageBuf,
-        channel_density: &[[f64; 3]],
-        base_density: &[f64],
-        illuminant: &[f64],
-        normalization: f64,
-        cat: &[[f64; 3]; 3],
-        xyz_to_rgb: &[[f64; 3]; 3],
+        scan: &SpectralScan<'_>,
     ) -> Result<Vec<f32>, Box<dyn std::error::Error + Send + Sync>> {
-        let n_wl = channel_density.len();
+        let n_wl = scan.medium.channels.len();
         let n_pixels = density_cmy.pixel_count() as u32;
 
-        let matrix = matrix_f32(&matrix_product(xyz_to_rgb, cat));
+        let matrix = matrix_f32(&matrix_product(scan.xyz_to_rgb, scan.cat));
 
-        let (mut cd_flat, mut bd) = sanitize_spectral_inputs(channel_density, base_density, n_wl);
+        let (mut cd_flat, mut bd) =
+            sanitize_spectral_inputs(scan.medium.channels, scan.medium.base, n_wl);
         bd.resize(n_wl, 0.0);
         cd_flat.resize(n_wl * 3, 0.0);
-        let illu_f32: Vec<f32> = illuminant.iter().map(|&v| v as f32).collect();
+        let illu_f32: Vec<f32> = scan.illuminant.iter().map(|&v| v as f32).collect();
         let input_f32 = scalars_to_f32(&density_cmy.data);
 
         let input_dev = self.stream.clone_htod(input_f32.as_ref())?;
@@ -1857,7 +1853,7 @@ impl CudaBackend {
         let mut out_dev = self.alloc_f32(n_pixels as usize * 3)?;
 
         let n_wl_u32 = n_wl as u32;
-        let normalization_f32 = normalization as f32;
+        let normalization_f32 = scan.normalization as f32;
         let bw_m = 1.0f32;
         let bw_q = 0.0f32;
         let bw_enable = 0u32;
@@ -1888,21 +1884,18 @@ impl CudaBackend {
     fn run_print_spectral(
         &self,
         density_cmy: &ImageBuf,
-        channel_density: &[[f64; 3]],
-        base_density: &[f64],
-        illuminant: &[f64],
-        sensitivity: &[[f64; 3]],
-        normalization_factor: f64,
-        preflash: [f64; 3],
+        exposure: &PrintExposure<'_>,
     ) -> Result<Vec<f32>, Box<dyn std::error::Error + Send + Sync>> {
-        let n_wl = channel_density.len();
+        let n_wl = exposure.film.channels.len();
         let n_pixels = density_cmy.pixel_count() as u32;
 
-        let (mut cd_flat, mut bd) = sanitize_spectral_inputs(channel_density, base_density, n_wl);
+        let (mut cd_flat, mut bd) =
+            sanitize_spectral_inputs(exposure.film.channels, exposure.film.base, n_wl);
         bd.resize(n_wl, 0.0);
         cd_flat.resize(n_wl * 3, 0.0);
-        let illu_f32: Vec<f32> = illuminant.iter().map(|&v| v as f32).collect();
-        let sens_flat: Vec<f32> = sensitivity
+        let illu_f32: Vec<f32> = exposure.illuminant.iter().map(|&v| v as f32).collect();
+        let sens_flat: Vec<f32> = exposure
+            .sensitivity
             .iter()
             .flat_map(|r| r.iter().map(|&v| if v.is_nan() { 0.0 } else { v as f32 }))
             .collect();
@@ -1916,10 +1909,10 @@ impl CudaBackend {
         let mut out_dev = self.alloc_f32(n_pixels as usize * 3)?;
 
         let n_wl_u32 = n_wl as u32;
-        let normalization_factor_f32 = normalization_factor as f32;
-        let preflash_r = preflash[0] as f32;
-        let preflash_g = preflash[1] as f32;
-        let preflash_b = preflash[2] as f32;
+        let normalization_factor_f32 = exposure.normalization_factor as f32;
+        let preflash_r = exposure.preflash[0] as f32;
+        let preflash_g = exposure.preflash[1] as f32;
+        let preflash_b = exposure.preflash[2] as f32;
         let mut launch = self.stream.launch_builder(&self.print_kernel);
         launch
             .arg(&input_dev)
@@ -2217,25 +2210,8 @@ impl ComputeBackend for CudaBackend {
         cpu_backend::CpuBackend.gaussian_blur(img, sigma)
     }
 
-    fn scan_spectral(
-        &self,
-        density_cmy: &ImageBuf,
-        channel_density: &[[f64; 3]],
-        base_density: &[f64],
-        illuminant: &[f64],
-        normalization: f64,
-        cat: &[[f64; 3]; 3],
-        xyz_to_rgb: &[[f64; 3]; 3],
-    ) -> ImageBuf {
-        match self.run_scan_spectral(
-            density_cmy,
-            channel_density,
-            base_density,
-            illuminant,
-            normalization,
-            cat,
-            xyz_to_rgb,
-        ) {
+    fn scan_spectral(&self, density_cmy: &ImageBuf, scan: &SpectralScan<'_>) -> ImageBuf {
+        match self.run_scan_spectral(density_cmy, scan) {
             Ok(result) => ImageBuf::from_data(
                 density_cmy.width,
                 density_cmy.height,
@@ -2243,38 +2219,13 @@ impl ComputeBackend for CudaBackend {
             ),
             Err(e) => {
                 tracing::warn!(error = %e, "CUDA scan_spectral failed; falling back to CPU");
-                cpu_backend::scan_spectral_cpu(
-                    density_cmy,
-                    channel_density,
-                    base_density,
-                    illuminant,
-                    normalization,
-                    cat,
-                    xyz_to_rgb,
-                )
+                cpu_backend::scan_spectral_cpu(density_cmy, scan)
             }
         }
     }
 
-    fn print_spectral(
-        &self,
-        density_cmy: &ImageBuf,
-        channel_density: &[[f64; 3]],
-        base_density: &[f64],
-        illuminant: &[f64],
-        sensitivity: &[[f64; 3]],
-        normalization_factor: f64,
-        preflash: [f64; 3],
-    ) -> ImageBuf {
-        match self.run_print_spectral(
-            density_cmy,
-            channel_density,
-            base_density,
-            illuminant,
-            sensitivity,
-            normalization_factor,
-            preflash,
-        ) {
+    fn print_spectral(&self, density_cmy: &ImageBuf, exposure: &PrintExposure<'_>) -> ImageBuf {
+        match self.run_print_spectral(density_cmy, exposure) {
             Ok(result) => ImageBuf::from_data(
                 density_cmy.width,
                 density_cmy.height,
@@ -2282,15 +2233,7 @@ impl ComputeBackend for CudaBackend {
             ),
             Err(e) => {
                 tracing::warn!(error = %e, "CUDA print_spectral failed; falling back to CPU");
-                cpu_backend::print_spectral_cpu(
-                    density_cmy,
-                    channel_density,
-                    base_density,
-                    illuminant,
-                    sensitivity,
-                    normalization_factor,
-                    preflash,
-                )
+                cpu_backend::print_spectral_cpu(density_cmy, exposure)
             }
         }
     }

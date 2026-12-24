@@ -3,6 +3,7 @@
 
 use rayon::prelude::*;
 use spektrafilm_gpu::ComputeBackend;
+use spektrafilm_math::gaussian::{exponential_filter_channel, gaussian_blur_channel};
 use spektrafilm_math::image::ImageBuf;
 use spektrafilm_math::precision::from_f64;
 
@@ -71,29 +72,30 @@ pub fn prepare_dir_couplers(
     }
 }
 
+/// Spatial diffusion of the inhibitor. A `size_px` of 0 disables it, with the tail.
+#[derive(Debug, Clone, Copy)]
+pub struct CouplerDiffusion {
+    pub size_px: f32,
+    pub tail_px: f32,
+    pub tail_weight: f64,
+}
+
 /// Apply exposure correction from DIR couplers.
 ///
 /// density_cmy contributes inhibitor to other layers through the couplers matrix.
 /// The inhibitor diffuses spatially (Gaussian + exponential tail).
-#[allow(clippy::too_many_arguments)]
 pub fn compute_exposure_correction(
     log_raw: &ImageBuf,
     density_cmy: &ImageBuf,
     density_max: [f64; 3],
     couplers_matrix: &[[f64; 3]; 3],
-    diffusion_size_pixel: f32,
-    diffusion_tail_pixel: f32,
-    diffusion_tail_weight: f64,
+    diffusion: CouplerDiffusion,
     positive: bool,
 ) -> ImageBuf {
     let mut density_silver = density_cmy.clone();
 
     if positive {
-        let dmax = [
-            from_f64(density_max[0]),
-            from_f64(density_max[1]),
-            from_f64(density_max[2]),
-        ];
+        let dmax = density_max.map(from_f64);
         density_silver.par_pixels_mut().for_each(|px| {
             for c in 0..3 {
                 px[c] = dmax[c] - px[c];
@@ -102,23 +104,7 @@ pub fn compute_exposure_correction(
     }
 
     // log_raw_correction = einsum('ijk, km->ijm', density_silver, couplers_matrix)
-    let cm: [[spektrafilm_math::precision::Scalar; 3]; 3] = [
-        [
-            from_f64(couplers_matrix[0][0]),
-            from_f64(couplers_matrix[0][1]),
-            from_f64(couplers_matrix[0][2]),
-        ],
-        [
-            from_f64(couplers_matrix[1][0]),
-            from_f64(couplers_matrix[1][1]),
-            from_f64(couplers_matrix[1][2]),
-        ],
-        [
-            from_f64(couplers_matrix[2][0]),
-            from_f64(couplers_matrix[2][1]),
-            from_f64(couplers_matrix[2][2]),
-        ],
-    ];
+    let cm = couplers_matrix.map(|row| row.map(from_f64));
     let mut correction = ImageBuf::new(log_raw.width, log_raw.height);
     correction
         .data
@@ -130,28 +116,8 @@ pub fn compute_exposure_correction(
             }
         });
 
-    if diffusion_size_pixel > 0.0 {
-        // Python: `(1 - w) * fast_gaussian_filter(corr, σ_size)
-        //         + w * fast_exponential_filter(corr, σ_tail)`.
-        // The tail kernel is EXPONENTIAL (3-Gaussian mixture), not
-        // another Gaussian — using two Gaussians here was a structural
-        // diff vs Python.
-        use spektrafilm_math::gaussian::{exponential_filter_channel, gaussian_blur_channel};
-        let w_img = correction.width;
-        let h_img = correction.height;
-        let w = from_f64(diffusion_tail_weight);
-        let one = from_f64(1.0);
-        for c in 0..3 {
-            let ch = correction.extract_channel(c);
-            let g = gaussian_blur_channel(&ch, w_img, h_img, diffusion_size_pixel);
-            let t = exponential_filter_channel(&ch, w_img, h_img, diffusion_tail_pixel);
-            let blended: Vec<_> = g
-                .par_iter()
-                .zip(t.par_iter())
-                .map(|(g, t)| (one - w) * g + w * t)
-                .collect();
-            correction.write_channel(c, &blended);
-        }
+    if diffusion.size_px > 0.0 {
+        diffuse_inhibitor(&mut correction, diffusion);
     }
 
     let mut result = log_raw.clone();
@@ -165,53 +131,79 @@ pub fn compute_exposure_correction(
     result
 }
 
+/// Blur each channel of `inhibitor` with a mixture of a Gaussian and an exponential tail.
+///
+/// Python: `(1 - w) * fast_gaussian_filter(corr, σ_size)
+///         + w * fast_exponential_filter(corr, σ_tail)`.
+/// The tail kernel is EXPONENTIAL (3-Gaussian mixture), not another Gaussian.
+fn diffuse_inhibitor(inhibitor: &mut ImageBuf, diffusion: CouplerDiffusion) {
+    let (width, height) = (inhibitor.width, inhibitor.height);
+    let tail_weight = from_f64(diffusion.tail_weight);
+    let core_weight = from_f64(1.0) - tail_weight;
+    for c in 0..3 {
+        let channel = inhibitor.extract_channel(c);
+        let core = gaussian_blur_channel(&channel, width, height, diffusion.size_px);
+        let tail = exponential_filter_channel(&channel, width, height, diffusion.tail_px);
+        let blended: Vec<_> = core
+            .par_iter()
+            .zip(tail.par_iter())
+            .map(|(core, tail)| core_weight * core + tail_weight * tail)
+            .collect();
+        inhibitor.write_channel(c, &blended);
+    }
+}
+
+/// The film curves and the DIR coupler settings of `apply_density_correction`.
+#[derive(Debug, Clone, Copy)]
+pub struct DensityCorrection<'a> {
+    pub log_exposure: &'a [f32],
+    pub density_curves: &'a [[f32; 3]],
+    pub couplers_matrix: [[f64; 3]; 3],
+    pub amount: f64,
+    pub diffusion_size_um: f64,
+    pub diffusion_tail_um: f64,
+    pub diffusion_tail_weight: f64,
+    pub positive: bool,
+    pub gamma_factor: f32,
+}
+
 /// Full DIR coupler density correction pipeline.
 ///
 /// Port of Python `apply_density_correction_dir_couplers`.
-#[allow(clippy::too_many_arguments)]
 pub fn apply_density_correction(
     density_cmy: &ImageBuf,
     log_raw: &ImageBuf,
     pixel_size_um: f32,
-    log_exposure: &[f32],
-    density_curves: &[[f32; 3]],
-    couplers_matrix: &[[f64; 3]; 3],
-    amount: f64,
-    diffusion_size_um: f64,
-    diffusion_tail_um: f64,
-    diffusion_tail_weight: f64,
-    positive: bool,
-    gamma_factor: f32,
+    correction: &DensityCorrection<'_>,
     backend: &dyn ComputeBackend,
 ) -> ImageBuf {
     let prepared = prepare_dir_couplers(
-        density_curves,
-        log_exposure,
-        couplers_matrix,
-        amount,
-        positive,
+        correction.density_curves,
+        correction.log_exposure,
+        &correction.couplers_matrix,
+        correction.amount,
+        correction.positive,
     );
-
-    let diffusion_size_px = (diffusion_size_um / pixel_size_um as f64) as f32;
-    let diffusion_tail_px = (diffusion_tail_um / pixel_size_um as f64) as f32;
-
+    let diffusion = CouplerDiffusion {
+        size_px: (correction.diffusion_size_um / pixel_size_um as f64) as f32,
+        tail_px: (correction.diffusion_tail_um / pixel_size_um as f64) as f32,
+        tail_weight: correction.diffusion_tail_weight,
+    };
     let log_raw_corrected = compute_exposure_correction(
         log_raw,
         density_cmy,
         prepared.density_max.map(f64::from),
         &prepared.matrix_scaled,
-        diffusion_size_px,
-        diffusion_tail_px,
-        diffusion_tail_weight,
-        positive,
+        diffusion,
+        correction.positive,
     );
 
-    let log_exposure_f64: Vec<f64> = log_exposure.iter().map(|&v| v as f64).collect();
+    let log_exposure_f64: Vec<f64> = correction.log_exposure.iter().map(|&v| v as f64).collect();
     backend.density_curve_interp(
         &log_raw_corrected,
         &log_exposure_f64,
         &prepared.density_curves_0,
-        gamma_factor as f64,
+        correction.gamma_factor as f64,
     )
 }
 

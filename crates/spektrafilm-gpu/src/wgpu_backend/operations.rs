@@ -6,9 +6,9 @@ use spektrafilm_math::matrix::matrix_product;
 use spektrafilm_math::spectral::{TcLut, build_rgb_to_adapted_xyz};
 
 use super::WgpuBackend;
-use super::pixel_passes::{DensityCurves, PrintExposure, Scan, SpectralDensity};
+use super::pixel_passes::{DensityCurves, Scan};
 use crate::cpu_backend::CpuBackend;
-use crate::{ComputeBackend, FilmChainParams};
+use crate::{ComputeBackend, FilmChainParams, PrintExposure, SpectralScan};
 
 impl ComputeBackend for WgpuBackend {
     fn gaussian_blur(&self, img: &ImageBuf, sigma: f32) -> ImageBuf {
@@ -31,27 +31,15 @@ impl ComputeBackend for WgpuBackend {
         .unwrap_or_else(|| CpuBackend.gaussian_blur_multi(img, sigmas))
     }
 
-    fn scan_spectral(
-        &self,
-        density_cmy: &ImageBuf,
-        channel_density: &[[f64; 3]],
-        base_density: &[f64],
-        illuminant: &[f64],
-        normalization: f64,
-        cat: &[[f64; 3]; 3],
-        xyz_to_rgb: &[[f64; 3]; 3],
-    ) -> ImageBuf {
-        let scan = Scan {
-            medium: SpectralDensity {
-                channels: channel_density,
-                base: base_density,
-            },
-            illuminant,
-            normalization,
+    fn scan_spectral(&self, density_cmy: &ImageBuf, scan: &SpectralScan<'_>) -> ImageBuf {
+        let pass = Scan {
+            medium: scan.medium,
+            illuminant: scan.illuminant,
+            normalization: scan.normalization,
             // GPU live-preview path collapses CAT and XYZ→RGB into a single
             // matrix — small precision drop acceptable for preview, matches
             // the same trade-off as `hanatos2025_rgb_to_raw`.
-            xyz_to_rgb: &matrix_product(xyz_to_rgb, cat),
+            xyz_to_rgb: &matrix_product(scan.xyz_to_rgb, scan.cat),
             // Only the resident chain sets the B&W remap.
             bw_xyz_remap: None,
             // The per-stage CPU callers (glare, gamut compression, blur/unsharp)
@@ -61,56 +49,18 @@ impl ComputeBackend for WgpuBackend {
             clamp: false,
         };
         let result = self.render(density_cmy, |encoder, images| {
-            self.encode_scan(encoder, images, &scan);
+            self.encode_scan(encoder, images, &pass);
         });
-        self.ok_or_warn("scan_spectral", result).unwrap_or_else(|| {
-            CpuBackend.scan_spectral(
-                density_cmy,
-                channel_density,
-                base_density,
-                illuminant,
-                normalization,
-                cat,
-                xyz_to_rgb,
-            )
-        })
+        self.ok_or_warn("scan_spectral", result)
+            .unwrap_or_else(|| CpuBackend.scan_spectral(density_cmy, scan))
     }
 
-    fn print_spectral(
-        &self,
-        density_cmy: &ImageBuf,
-        channel_density: &[[f64; 3]],
-        base_density: &[f64],
-        illuminant: &[f64],
-        sensitivity: &[[f64; 3]],
-        normalization_factor: f64,
-        preflash: [f64; 3],
-    ) -> ImageBuf {
-        let exposure = PrintExposure {
-            film: SpectralDensity {
-                channels: channel_density,
-                base: base_density,
-            },
-            illuminant,
-            sensitivity,
-            normalization_factor,
-            preflash,
-        };
+    fn print_spectral(&self, density_cmy: &ImageBuf, exposure: &PrintExposure<'_>) -> ImageBuf {
         let result = self.render(density_cmy, |encoder, images| {
-            self.encode_print_exposure(encoder, images, &exposure);
+            self.encode_print_exposure(encoder, images, exposure);
         });
         self.ok_or_warn("print_spectral", result)
-            .unwrap_or_else(|| {
-                CpuBackend.print_spectral(
-                    density_cmy,
-                    channel_density,
-                    base_density,
-                    illuminant,
-                    sensitivity,
-                    normalization_factor,
-                    preflash,
-                )
-            })
+            .unwrap_or_else(|| CpuBackend.print_spectral(density_cmy, exposure))
     }
 
     fn hanatos2025_rgb_to_raw(

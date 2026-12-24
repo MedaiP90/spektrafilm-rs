@@ -623,14 +623,16 @@ impl Pipeline {
             let t = Instant::now();
             let printed = stages::printing::process_with_calibration(
                 &filmed,
-                &self.film,
-                &self.print,
-                &self.params,
+                &stages::printing::PrintInputs {
+                    film: &self.film,
+                    print: &self.print,
+                    params: &self.params,
+                    print_illuminant: &self.print_illuminant,
+                    exposure_factor: self.print_exposure_factor,
+                    preflash: self.preflash_raw,
+                    exposure_correction: color_ref.printing_exposure_correction,
+                },
                 backend,
-                &self.print_illuminant,
-                self.print_exposure_factor,
-                self.preflash_raw,
-                color_ref.printing_exposure_correction,
             );
             print_stage_timing(stage_timings, "printing", t);
             tracing::info!("pipeline: printing complete");
