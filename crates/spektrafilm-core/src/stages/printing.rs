@@ -161,33 +161,9 @@ pub fn expose_calibrated(
     preflash: [f64; 3],
     bw_print_correction: f64,
 ) -> ImageBuf {
-    // Python parity — `channel_density` and `base_density` are f64 in the profile JSON.
-    let channel_density: Vec<[f64; 3]> = film
-        .data
-        .channel_density
-        .iter()
-        .map(|row| {
-            [
-                row.get(0).copied().unwrap_or(0.0),
-                row.get(1).copied().unwrap_or(0.0),
-                row.get(2).copied().unwrap_or(0.0),
-            ]
-        })
-        .collect();
+    let channel_density = film.channel_density_f64();
     let base_density: Vec<f64> = film.data.base_density.clone();
-    // Python: `sensitivity = np.nan_to_num(10 ** log_sensitivity)` — f64 with NaN→0.
-    let print_sensitivity: Vec<[f64; 3]> = print
-        .log_sensitivity_f64()
-        .iter()
-        .map(|row| {
-            let mut out = [0.0f64; 3];
-            for c in 0..3 {
-                let v = 10.0f64.powf(row[c]);
-                out[c] = if v.is_nan() { 0.0 } else { v };
-            }
-            out
-        })
-        .collect();
+    let print_sensitivity = print.sensitivity_f64();
 
     // Stage 1: spectral integration → `log_raw_print` (Python parity).
     // print_spectral applies factor_midgray (exposure_factor) and the

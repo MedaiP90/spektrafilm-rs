@@ -182,19 +182,7 @@ pub fn scan(
         illuminant,
         output_color_space,
     } = *inputs;
-    // Python parity — channel_density / base_density are f64 in the JSON profile.
-    let channel_density: Vec<[f64; 3]> = profile
-        .data
-        .channel_density
-        .iter()
-        .map(|row| {
-            [
-                row.get(0).copied().unwrap_or(0.0),
-                row.get(1).copied().unwrap_or(0.0),
-                row.get(2).copied().unwrap_or(0.0),
-            ]
-        })
-        .collect();
+    let channel_density = profile.channel_density_f64();
     let base_density: Vec<f64> = profile.data.base_density.clone();
 
     let n_wl = illuminant

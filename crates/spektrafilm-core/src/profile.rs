@@ -273,17 +273,7 @@ impl Profile {
 
     /// Get density curves as [N][3] f64 array for calibration precision.
     pub fn density_curves_f64(&self) -> Vec<[f64; 3]> {
-        self.data
-            .density_curves
-            .iter()
-            .map(|row| {
-                [
-                    row.get(0).copied().unwrap_or(0.0),
-                    row.get(1).copied().unwrap_or(0.0),
-                    row.get(2).copied().unwrap_or(0.0),
-                ]
-            })
-            .collect()
+        rows_to_channels(&self.data.density_curves)
     }
 
     /// Get log_exposure as f64 slice.
@@ -313,18 +303,36 @@ impl Profile {
 
     /// Get log_sensitivity as [81][3] f64 array (precision-preserving).
     pub fn log_sensitivity_f64(&self) -> Vec<[f64; 3]> {
-        self.data
-            .log_sensitivity
+        rows_to_channels(&self.data.log_sensitivity)
+    }
+
+    /// Get the linear sensitivity `10^log_sensitivity` for each wavelength.
+    /// A result that is not a number becomes 0, as `np.nan_to_num` does.
+    pub fn sensitivity_f64(&self) -> Vec<[f64; 3]> {
+        self.log_sensitivity_f64()
             .iter()
             .map(|row| {
-                [
-                    row.get(0).copied().unwrap_or(0.0),
-                    row.get(1).copied().unwrap_or(0.0),
-                    row.get(2).copied().unwrap_or(0.0),
-                ]
+                row.map(|log_value| {
+                    let value = 10.0f64.powf(log_value);
+                    if value.is_nan() { 0.0 } else { value }
+                })
             })
             .collect()
     }
+
+    /// Get the dye density of each channel for each wavelength.
+    /// NaN stays NaN, because it means "no data at this wavelength".
+    pub fn channel_density_f64(&self) -> Vec<[f64; 3]> {
+        rows_to_channels(&self.data.channel_density)
+    }
+}
+
+/// Convert profile rows to three channels. A channel that a row does not have
+/// becomes 0.
+fn rows_to_channels(rows: &[Vec<f64>]) -> Vec<[f64; 3]> {
+    rows.iter()
+        .map(|row| std::array::from_fn(|channel| row.get(channel).copied().unwrap_or(0.0)))
+        .collect()
 }
 
 /// The way from a developed film to the final image.
@@ -758,6 +766,23 @@ mod tests {
         let model = r.data.density_curves_model.as_ref().unwrap();
         assert_eq!(model.n_channels(), 3);
         assert_eq!(model.centers[0], model.centers[1]);
+    }
+
+    /// The spectral conversions must keep the three meanings of a missing value
+    /// apart: a NaN density, a NaN sensitivity, and a channel that is not there.
+    #[test]
+    fn spectral_conversions_handle_missing_values() {
+        let Some(mut p) = data_profile("kodak_portra_400") else {
+            return;
+        };
+        p.data.log_sensitivity = vec![vec![2.0, f64::NAN, 0.0], vec![1.0]];
+        p.data.channel_density = vec![vec![0.5, f64::NAN, 0.25], vec![0.75]];
+
+        assert_eq!(p.sensitivity_f64(), [[100.0, 0.0, 1.0], [10.0, 1.0, 1.0]]);
+        let density = p.channel_density_f64();
+        assert!(density[0][1].is_nan());
+        assert_eq!([density[0][0], density[0][2]], [0.5, 0.25]);
+        assert_eq!(density[1], [0.75, 0.0, 0.0]);
     }
 
     /// Colour profiles pass through `resolve_for_render` untouched.

@@ -323,19 +323,7 @@ impl Pipeline {
         ]);
         let (c_neutral_f64, m_neutral_f64, y_neutral_f64) = (cmy_f64[0], cmy_f64[1], cmy_f64[2]);
 
-        // Film sensitivity: Python `sensitivity = np.nan_to_num(10 ** log_sensitivity)` — f64.
-        let log_sens = film.log_sensitivity_f64();
-        let sensitivity: Vec<[f64; 3]> = log_sens
-            .iter()
-            .map(|row| {
-                let mut out = [0.0f64; 3];
-                for c in 0..3 {
-                    let v = 10.0f64.powf(row[c]);
-                    out[c] = if v.is_nan() { 0.0 } else { v };
-                }
-                out
-            })
-            .collect();
+        let sensitivity = film.sensitivity_f64();
 
         let ref_illuminant = find_illuminant(&film.info.reference_illuminant)?;
         let viewing_illuminant = find_viewing_illuminant(&film, &print, &params)?;
@@ -453,19 +441,7 @@ impl Pipeline {
         let density_spectral_midgray =
             enlarger::midgray_density_spectral_from_raw(midgray_raw(1.0), &film, &params);
 
-        // Print sensitivity: Python `sensitivity = np.nan_to_num(10 ** log_sensitivity)` — f64 with NaN→0.
-        let print_log_sens = print.log_sensitivity_f64();
-        let print_sensitivity: Vec<[f64; 3]> = print_log_sens
-            .iter()
-            .map(|row| {
-                let mut out = [0.0f64; 3];
-                for c in 0..3 {
-                    let v = 10.0f64.powf(row[c]);
-                    out[c] = if v.is_nan() { 0.0 } else { v };
-                }
-                out
-            })
-            .collect();
+        let print_sensitivity = print.sensitivity_f64();
 
         // Constant enlarger preflash exposure (Python `_compute_raw_preflash`):
         // film base density lit by the preflash-filtered illuminant, integrated
@@ -802,35 +778,10 @@ impl Pipeline {
         let film_curves = self.film.density_curves_f64();
         let film_curves_norm =
             spektrafilm_model::density_curves::normalize_density_curves_f64(&film_curves);
-        let film_channel_density: Vec<[f64; 3]> = self
-            .film
-            .data
-            .channel_density
-            .iter()
-            .map(|r| {
-                [
-                    r.first().copied().unwrap_or(0.0),
-                    r.get(1).copied().unwrap_or(0.0),
-                    r.get(2).copied().unwrap_or(0.0),
-                ]
-            })
-            .collect();
+        let film_channel_density = self.film.channel_density_f64();
         let film_base_density = self.film.data.base_density.clone();
 
-        // Print sensitivity (10**log_sensitivity, NaN→0).
-        let print_sens: Vec<[f64; 3]> = self
-            .print
-            .log_sensitivity_f64()
-            .iter()
-            .map(|row| {
-                let mut o = [0.0; 3];
-                for c in 0..3 {
-                    let v = 10f64.powf(row[c]);
-                    o[c] = if v.is_nan() { 0.0 } else { v };
-                }
-                o
-            })
-            .collect();
+        let print_sens = self.print.sensitivity_f64();
         let print_log_exp = self.print.log_exposure_f64();
         // Print density curves: model-evaluated at gamma 1 whenever the
         // profile carries a fitted `density_curves_model` (identity when the
@@ -860,19 +811,7 @@ impl Pipeline {
                 self.params.print_render.density_curve_gamma as f64,
             ),
         };
-        let print_channel_density: Vec<[f64; 3]> = self
-            .print
-            .data
-            .channel_density
-            .iter()
-            .map(|r| {
-                [
-                    r.first().copied().unwrap_or(0.0),
-                    r.get(1).copied().unwrap_or(0.0),
-                    r.get(2).copied().unwrap_or(0.0),
-                ]
-            })
-            .collect();
+        let print_channel_density = self.print.channel_density_f64();
         let print_base_density = self.print.data.base_density.clone();
 
         // Scanning: viewing illuminant + normalization + combined XYZ→RGB

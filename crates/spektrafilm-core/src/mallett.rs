@@ -558,20 +558,6 @@ mod parity_tests {
             .join("data")
     }
 
-    fn sensitivity(film: &crate::profile::Profile) -> Vec<[f64; 3]> {
-        film.log_sensitivity_f64()
-            .iter()
-            .map(|row| {
-                let mut out = [0.0f64; 3];
-                for c in 0..3 {
-                    let v = 10.0f64.powf(row[c]);
-                    out[c] = if v.is_nan() { 0.0 } else { v };
-                }
-                out
-            })
-            .collect()
-    }
-
     /// A white input must stay white in linear sRGB, for each input space.
     #[test]
     fn input_white_stays_white_in_linear_srgb() {
@@ -630,7 +616,7 @@ mod parity_tests {
     fn mallett_rgb_to_raw_matches_python() {
         let dir = data_dir();
         let film = crate::profile::load_profile_by_name(&dir, "kodak_portra_400").unwrap();
-        let sens = sensitivity(&film);
+        let sens = film.sensitivity_f64();
         let illu = &spektrafilm_math::spectral::ILLUMINANT_D55_F64;
         let core = compute_core_matrix(&sens, illu);
 
