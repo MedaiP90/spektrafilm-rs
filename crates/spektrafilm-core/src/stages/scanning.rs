@@ -9,6 +9,7 @@ use spektrafilm_math::matrix::{matrix_product, matrix_vector_product};
 use spektrafilm_math::pchip3d::prepare_pchip_3d;
 use spektrafilm_math::precision::from_f64;
 use spektrafilm_math::spectral;
+use spektrafilm_math::vforce::exp10;
 
 use crate::color_reference::nanmax_per_channel;
 use crate::params::RuntimeParams;
@@ -52,7 +53,7 @@ fn scanner_lut_bounds(profile: &Profile, params: &RuntimeParams) -> ([f64; 3], [
 /// This LUTs the *same intermediate quantity* Python LUTs
 /// (`cmy_to_log_xyz`), not the post-`10^x`/post-matrix RGB output —
 /// keeps the PCHIP interpolating the smoother log10-domain surface
-/// for bit-identical parity with Python's LUT path.
+/// as Python's LUT path does.
 #[allow(clippy::too_many_arguments)]
 fn scan_spectral_via_lut(
     density_cmy: &ImageBuf,
@@ -81,11 +82,7 @@ fn scan_spectral_via_lut(
         // Post-LUT: 10^log_xyz → CAT → xyz_to_rgb, mirroring Python's
         // `_density_to_rgb` AFTER the LUT call. bw_correction and
         // glare run after this returns (RGB space).
-        let mut xyz = [
-            10.0f64.powf(log_xyz[0]),
-            10.0f64.powf(log_xyz[1]),
-            10.0f64.powf(log_xyz[2]),
-        ];
+        let mut xyz = [exp10(log_xyz[0]), exp10(log_xyz[1]), exp10(log_xyz[2])];
         // B&W/slide luminance remap on the pre-CAT scan XYZ (Python's
         // black_white_xyz_correction). Scalar scale from the Y channel;
         // no-op when color_ref has no remap.
@@ -145,7 +142,7 @@ pub fn scan(
     // TWO sequential matrix multiplies per pixel; pre-combining them
     // into one (M_rgb @ M_cat) loses ~1 ULP per output channel and
     // accumulates to ~5e-6 scan-stage drift. We keep them split for
-    // CPU bit-parity; the GPU path can collapse them for performance.
+    // parity on the CPU; the GPU path can collapse them for performance.
     //
     // Compute viewing_white at runtime (matches Python's
     // `XYZ_to_xy(integrate(illu, CMFs)/norm) → xy_to_xyZ`). The
@@ -276,7 +273,7 @@ pub fn scan(
     // (because colour-science's sRGB matrix is 4-decimal-rounded so the
     // inverse round-trip isn't exact). This nudges every RGB pixel by
     // ~1e-5 before encoding. We replicate it so the scan-stage output
-    // matches Python bit-for-bit.
+    // stays near Python.
     let zero = from_f64(0.0);
     let one = from_f64(1.0);
     if params.io.output_cctf_encoding {

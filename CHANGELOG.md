@@ -32,6 +32,10 @@ version 0.1.2, commit `9dd59b0`.
 - `diffusion::apply_halation_um` and `couplers::compute_exposure_correction` do not have the argument `backend` any more, because they did not use it.
 - `lut::bicubic_2d_f64` returns `[f64; 3]` in place of a `Vec`. The argument `channels` does not exist any more, because the table always has 3 channels.
 
+### Changes in the image
+
+- On Linux and Windows, the CPU path uses a faster function for powers of 10. The last bits of the result can change. macOS still uses Accelerate.
+
 ### Added
 
 - `RuntimeParams::ignored_non_default_names` lists the parameters that the engine ignores and whose value is not the default. The engine logs one warning with these names when it builds a pipeline. `Pipeline::with_params` does not log it.

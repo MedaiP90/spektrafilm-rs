@@ -7,7 +7,7 @@ use spektrafilm_math::spectral;
 
 use crate::ComputeBackend;
 
-use spektrafilm_math::vforce::exp10_inplace;
+use spektrafilm_math::vforce::{exp10, exp10_inplace};
 
 pub struct CpuBackend;
 
@@ -189,8 +189,10 @@ pub fn scan_spectral_cpu(
     //   rgb = colour.XYZ_to_RGB(xyz_again, ...)
     // The log/exp roundtrip introduces a small but reproducible
     // precision noise — `10**log10(x + 1e-10)` ≠ `x` after f64
-    // arithmetic. We replicate it bit-for-bit so the residual error
-    // at the final stage matches numpy.
+    // arithmetic. We keep the roundtrip, so that the result stays near
+    // numpy. The last bits can differ, because `exp10` is not libm `pow`
+    // on all systems.
+    //
     // Fuse the normalization log/exp roundtrip with the per-pixel CAT
     // multiply. xyz_flat is interleaved [X,Y,Z]; one parallel chunk
     // per pixel handles all three components, replacing two serial
@@ -201,7 +203,7 @@ pub fn scan_spectral_cpu(
         for k in 0..3 {
             let after_norm = px[k] * inv_norm;
             let log_xyz = (after_norm.max(0.0) + 1e-10).log10();
-            tmp[k] = 10.0f64.powf(log_xyz);
+            tmp[k] = exp10(log_xyz);
         }
         // Apply CAT (xyz_adapted = cat @ xyz). Python's `colour.XYZ_to_RGB`
         // calls `vecmul(M_CAT, XYZ)` and `vecmul(matrix_XYZ_to_RGB, ...)`

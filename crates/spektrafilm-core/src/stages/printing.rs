@@ -13,7 +13,7 @@ use crate::stages::cmy_lut::{apply_pchip_lut, build_lut_grid};
 
 /// Run `print_spectral` on a `steps³` grid of CMY inputs spanning
 /// `[data_min, data_max]` per channel, then PCHIP-interpolate the
-/// full image against that LUT. Bit-parity with Python's
+/// full image against that LUT. Port of Python's
 /// `_lut_service.spectral_compute_enlarger(use_lut=True)` path.
 #[allow(clippy::too_many_arguments)]
 fn print_spectral_via_lut(
@@ -136,13 +136,9 @@ pub fn expose_calibrated(
     // the outer log10. With print_exposure=1 and bw=1 the operations
     // still matter because of the floor-and-add roundtrip noise.
     //
-    // vForce path: bulk `10^x` into a chunk-local f64 buffer, then
-    // walk it once to multiply, floor and log10. The scalar
-    // `f64::powf` per element was the dominant export bottleneck
-    // (~38s of a 60s run on a 20MP image) — Accelerate's vvexp10
-    // is what numpy invokes for the same expression, so this path
-    // closes the perf gap without changing the math (vForce wraps
-    // the same IEEE 754 pow algorithm as libm).
+    // Calculate `10^x` for a chunk in an f64 buffer, then walk the buffer
+    // once to multiply, floor and log10. `exp10_inplace` is much faster
+    // than `f64::powf` for each element.
     const BLOCK: usize = 1 << 16;
     let print_exposure = params.enlarger.print_exposure as f64;
     // B&W/print scanner exposure correction — Python applies it as a second
