@@ -4,6 +4,8 @@
 /// Filter values are in Kodak CC units (100 = 1.0 density = 90% reduction).
 use spektrafilm_math::spectral::{self, N_WAVELENGTHS};
 
+use crate::Error;
+
 /// TH-KG3 illuminant SPD (tungsten-halogen + Schott KG3 heat filter)
 /// at full f64 precision. Baked from Python's
 /// `standard_illuminant('TH-KG3')`.
@@ -184,7 +186,7 @@ pub const ILLUMINANT_TH_KG3_DEFAULT_FILTERS_F64: [f64; N_WAVELENGTHS] = [
 /// # Errors
 ///
 /// Returns an error that contains `name` if the light source is unknown.
-pub(crate) fn find_enlarger_illuminant(name: &str) -> Result<&'static [f64], String> {
+pub(crate) fn find_enlarger_illuminant(name: &str) -> Result<&'static [f64], Error> {
     if name == "TH-KG3" {
         return Ok(&ILLUMINANT_TH_KG3_F64);
     }
@@ -207,7 +209,7 @@ pub fn enlarger_filtered_illuminant_f64(
     c_filter: f64,
     m_filter: f64,
     y_filter: f64,
-) -> Result<Vec<f64>, String> {
+) -> Result<Vec<f64>, Error> {
     // Fast path: use baked f64 values for default TH-KG3 configuration
     if illuminant_name == "TH-KG3"
         && (c_filter - 0.0).abs() < 0.01
@@ -265,7 +267,7 @@ pub fn compute_preflash_raw(
     y_neutral: f64,
     base_density: &[f64],
     print_sensitivity: &[[f64; 3]],
-) -> Result<[f64; 3], String> {
+) -> Result<[f64; 3], Error> {
     if enlarger.preflash_exposure <= 0.0 {
         return Ok([0.0; 3]);
     }

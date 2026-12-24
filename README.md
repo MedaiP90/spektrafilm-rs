@@ -46,6 +46,7 @@ Python reference: [andreavolpato/spektrafilm](https://github.com/andreavolpato/s
 - **Image files in the GUI.** The GUI now loads and saves images with the same code as the command line tool. Some pixels of a saved image change by one level. **Save…** can also write JPEG, and the file dialog shows all supported RAW formats. An unknown file extension is now an error. Before, the GUI saved such a file as PNG.
 - **Ignored parameters.** The engine accepts some parameters that it does not use, for example `settings.preview_mode`. It now logs one warning with their names if their value is not the default.
 - **Unknown setting names.** An unknown metering method, diffusion filter family, or gamut compression algorithm in a parameter file is now an error that shows the permitted names. Before, the engine used 0 EV or disabled the filter or the compression.
+- **Error messages.** The library functions give typed errors in place of text. The command line tool and the GUI show an error with all its causes. Before, the GUI did not show the cause when an image file could not be loaded or saved.
 - **Faster CPU render.** On Linux and Windows, the CPU path uses a faster function for powers of 10. The last bits of the result can differ from the Python reference, but the limits of the parity tests did not change.
 - **Tests.** New tests compare 20 color films with the Python reference, and the GPU with the CPU. They run on GitHub for Linux, Windows, and macOS.
 

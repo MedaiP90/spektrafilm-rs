@@ -2,8 +2,9 @@
 
 use std::borrow::Cow;
 use std::fs;
-use std::io;
 use std::path::PathBuf;
+
+use crate::Error;
 
 const PROFILES_DIR: &str = "profiles";
 const PROFILE_EXTENSION: &str = ".json";
@@ -17,7 +18,7 @@ pub trait DataSource {
     /// # Errors
     ///
     /// Returns an error that contains the path if the file is missing or not readable.
-    fn read(&self, path: &str) -> Result<Cow<'_, [u8]>, DataError>;
+    fn read(&self, path: &str) -> Result<Cow<'_, [u8]>, Error>;
 
     /// Give the stock of each profile in the source, in alphabetical order.
     ///
@@ -26,15 +27,7 @@ pub trait DataSource {
     /// # Errors
     ///
     /// Returns an error if the source cannot list its profiles.
-    fn profile_stocks(&self) -> Result<Vec<String>, DataError>;
-}
-
-/// A data file or folder that the engine cannot read.
-#[derive(Debug, thiserror::Error)]
-#[error("cannot read {path}: {source}")]
-pub struct DataError {
-    pub path: String,
-    pub source: io::Error,
+    fn profile_stocks(&self) -> Result<Vec<String>, Error>;
 }
 
 /// Reads the data files from a folder.
@@ -57,20 +50,20 @@ impl DirSource {
 }
 
 impl DataSource for DirSource {
-    fn read(&self, path: &str) -> Result<Cow<'_, [u8]>, DataError> {
+    fn read(&self, path: &str) -> Result<Cow<'_, [u8]>, Error> {
         let full_path = self.full_path(path);
         match fs::read(&full_path) {
             Ok(bytes) => Ok(Cow::Owned(bytes)),
-            Err(source) => Err(DataError {
+            Err(source) => Err(Error::ReadData {
                 path: full_path.display().to_string(),
                 source,
             }),
         }
     }
 
-    fn profile_stocks(&self) -> Result<Vec<String>, DataError> {
+    fn profile_stocks(&self) -> Result<Vec<String>, Error> {
         let profiles_dir = self.full_path(PROFILES_DIR);
-        let entries = fs::read_dir(&profiles_dir).map_err(|source| DataError {
+        let entries = fs::read_dir(&profiles_dir).map_err(|source| Error::ReadData {
             path: profiles_dir.display().to_string(),
             source,
         })?;
@@ -100,7 +93,8 @@ mod embedded {
     use std::borrow::Cow;
     use std::io;
 
-    use super::{DataError, DataSource, PROFILE_EXTENSION, PROFILES_DIR};
+    use super::{DataSource, PROFILE_EXTENSION, PROFILES_DIR};
+    use crate::Error;
 
     /// Make a table of relative paths and file contents from the `data` folder.
     macro_rules! embed_files {
@@ -164,12 +158,12 @@ mod embedded {
     pub struct EmbeddedSource;
 
     impl DataSource for EmbeddedSource {
-        fn read(&self, path: &str) -> Result<Cow<'_, [u8]>, DataError> {
+        fn read(&self, path: &str) -> Result<Cow<'_, [u8]>, Error> {
             EMBEDDED_FILES
                 .iter()
                 .find(|(embedded_path, _)| *embedded_path == path)
                 .map(|(_, bytes)| Cow::Borrowed(*bytes))
-                .ok_or_else(|| DataError {
+                .ok_or_else(|| Error::ReadData {
                     path: path.to_owned(),
                     source: io::Error::new(
                         io::ErrorKind::NotFound,
@@ -178,7 +172,7 @@ mod embedded {
                 })
         }
 
-        fn profile_stocks(&self) -> Result<Vec<String>, DataError> {
+        fn profile_stocks(&self) -> Result<Vec<String>, Error> {
             let mut stocks: Vec<String> = EMBEDDED_FILES
                 .iter()
                 .filter_map(|(path, _)| {

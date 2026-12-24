@@ -1,3 +1,4 @@
+use crate::Error;
 use crate::colorspace::{self, ColorSpace};
 use crate::image::ImageBuf;
 use crate::lut;
@@ -956,14 +957,18 @@ pub struct Illuminant {
 ///
 /// Returns an error that contains `name` if the light source is unknown. A
 /// different light source would give wrong colors with no message.
-pub fn find_illuminant(name: &str) -> Result<Illuminant, String> {
+pub fn find_illuminant(name: &str) -> Result<Illuminant, Error> {
     let (spd, spd_f64) = match name {
         "D50" => (&ILLUMINANT_D50, &ILLUMINANT_D50_F64),
         "D55" => (&ILLUMINANT_D55, &ILLUMINANT_D55_F64),
         "D65" => (&ILLUMINANT_D65, &ILLUMINANT_D65_F64),
         "T" => (&ILLUMINANT_T, &ILLUMINANT_T_F64),
         "K75P" => (&ILLUMINANT_K75P, &ILLUMINANT_K75P_F64),
-        _ => return Err(format!("unknown light source: {name:?}")),
+        _ => {
+            return Err(Error::UnknownIlluminant {
+                name: name.to_owned(),
+            });
+        }
     };
     Ok(Illuminant { spd, spd_f64 })
 }

@@ -10,6 +10,7 @@
 
 use spektrafilm_math::spectral::{self, CMF_X_F64, CMF_Y_F64, CMF_Z_F64, TcLut};
 
+use crate::Error;
 use crate::gamut_compression::reinhard_knee;
 use crate::params::{InputGamutAlgorithm, InputGamutCompressParams};
 
@@ -92,24 +93,31 @@ pub struct InputGamutCompress {
 impl InputGamutCompress {
     /// Make the compressor for `algorithm`. The knee is validated as in upstream
     /// `InputGamutCompressSpec.__post_init__`.
-    pub fn build(algorithm: InputGamutAlgorithm, knee: [f32; 3]) -> Result<Self, String> {
+    pub fn build(algorithm: InputGamutAlgorithm, knee: [f32; 3]) -> Result<Self, Error> {
         let active = match algorithm {
             InputGamutAlgorithm::Off => false,
             InputGamutAlgorithm::Xy => true,
         };
-        let [t, l, p] = knee;
-        if !(0.0..1.0).contains(&t) {
-            return Err(format!("knee threshold must be in [0, 1), got {t}"));
+        let [threshold, limit, power] = knee;
+        if !(0.0..1.0).contains(&threshold) {
+            return Err(Error::InvalidGamutKnee {
+                name: "threshold",
+                permitted: "in [0, 1)",
+                value: threshold,
+            });
         }
-        if l <= 0.0 {
-            return Err(format!("knee limit must be > 0, got {l}"));
-        }
-        if p <= 0.0 {
-            return Err(format!("knee power must be > 0, got {p}"));
+        for (name, value) in [("limit", limit), ("power", power)] {
+            if value <= 0.0 {
+                return Err(Error::InvalidGamutKnee {
+                    name,
+                    permitted: "> 0",
+                    value,
+                });
+            }
         }
         Ok(Self {
             active,
-            knee: (knee[0] as f64, knee[1] as f64, knee[2] as f64),
+            knee: (threshold as f64, limit as f64, power as f64),
             locus: if active {
                 spectral_locus_xy()
             } else {
@@ -199,7 +207,7 @@ pub(crate) fn compress_tc_lut(
     tc_lut: TcLut,
     params: &InputGamutCompressParams,
     illuminant: &[f32],
-) -> Result<TcLut, String> {
+) -> Result<TcLut, Error> {
     let input_gamut = InputGamutCompress::build(params.algorithm, params.knee)?;
     if !input_gamut.is_active() {
         return Ok(tc_lut);
@@ -277,5 +285,23 @@ mod tests {
         let lut = synthetic_lut(16);
         let out = spec.remap(&lut, [0.3127, 0.3290]);
         assert_eq!(out.data, lut.data);
+    }
+
+    #[test]
+    fn invalid_knee_gives_an_error_with_its_name_and_value() {
+        for (knee, invalid_name, invalid_value) in [
+            ([1.0, 1.0, 6.0], "threshold", 1.0),
+            ([0.0, 0.0, 6.0], "limit", 0.0),
+            ([0.0, 1.0, -2.0], "power", -2.0),
+        ] {
+            let error = InputGamutCompress::build(InputGamutAlgorithm::Xy, knee)
+                .err()
+                .expect("the knee is invalid");
+            assert!(
+                matches!(error, Error::InvalidGamutKnee { name, value, .. }
+                    if name == invalid_name && value == invalid_value),
+                "{error}"
+            );
+        }
     }
 }

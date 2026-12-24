@@ -10,7 +10,8 @@
 /// GUI matches what you export.
 pub(super) fn tag_metal_layer_srgb<H: raw_window_handle::HasWindowHandle>(
     h: &H,
-) -> Result<(), String> {
+) -> anyhow::Result<()> {
+    use anyhow::{Context, anyhow, bail};
     use core_graphics::color_space::{CGColorSpace, kCGColorSpaceSRGB};
     use foreign_types::ForeignType;
     use objc2::msg_send;
@@ -19,19 +20,19 @@ pub(super) fn tag_metal_layer_srgb<H: raw_window_handle::HasWindowHandle>(
 
     let handle = h
         .window_handle()
-        .map_err(|e| format!("no window handle: {e}"))?;
+        .map_err(|e| anyhow!("no window handle: {e}"))?;
     let RawWindowHandle::AppKit(appkit) = handle.as_raw() else {
-        return Err("not an AppKit window".into());
+        bail!("not an AppKit window");
     };
     let ns_view: *mut AnyObject = appkit.ns_view.as_ptr().cast();
     if ns_view.is_null() {
-        return Err("ns_view is null".into());
+        bail!("ns_view is null");
     }
 
     // `kCGColorSpaceSRGB` is an extern static CFStringRef, accessing it
     // is unsafe in the 2024 edition's stricter model.
     let srgb_cs = unsafe { CGColorSpace::create_with_name(kCGColorSpaceSRGB) }
-        .ok_or_else(|| "CGColorSpaceCreateWithName(sRGB) returned null".to_string())?;
+        .context("CGColorSpaceCreateWithName(sRGB) returned null")?;
     // `foreign_types::ForeignType::as_ptr` returns the opaque
     // `CGColorSpaceRef` (i.e. `*mut sys::CGColorSpace`). `setColorspace:`
     // is declared as taking a `CGColorSpaceRef`, whose ObjC type encoding
@@ -60,7 +61,7 @@ pub(super) fn tag_metal_layer_srgb<H: raw_window_handle::HasWindowHandle>(
     unsafe {
         let root_layer: *mut AnyObject = msg_send![ns_view, layer];
         if root_layer.is_null() {
-            return Err("ns_view.layer is null".into());
+            bail!("ns_view.layer is null");
         }
         // Find the CAMetalLayer. wgpu-hal 24 (the raw-window-metal
         // approach) does NOT replace the view's layer: when the root
@@ -90,7 +91,7 @@ pub(super) fn tag_metal_layer_srgb<H: raw_window_handle::HasWindowHandle>(
         if metal_layer.is_null() {
             // The metal sublayer may not exist yet on the first frame;
             // the caller retries until this succeeds.
-            return Err("no CAMetalLayer on the view or its sublayers yet".into());
+            bail!("no CAMetalLayer on the view or its sublayers yet");
         }
         // CAMetalLayer.colorspace is `retain`-strong, so ObjC takes its
         // own reference; we can let `srgb_cs` drop after the call.

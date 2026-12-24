@@ -5,7 +5,8 @@
 use serde::Deserialize;
 use std::path::Path;
 
-use crate::data_source::{DataError, DataSource, DirSource, profile_path};
+use crate::Error;
+use crate::data_source::{DataSource, DirSource, profile_path};
 
 /// The print film for negative films that name no print stock (Double-X).
 const DEFAULT_PRINT_STOCK: &str = "kodak_2302";
@@ -372,7 +373,7 @@ pub struct ListedProfile {
     /// The key that loads the profile.
     pub stock: String,
     /// The name, the type, and the print stock, or the reason why the profile does not load.
-    pub info: Result<ProfileInfo, ProfileError>,
+    pub info: Result<ProfileInfo, Error>,
 }
 
 /// List all films and papers of a data source, in the order of their stocks.
@@ -383,7 +384,7 @@ pub struct ListedProfile {
 /// # Errors
 ///
 /// Returns an error if the source cannot list its profiles.
-pub fn list_profiles(source: &dyn DataSource) -> Result<Vec<ListedProfile>, DataError> {
+pub fn list_profiles(source: &dyn DataSource) -> Result<Vec<ListedProfile>, Error> {
     let stocks = source.profile_stocks()?;
     Ok(stocks
         .into_iter()
@@ -395,18 +396,24 @@ pub fn list_profiles(source: &dyn DataSource) -> Result<Vec<ListedProfile>, Data
 }
 
 /// Load a profile from a JSON file on disk.
-pub fn load_profile(path: &Path) -> Result<Profile, ProfileError> {
+pub fn load_profile(path: &Path) -> Result<Profile, Error> {
     let path_name = path.display().to_string();
     match std::fs::read(path) {
         Ok(bytes) => parse_profile(&bytes, path_name),
-        Err(e) => Err(ProfileError::Io(path_name, e)),
+        Err(e) => Err(Error::ReadData {
+            path: path_name,
+            source: e,
+        }),
     }
 }
 
 /// Parse and check the JSON text of a profile. `path_name` is for the error message.
-fn parse_profile(json: &[u8], path_name: String) -> Result<Profile, ProfileError> {
+fn parse_profile(json: &[u8], path_name: String) -> Result<Profile, Error> {
     let mut profile: Profile =
-        serde_json::from_slice(json).map_err(|e| ProfileError::Parse(path_name, e))?;
+        serde_json::from_slice(json).map_err(|source| Error::ParseProfile {
+            path: path_name,
+            source,
+        })?;
     validate_profile(&profile)?;
     // Resolve the default base+fog column so the field is usable straight
     // after load. `resolve_for_render` re-selects it for B&W development-time
@@ -417,7 +424,7 @@ fn parse_profile(json: &[u8], path_name: String) -> Result<Profile, ProfileError
 }
 
 /// Load a profile by stock name from a data directory.
-pub fn load_profile_by_name(data_dir: &Path, stock: &str) -> Result<Profile, ProfileError> {
+pub fn load_profile_by_name(data_dir: &Path, stock: &str) -> Result<Profile, Error> {
     load_profile_from(&DirSource::new(data_dir), stock)
 }
 
@@ -426,11 +433,9 @@ pub fn load_profile_by_name(data_dir: &Path, stock: &str) -> Result<Profile, Pro
 /// # Errors
 ///
 /// Returns an error if the profile is missing, is not valid JSON, or has inconsistent data.
-pub fn load_profile_from(source: &dyn DataSource, stock: &str) -> Result<Profile, ProfileError> {
+pub fn load_profile_from(source: &dyn DataSource, stock: &str) -> Result<Profile, Error> {
     let path = profile_path(stock);
-    let bytes = source
-        .read(&path)
-        .map_err(|e| ProfileError::Io(e.path, e.source))?;
+    let bytes = source.read(&path)?;
     parse_profile(&bytes, path)
 }
 
@@ -545,56 +550,48 @@ pub fn resolve_for_render(mut profile: Profile, development_time: Option<f64>) -
     profile
 }
 
-fn validate_profile(profile: &Profile) -> Result<(), ProfileError> {
+fn validate_profile(profile: &Profile) -> Result<(), Error> {
     let data = &profile.data;
     if data.log_exposure.is_empty() {
-        return Err(ProfileError::Validation("log_exposure is empty".into()));
+        return Err(Error::InvalidProfile {
+            reason: "log_exposure is empty",
+        });
     }
     if data.density_curves.len() != data.log_exposure.len() {
-        return Err(ProfileError::Validation(
-            "density_curves length must match log_exposure length".into(),
-        ));
+        return Err(Error::InvalidProfile {
+            reason: "density_curves length must match log_exposure length",
+        });
     }
     if profile.is_bw() {
         // B&W: one sensitivity/dye channel; density-curve columns index the
         // development-time family (validated against its length when present).
         if data.log_sensitivity.iter().any(|r| r.len() != 1) {
-            return Err(ProfileError::Validation(
-                "bw profile log_sensitivity must have exactly 1 channel".into(),
-            ));
+            return Err(Error::InvalidProfile {
+                reason: "bw profile log_sensitivity must have exactly 1 channel",
+            });
         }
         if data.channel_density.iter().any(|r| r.len() != 1) {
-            return Err(ProfileError::Validation(
-                "bw profile channel_density must have exactly 1 channel".into(),
-            ));
+            return Err(Error::InvalidProfile {
+                reason: "bw profile channel_density must have exactly 1 channel",
+            });
         }
         let n_times = data.development_time.len().max(1);
         if data.density_curves.iter().any(|r| r.len() != n_times) {
-            return Err(ProfileError::Validation(
-                "bw profile density_curves columns must match development_time length".into(),
-            ));
+            return Err(Error::InvalidProfile {
+                reason: "bw profile density_curves columns must match development_time length",
+            });
         }
         if data
             .base_density_rows
             .iter()
             .any(|r| r.len() != 1 && r.len() != n_times)
         {
-            return Err(ProfileError::Validation(
-                "bw profile base_density columns must be 1 or match development_time".into(),
-            ));
+            return Err(Error::InvalidProfile {
+                reason: "bw profile base_density columns must be 1 or match development_time",
+            });
         }
     }
     Ok(())
-}
-
-#[derive(Debug, thiserror::Error)]
-pub enum ProfileError {
-    #[error("loading profile {0}: {1}")]
-    Io(String, std::io::Error),
-    #[error("parsing profile {0}: {1}")]
-    Parse(String, serde_json::Error),
-    #[error("invalid profile: {0}")]
-    Validation(String),
 }
 
 #[cfg(test)]

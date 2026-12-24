@@ -5,13 +5,15 @@ use std::io::Read;
 
 use half::f16;
 
+use crate::Error;
+
 /// Load a `.npy` file and return the shape + f32 data (converting from original dtype).
-pub fn load_npy_f32<R: Read>(mut reader: R) -> Result<(Vec<usize>, Vec<f32>), NpyError> {
+pub fn load_npy_f32<R: Read>(mut reader: R) -> Result<(Vec<usize>, Vec<f32>), Error> {
     // Magic: \x93NUMPY
     let mut magic = [0u8; 6];
     reader.read_exact(&mut magic)?;
     if &magic != b"\x93NUMPY" {
-        return Err(NpyError::BadMagic);
+        return Err(Error::NotNpy);
     }
 
     // Version
@@ -35,16 +37,14 @@ pub fn load_npy_f32<R: Read>(mut reader: R) -> Result<(Vec<usize>, Vec<f32>), Np
     let header = String::from_utf8_lossy(&header_bytes);
 
     // Parse header dict — extract descr, shape, fortran_order
-    let descr =
-        extract_field(&header, "descr").ok_or_else(|| NpyError::Parse("missing descr".into()))?;
-    let shape_str =
-        extract_field(&header, "shape").ok_or_else(|| NpyError::Parse("missing shape".into()))?;
+    let descr = extract_field(&header, "descr").ok_or_else(|| invalid_npy("missing descr"))?;
+    let shape_str = extract_field(&header, "shape").ok_or_else(|| invalid_npy("missing shape"))?;
     let fortran_order = extract_field(&header, "fortran_order")
         .map(|s| s.contains("True"))
         .unwrap_or(false);
 
     if fortran_order {
-        return Err(NpyError::Parse("Fortran order not supported".into()));
+        return Err(invalid_npy("Fortran order not supported"));
     }
 
     // Parse shape tuple
@@ -54,7 +54,7 @@ pub fn load_npy_f32<R: Read>(mut reader: R) -> Result<(Vec<usize>, Vec<f32>), Np
         .filter(|s| !s.trim().is_empty())
         .map(|s| s.trim().parse::<usize>())
         .collect::<Result<Vec<_>, _>>()
-        .map_err(|e| NpyError::Parse(format!("bad shape: {e}")))?;
+        .map_err(|e| invalid_npy(format!("bad shape: {e}")))?;
 
     let total_elements: usize = shape.iter().product();
 
@@ -90,7 +90,7 @@ pub fn load_npy_f32<R: Read>(mut reader: R) -> Result<(Vec<usize>, Vec<f32>), Np
                 })
                 .collect()
         }
-        other => return Err(NpyError::Parse(format!("unsupported dtype: {other}"))),
+        other => return Err(invalid_npy(format!("unsupported dtype: {other}"))),
     };
 
     Ok((shape, data))
@@ -122,25 +122,8 @@ fn extract_field<'a>(header: &'a str, key: &str) -> Option<String> {
     Some(rest[..end].trim().to_string())
 }
 
-#[derive(Debug)]
-pub enum NpyError {
-    Io(std::io::Error),
-    BadMagic,
-    Parse(String),
-}
-
-impl From<std::io::Error> for NpyError {
-    fn from(e: std::io::Error) -> Self {
-        NpyError::Io(e)
-    }
-}
-
-impl std::fmt::Display for NpyError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            NpyError::Io(e) => write!(f, "IO error: {e}"),
-            NpyError::BadMagic => write!(f, "not a .npy file"),
-            NpyError::Parse(s) => write!(f, "parse error: {s}"),
-        }
+fn invalid_npy(reason: impl Into<String>) -> Error {
+    Error::InvalidNpy {
+        reason: reason.into(),
     }
 }

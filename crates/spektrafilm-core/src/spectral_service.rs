@@ -6,6 +6,7 @@ use spektrafilm_math::gemm::{Transpose, dgemm};
 use spektrafilm_math::npy;
 use spektrafilm_math::spectral::{self, N_WAVELENGTHS, TcLut};
 
+use crate::Error;
 use crate::data_source::DataSource;
 
 const SPECTRA_LUT_PATH: &str = "luts/spectral_upsampling/irradiance_xy_tc.npy";
@@ -15,8 +16,8 @@ const ARCTIC2026ALPHA02_LUT_PATH: &str =
 /// Load the Hanatos2025 spectra LUT from a data source.
 ///
 /// Shape: (size, size, 81) — maps tc coordinates → 81-wavelength spectra.
-pub fn load_spectra_lut_from(source: &dyn DataSource) -> Result<SpectraLut, String> {
-    load_square_lut(source, SPECTRA_LUT_PATH, "spectra LUT")
+pub fn load_spectra_lut_from(source: &dyn DataSource) -> Result<SpectraLut, Error> {
+    load_square_lut(source, SPECTRA_LUT_PATH)
 }
 
 /// Load the arctic2026alpha02 effective-reflectance LUT from a data source.
@@ -25,28 +26,25 @@ pub fn load_spectra_lut_from(source: &dyn DataSource) -> Result<SpectraLut, Stri
 /// reflectance surface in triangular coordinates. At render time we relight it
 /// by the film reference illuminant before integrating against film
 /// sensitivity.
-pub fn load_arctic2026alpha02_lut_from(source: &dyn DataSource) -> Result<SpectraLut, String> {
-    load_square_lut(source, ARCTIC2026ALPHA02_LUT_PATH, "arctic2026alpha02 LUT")
+pub fn load_arctic2026alpha02_lut_from(source: &dyn DataSource) -> Result<SpectraLut, Error> {
+    load_square_lut(source, ARCTIC2026ALPHA02_LUT_PATH)
 }
 
-/// Load a table with the shape (N, N, 81). `label` names the table in the errors.
-fn load_square_lut(source: &dyn DataSource, path: &str, label: &str) -> Result<SpectraLut, String> {
-    let bytes = source
-        .read(path)
-        .map_err(|e| format!("opening {label}: {e}"))?;
+/// Load a table with the shape (N, N, 81).
+fn load_square_lut(source: &dyn DataSource, path: &str) -> Result<SpectraLut, Error> {
+    let bytes = source.read(path)?;
     let (shape, data) =
-        npy::load_npy_f32(bytes.as_ref()).map_err(|e| format!("loading {label}: {e}"))?;
+        npy::load_npy_f32(bytes.as_ref()).map_err(|source| Error::LoadSpectralTable {
+            path: path.to_owned(),
+            source,
+        })?;
 
-    if shape.len() != 3 || shape[2] != N_WAVELENGTHS {
-        return Err(format!(
-            "{label} shape mismatch: expected (N, N, {N_WAVELENGTHS}), got {shape:?}"
-        ));
-    }
-    if shape[0] != shape[1] {
-        return Err(format!(
-            "{label} must be square, got {}x{}",
-            shape[0], shape[1]
-        ));
+    if shape.len() != 3 || shape[2] != N_WAVELENGTHS || shape[0] != shape[1] {
+        return Err(Error::SpectralTableShape {
+            path: path.to_owned(),
+            wavelengths: N_WAVELENGTHS,
+            shape,
+        });
     }
 
     Ok(SpectraLut {
@@ -301,4 +299,55 @@ fn eval_erf4_bandpass(params: &[f64]) -> Vec<[f64; 3]> {
         window[i] = [w, w, w];
     }
     window
+}
+
+#[cfg(test)]
+mod tests {
+    use std::borrow::Cow;
+
+    use super::*;
+
+    /// Gives the same bytes for each file.
+    struct OneFile(Vec<u8>);
+
+    impl DataSource for OneFile {
+        fn read(&self, _path: &str) -> Result<Cow<'_, [u8]>, Error> {
+            Ok(Cow::Borrowed(&self.0))
+        }
+
+        fn profile_stocks(&self) -> Result<Vec<String>, Error> {
+            Ok(Vec::new())
+        }
+    }
+
+    fn load_error(bytes: &[u8]) -> Error {
+        load_spectra_lut_from(&OneFile(bytes.to_vec()))
+            .err()
+            .expect("the table is invalid")
+    }
+
+    #[test]
+    fn damaged_table_gives_an_error_with_its_path_and_source() {
+        let error = load_error(b"not numpy data");
+
+        assert!(error.to_string().contains(SPECTRA_LUT_PATH), "{error}");
+        let source = std::error::Error::source(&error).expect("the error has a source");
+        assert_eq!(source.to_string(), "not a .npy file");
+    }
+
+    #[test]
+    fn table_with_a_wrong_shape_gives_an_error_with_the_shape() {
+        let header = "{'descr': '<f8', 'fortran_order': False, 'shape': (1, 2, 81), }";
+        let mut bytes = b"\x93NUMPY\x01\x00".to_vec();
+        bytes.extend((header.len() as u16).to_le_bytes());
+        bytes.extend(header.as_bytes());
+        bytes.extend(vec![0u8; 2 * 81 * size_of::<f64>()]);
+
+        let error = load_error(&bytes);
+
+        assert!(
+            matches!(&error, Error::SpectralTableShape { shape, .. } if shape == &[1, 2, 81]),
+            "{error}"
+        );
+    }
 }

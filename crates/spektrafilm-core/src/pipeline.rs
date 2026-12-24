@@ -42,6 +42,7 @@ fn dump_if_env(var: &str, image: &ImageBuf) {
     }
 }
 
+use crate::Error;
 use crate::color_reference::{ColorReference, ColorReferenceInputs};
 use crate::data_source::{DataSource, DirSource};
 use crate::enlarger;
@@ -125,8 +126,9 @@ fn find_viewing_illuminant(
     film: &Profile,
     print: &Profile,
     params: &RuntimeParams,
-) -> Result<Illuminant, String> {
-    find_illuminant(&scanned_profile(film, print, params).info.viewing_illuminant)
+) -> Result<Illuminant, Error> {
+    let name = &scanned_profile(film, print, params).info.viewing_illuminant;
+    Ok(find_illuminant(name)?)
 }
 
 /// Set the neutral filters of the enlarger from the database, and return them.
@@ -172,7 +174,7 @@ impl Upsampler {
         film: &Profile,
         params: &RuntimeParams,
         source: &dyn DataSource,
-    ) -> Result<Self, String> {
+    ) -> Result<Self, Error> {
         let reference_illuminant = find_illuminant(&film.info.reference_illuminant)?;
         match params.settings.rgb_to_raw_method {
             RgbToRawMethod::Hanatos2025 => Ok(Self {
@@ -237,7 +239,7 @@ fn load_hanatos_tc_lut(
     params: &RuntimeParams,
     reference_illuminant: Illuminant,
     source: &dyn DataSource,
-) -> Result<TcLut, String> {
+) -> Result<TcLut, Error> {
     let spectra_lut = spectral_service::load_spectra_lut_from(source)?;
     let sensitivity = film.sensitivity_f64();
     let window_params = &film.data.hanatos2025_adaptation_window_params;
@@ -269,7 +271,7 @@ fn load_arctic_tc_lut(
     reference_illuminant: Illuminant,
     front_illuminant: Illuminant,
     source: &dyn DataSource,
-) -> Result<TcLut, String> {
+) -> Result<TcLut, Error> {
     let reflectance_lut = spectral_service::load_arctic2026alpha02_lut_from(source)?;
     let tc_lut = spectral_service::compute_reflectance_tc_lut(
         &reflectance_lut,
@@ -296,7 +298,7 @@ impl EnlargerLight {
         neutral_cmy: [f64; 3],
         film_base_density: &[f64],
         print_sensitivity: &[[f64; 3]],
-    ) -> Result<Self, String> {
+    ) -> Result<Self, Error> {
         let [c_neutral, m_neutral, y_neutral] = neutral_cmy;
         let print_illuminant = enlarger::enlarger_filtered_illuminant_f64(
             &params.illuminant,
@@ -420,7 +422,7 @@ impl Pipeline {
     ///
     /// Returns an error if the name of a light source or of a color space
     /// is unknown.
-    pub fn with_params(mut self, params: RuntimeParams) -> Result<Self, String> {
+    pub fn with_params(mut self, params: RuntimeParams) -> Result<Self, Error> {
         enlarger::find_enlarger_illuminant(&params.enlarger.illuminant)?;
         self.viewing_illuminant = find_viewing_illuminant(&self.film, &self.print, &params)?;
         self.input_color_space = find_color_space(&params.io.input_color_space)?;
@@ -448,7 +450,7 @@ impl Pipeline {
         print: Profile,
         params: RuntimeParams,
         data_dir: &Path,
-    ) -> Result<Self, String> {
+    ) -> Result<Self, Error> {
         Self::new_with_source(film, print, params, &DirSource::new(data_dir))
     }
 
@@ -462,7 +464,7 @@ impl Pipeline {
         print: Profile,
         mut params: RuntimeParams,
         source: &dyn DataSource,
-    ) -> Result<Self, String> {
+    ) -> Result<Self, Error> {
         params.warn_about_ignored();
         // B&W profiles: collapse the development-time family to the selected
         // time and broadcast the single channel onto the 3-channel engine
@@ -720,6 +722,7 @@ impl Pipeline {
 mod tests {
     use super::*;
     use crate::profile::load_profile_by_name;
+    use spektrafilm_math::Error as MathError;
 
     type CouplerGammas = ([f64; 3], [f64; 2], [f64; 2], [f64; 2]);
 
@@ -808,25 +811,37 @@ mod tests {
         (load("kodak_portra_400"), load("kodak_portra_endura"))
     }
 
-    /// Check that the constructor rejects the input and gives the unknown name.
-    fn assert_constructor_rejects(film: Profile, print: Profile, params: RuntimeParams) {
+    fn build_error(film: Profile, print: Profile, params: RuntimeParams) -> Error {
         let result = Pipeline::new_with_spectral(film, print, params, &data_dir());
-        let error = result.err().expect("the name is unknown");
-        assert!(error.contains(UNKNOWN_NAME), "{error}");
+        result.err().expect("the name is unknown")
+    }
+
+    fn assert_unknown_light_source(error: Error) {
+        assert!(
+            matches!(&error, Error::Math(MathError::UnknownIlluminant { name }) if name == UNKNOWN_NAME),
+            "{error}"
+        );
+    }
+
+    fn assert_unknown_color_space(error: Error) {
+        assert!(
+            matches!(&error, Error::Math(MathError::UnknownColorSpace { name }) if name == UNKNOWN_NAME),
+            "{error}"
+        );
     }
 
     #[test]
     fn constructor_rejects_unknown_film_light_source() {
         let (mut film, print) = portra_and_endura();
         film.info.reference_illuminant = UNKNOWN_NAME.into();
-        assert_constructor_rejects(film, print, RuntimeParams::default());
+        assert_unknown_light_source(build_error(film, print, RuntimeParams::default()));
     }
 
     #[test]
     fn constructor_rejects_unknown_viewing_light_source() {
         let (film, mut print) = portra_and_endura();
         print.info.viewing_illuminant = UNKNOWN_NAME.into();
-        assert_constructor_rejects(film, print, RuntimeParams::default());
+        assert_unknown_light_source(build_error(film, print, RuntimeParams::default()));
     }
 
     #[test]
@@ -834,7 +849,7 @@ mod tests {
         let (film, print) = portra_and_endura();
         let mut params = RuntimeParams::default();
         params.enlarger.illuminant = UNKNOWN_NAME.into();
-        assert_constructor_rejects(film, print, params);
+        assert_unknown_light_source(build_error(film, print, params));
     }
 
     #[test]
@@ -842,7 +857,7 @@ mod tests {
         let (film, print) = portra_and_endura();
         let mut params = RuntimeParams::default();
         params.io.input_color_space = UNKNOWN_NAME.into();
-        assert_constructor_rejects(film, print, params);
+        assert_unknown_color_space(build_error(film, print, params));
     }
 
     #[test]
@@ -855,7 +870,7 @@ mod tests {
 
         let error = pipeline.with_params(params).err().unwrap();
 
-        assert!(error.contains(UNKNOWN_NAME), "{error}");
+        assert_unknown_color_space(error);
     }
 
     #[test]
@@ -863,7 +878,7 @@ mod tests {
         let (film, print) = portra_and_endura();
         let mut params = RuntimeParams::default();
         params.io.output_color_space = UNKNOWN_NAME.into();
-        assert_constructor_rejects(film, print, params);
+        assert_unknown_color_space(build_error(film, print, params));
     }
 
     #[test]
@@ -876,7 +891,7 @@ mod tests {
 
         let error = pipeline.with_params(params).err().unwrap();
 
-        assert!(error.contains(UNKNOWN_NAME), "{error}");
+        assert_unknown_color_space(error);
     }
 
     #[test]
@@ -889,7 +904,7 @@ mod tests {
 
         let error = pipeline.with_params(params).err().unwrap();
 
-        assert!(error.contains(UNKNOWN_NAME), "{error}");
+        assert_unknown_light_source(error);
     }
 
     #[test]
@@ -904,7 +919,7 @@ mod tests {
 
         let error = pipeline.with_params(params).err().unwrap();
 
-        assert!(error.contains(UNKNOWN_NAME), "{error}");
+        assert_unknown_light_source(error);
     }
 
     /// Render a mid-gray pixel on the default path of the film, as 8-bit levels.

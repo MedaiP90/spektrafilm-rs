@@ -16,6 +16,30 @@ version 0.1.2, commit `9dd59b0`.
   let ev = measure_autoexposure_ev(&image, &metering_matrix(color_space), AutoExposureMethod::CenterWeighted);
   ```
 
+- The functions that gave a `String` as the error now give an enum: `spektrafilm_core::Error` or `spektrafilm_math::Error`. For example, `Pipeline::new_with_source`, `Pipeline::new_with_spectral`, `Pipeline::with_params`, `find_color_space`, and `find_illuminant`. The enums are `#[non_exhaustive]`, so a `match` needs a `_` arm.
+
+  ```rust
+  #[derive(Debug, thiserror::Error)]
+  pub enum PrintError {
+      #[error("film simulation failed")]
+      Engine(#[from] spektrafilm_core::Error),
+  }
+
+  let pipeline = Pipeline::new_with_source(film, print, params, &EmbeddedSource)?;
+  ```
+
+- `spektrafilm_core::Error` replaces `ProfileError` and `DataError`. `spektrafilm_math::Error` replaces `NpyError`. A custom `DataSource` must return `Error::ReadData`:
+
+  | Before | Now |
+  |---|---|
+  | `DataError { path, source }`, `ProfileError::Io(path, source)` | `Error::ReadData { path, source }` |
+  | `ProfileError::Parse(path, source)` | `Error::ParseProfile { path, source }` |
+  | `ProfileError::Validation(reason)` | `Error::InvalidProfile { reason }` |
+  | `NpyError::Io(source)` | `Error::ReadNpy { source }` |
+  | `NpyError::BadMagic` | `Error::NotNpy` |
+  | `NpyError::Parse(reason)` | `Error::InvalidNpy { reason }` |
+
+- The text of an error does not contain the text of its source any more. Thus `load_profile_from(...)` with `error.to_string()` gives the path of the file, but not the reason. To show the full reason, follow `std::error::Error::source`, or use `format!("{:#}", anyhow::Error::from(error))`.
 - These fields of `RuntimeParams` are enums in place of strings. The enums are in `spektrafilm_core::params`. Each enum has the constant `ALL` for menus, and `to_string` gives the name in the parameter files.
 
   | Field | Enum |

@@ -325,7 +325,7 @@ impl App {
 
     fn load_image_from_path(&mut self, path: &Path) {
         let t = Instant::now();
-        match spektrafilm_image_io::load_image(path) {
+        match spektrafilm_image_io::load_image(path).map_err(anyhow::Error::from) {
             Ok(img) => {
                 // PNG (post sRGB-decode) and RAW (`load_raw` drops the
                 // sRGB gamma step) both deliver linear sRGB. Tell the

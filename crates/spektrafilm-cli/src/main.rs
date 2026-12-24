@@ -1,7 +1,7 @@
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
-use anyhow::{Context, Result, anyhow};
+use anyhow::{Context, Result};
 use clap::{Args, Parser, Subcommand};
 use spektrafilm_core::data_source::DirSource;
 use spektrafilm_core::params::RuntimeParams;
@@ -224,7 +224,7 @@ fn run_process(inputs: ProcessInputs, args: &ProcessArgs) -> Result<ImageBuf> {
     } = inputs;
     let t = Instant::now();
     let pipeline = Pipeline::new_with_spectral(film, print, params, &args.data_dir)
-        .map_err(|e| anyhow!("cannot build the pipeline: {e}"))?;
+        .context("cannot build the pipeline")?;
     if args.iters <= 1 {
         let result = pipeline.process(image, backend.as_ref());
         eprintln!("Pipeline: {} ms", t.elapsed().as_millis());
@@ -306,7 +306,7 @@ fn cmd_export_lut(
 
     let backend = spektrafilm_gpu::select_backend();
     let pipeline = Pipeline::new_with_spectral(film, print, lut_params(), data_dir)
-        .map_err(|e| anyhow!("cannot build the pipeline: {e}"))?;
+        .context("cannot build the pipeline")?;
 
     eprintln!("Generating {size}x{size}x{size} CUBE LUT...");
     let rendered = pipeline.process(lut_grid_image(size), backend.as_ref());

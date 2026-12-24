@@ -5,6 +5,7 @@ use std::sync::{Arc, mpsc};
 use std::thread::JoinHandle;
 use std::time::Instant;
 
+use anyhow::{Context, Result};
 use eframe::egui;
 use rayon::prelude::*;
 use spektrafilm_core::params::RuntimeParams;
@@ -20,7 +21,7 @@ use crate::preview::{PreviewTextureData, make_preview_texture_data, make_texture
 /// ImageBuf clone and, when it finishes, sends back the output buffer
 /// plus the two timings the status bar shows.
 pub(super) struct RenderJob {
-    rx: mpsc::Receiver<Result<RenderResult, String>>,
+    rx: mpsc::Receiver<Result<RenderResult>>,
     handle: Option<JoinHandle<()>>,
 }
 
@@ -41,7 +42,7 @@ impl App {
         film_name: &str,
         print_name: &str,
         params: &RuntimeParams,
-    ) -> Result<(Pipeline, f32), String> {
+    ) -> Result<(Pipeline, f32)> {
         let t = Instant::now();
         let key = preview_pipeline_cache_key(film_name, print_name, params);
         if self.pipeline_cache_key.as_deref() == Some(key.as_str())
@@ -54,16 +55,16 @@ impl App {
         }
 
         let film = profile::load_profile_by_name(&self.data_dir, film_name)
-            .map_err(|e| format!("film profile '{film_name}': {e}"))?;
+            .with_context(|| format!("film profile '{film_name}'"))?;
         let effective_print_name = if params.io.scan_film {
             film_name
         } else {
             print_name
         };
         let print = profile::load_profile_by_name(&self.data_dir, effective_print_name)
-            .map_err(|e| format!("print profile '{effective_print_name}': {e}"))?;
+            .with_context(|| format!("print profile '{effective_print_name}'"))?;
         let pipeline = Pipeline::new_with_spectral(film, print, params.clone(), &self.data_dir)
-            .map_err(|e| format!("pipeline build: {e}"))?;
+            .context("pipeline build")?;
         self.pipeline_cache_key = Some(key);
         self.pipeline_cache = Some(pipeline.clone());
         Ok((pipeline, t.elapsed().as_secs_f32() * 1000.0))
@@ -90,9 +91,9 @@ impl App {
         let (pipeline_template, pipeline_build_ms) =
             match self.preview_pipeline(&film_name, &print_name, &params) {
                 Ok(p) => p,
-                Err(msg) => {
-                    eprintln!("[spektrafilm] render error: {msg}");
-                    self.status = format!("Render error: {msg}");
+                Err(error) => {
+                    eprintln!("[spektrafilm] render error: {error:#}");
+                    self.status = format!("Render error: {error:#}");
                     return;
                 }
             };
@@ -146,7 +147,7 @@ impl App {
                         worker_total_ms,
                     })
                 }))
-                .unwrap_or_else(|panic| Err(panic_message(&panic)));
+                .unwrap_or_else(|panic| Err(anyhow::Error::msg(panic_message(&panic))));
                 let _ = tx.send(result);
                 ctx_for_worker.request_repaint();
             })
@@ -194,9 +195,9 @@ impl App {
                 );
                 self.output_image = Some(r.output);
             }
-            Err(msg) => {
-                eprintln!("[spektrafilm] render error: {msg}");
-                self.status = format!("Render error: {msg}");
+            Err(error) => {
+                eprintln!("[spektrafilm] render error: {error:#}");
+                self.status = format!("Render error: {error:#}");
             }
         }
         if self.pending_dirty {

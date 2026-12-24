@@ -18,6 +18,7 @@
 //! Properties preserved by construction: per-layer amplitudes, D(0), and
 //! D_max = sum A_i; identity at all defaults reproduces the fitted model.
 
+use crate::Error;
 use crate::params::PrintCurvesMorphParams;
 use crate::profile::DensityCurvesModel;
 
@@ -304,26 +305,26 @@ pub fn morph_density_curves(
     model: &DensityCurvesModel,
     p: &PrintCurvesMorphParams,
     positive: bool,
-) -> Result<Vec<[f64; 3]>, String> {
+) -> Result<Vec<[f64; 3]>, Error> {
     // The port implements only the Gaussian-CDF model: upstream 0.3.4 calls
     // it "cdfs", upstream dev renames it "norm_cdfs" (identical formula —
     // dev's `_GAUSS_MODEL_TYPES = ('norm_cdfs',)`); the B&W profiles carry
     // the new name. The skewed "sept_norm_cdfs" variant would evaluate
     // wrongly as Gaussian — refuse rather than emit silently-wrong densities.
     if model.model_type != "cdfs" && model.model_type != "norm_cdfs" {
-        return Err(format!(
-            "unsupported density_curves_model type {:?} (expected \"cdfs\"/\"norm_cdfs\")",
-            model.model_type
-        ));
+        return Err(Error::UnsupportedDensityCurvesModel {
+            model_type: model.model_type.clone(),
+        });
     }
     if model.n_layers() == 0 {
-        return Err("s023 morph requires a fitted density_curves_model".into());
+        return Err(Error::InvalidDensityCurvesModel {
+            reason: "the fitted model has no layers".into(),
+        });
     }
     if model.n_channels() != 3 {
-        return Err(format!(
-            "s023 morph expects 3 channels, got {}",
-            model.n_channels()
-        ));
+        return Err(Error::InvalidDensityCurvesModel {
+            reason: format!("expected 3 channels, got {}", model.n_channels()),
+        });
     }
     let n_layers = model.n_layers();
     for (name, rows) in [
@@ -332,7 +333,9 @@ pub fn morph_density_curves(
         ("sigmas", &model.sigmas),
     ] {
         if rows.len() != 3 || rows.iter().any(|r| r.len() != n_layers) {
-            return Err(format!("density_curves_model.{name} must be 3×{n_layers}"));
+            return Err(Error::InvalidDensityCurvesModel {
+                reason: format!("{name} must be 3×{n_layers}"),
+            });
         }
     }
     // Upstream `apply_print_curves_morph` short-circuits when inactive: the
@@ -357,7 +360,7 @@ pub fn morph_density_curves(
         return Ok(out);
     }
 
-    for (name, v) in [
+    for (name, value) in [
         ("gamma_factor", p.gamma_factor),
         ("gamma_factor_fast", p.gamma_factor_fast),
         ("gamma_factor_slow", p.gamma_factor_slow),
@@ -365,15 +368,20 @@ pub fn morph_density_curves(
         ("gamma_factor_green", p.gamma_factor_green),
         ("gamma_factor_blue", p.gamma_factor_blue),
     ] {
-        if v <= 0.0 {
-            return Err(format!("{name} must be strictly positive (got {v})"));
+        if value <= 0.0 {
+            return Err(Error::InvalidPrintCurvesMorph {
+                name,
+                permitted: "strictly positive",
+                value,
+            });
         }
     }
     if !(0.0..=1.0).contains(&p.developer_exhaustion) {
-        return Err(format!(
-            "developer_exhaustion must be in [0, 1] (got {})",
-            p.developer_exhaustion
-        ));
+        return Err(Error::InvalidPrintCurvesMorph {
+            name: "developer_exhaustion",
+            permitted: "in [0, 1]",
+            value: p.developer_exhaustion,
+        });
     }
 
     let mut out = vec![[0.0f64; 3]; log_exposure.len()];
@@ -535,6 +543,9 @@ mod parity_tests {
             ..Default::default()
         };
         let err = morph_density_curves(&[0.0, 1.0], &model, &p, false).unwrap_err();
-        assert!(err.contains("unsupported"), "{err}");
+        assert!(
+            matches!(&err, Error::UnsupportedDensityCurvesModel { model_type } if model_type == "sept_norm_cdfs"),
+            "{err}"
+        );
     }
 }

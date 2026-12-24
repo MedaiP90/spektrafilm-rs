@@ -3,8 +3,10 @@
 
 use std::env;
 use std::fs;
+use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 
+use spektrafilm_core::Error;
 use spektrafilm_core::data_source::{DataSource, DirSource, EmbeddedSource};
 use spektrafilm_core::neutral_filters::NeutralFilters;
 use spektrafilm_core::params::{RgbToRawMethod, RuntimeParams};
@@ -22,7 +24,7 @@ fn dir_source() -> DirSource {
     DirSource::new(Path::new(env!("CARGO_MANIFEST_DIR")).join("../../data"))
 }
 
-fn pipeline(source: &dyn DataSource, params: RuntimeParams) -> Result<Pipeline, String> {
+fn pipeline(source: &dyn DataSource, params: RuntimeParams) -> Result<Pipeline, Error> {
     let film = load_profile_from(source, FILM).unwrap();
     let print = load_profile_from(source, PRINT).unwrap();
     Pipeline::new_with_source(film, print, params, source)
@@ -97,8 +99,12 @@ fn arctic_upsampling_gives_a_clear_error_with_embedded_data() {
     let error = pipeline(&EmbeddedSource, params).err().unwrap();
 
     assert!(
-        error.contains("arctic2026alpha02/reflectance_xy_tc.npy")
-            && error.contains("embedded data does not contain"),
+        matches!(
+            &error,
+            Error::ReadData { path, source }
+                if path.ends_with("arctic2026alpha02/reflectance_xy_tc.npy")
+                    && source.kind() == ErrorKind::NotFound
+        ),
         "{error}"
     );
 }

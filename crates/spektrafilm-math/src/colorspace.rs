@@ -2,6 +2,7 @@
 ///
 /// All matrices are row-major: output[i] = dot(matrix[i], input).
 /// Source: IEC 61966-2-1 (sRGB), ICC profiles, CIE standards.
+use crate::Error;
 use crate::matrix::{matrix_product, matrix_vector_product};
 
 /// sRGB → CIE XYZ (D65), assuming linear input.
@@ -265,7 +266,7 @@ pub enum ColorSpace {
 ///
 /// Returns an error that contains `name` if the color space is unknown. A
 /// different color space would give wrong colors with no message.
-pub fn find_color_space(name: &str) -> Result<ColorSpace, String> {
+pub fn find_color_space(name: &str) -> Result<ColorSpace, Error> {
     match name {
         "sRGB" => Ok(ColorSpace::Srgb),
         "Display P3" => Ok(ColorSpace::DisplayP3),
@@ -273,7 +274,9 @@ pub fn find_color_space(name: &str) -> Result<ColorSpace, String> {
         "ProPhoto RGB" => Ok(ColorSpace::ProPhotoRgb),
         "Rec. 2020" | "Rec2020" | "ITU-R BT.2020" => Ok(ColorSpace::Rec2020),
         "ACES2065-1" => Ok(ColorSpace::Aces2065_1),
-        _ => Err(format!("unknown color space: {name:?}")),
+        _ => Err(Error::UnknownColorSpace {
+            name: name.to_owned(),
+        }),
     }
 }
 
@@ -338,7 +341,10 @@ mod tests {
     #[test]
     fn unknown_color_space_gives_an_error_with_the_name() {
         let error = find_color_space("candle").unwrap_err();
-        assert!(error.contains("candle"), "{error}");
+        assert!(
+            matches!(&error, Error::UnknownColorSpace { name } if name == "candle"),
+            "{error}"
+        );
     }
 
     #[test]

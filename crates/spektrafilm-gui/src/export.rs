@@ -7,7 +7,7 @@ use std::sync::{Arc, mpsc};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, bail};
 use eframe::egui;
 use spektrafilm_core::params::RuntimeParams;
 
@@ -15,15 +15,21 @@ use crate::App;
 
 /// One in-flight f64 export. The worker thread owns the child
 /// process and polls `cancel` in its wait loop. On completion the
-/// worker sends `Ok(elapsed_seconds, output_filename)` or `Err(msg)`;
-/// `Err("cancelled")` is also produced when the cancel flag is set.
+/// worker sends `Ok((outcome, elapsed_seconds, output_filename))` or the error.
 /// The join handle is held so we can `join()` after consuming the
 /// message and on `on_exit` to drain the worker before the process dies.
 pub(super) struct ExportJob {
-    rx: mpsc::Receiver<Result<(f32, String), String>>,
+    rx: mpsc::Receiver<Result<(ExportOutcome, f32, String)>>,
     pub(super) handle: Option<JoinHandle<()>>,
     pub(super) cancel: Arc<AtomicBool>,
     started_at: Instant,
+}
+
+/// How an export without an error ended.
+#[derive(Debug, PartialEq)]
+enum ExportOutcome {
+    Finished,
+    Cancelled,
 }
 
 /// The files, profiles, and parameters of one f64 export.
@@ -61,7 +67,7 @@ impl App {
             return;
         };
         let t = Instant::now();
-        match spektrafilm_image_io::save_image(&out, &path) {
+        match spektrafilm_image_io::save_image(&out, &path).map_err(anyhow::Error::from) {
             Ok(()) => {
                 self.status = format!(
                     "Saved {} in {:.0} ms",
@@ -95,7 +101,7 @@ impl App {
         let cli_path = match locate_f64_cli() {
             Ok(p) => p,
             Err(e) => {
-                self.status = format!("Export: {e}");
+                self.status = format!("Export: {e:#}");
                 return;
             }
         };
@@ -145,10 +151,7 @@ impl App {
                     .and_then(|s| s.to_str())
                     .unwrap_or("(file)")
                     .to_string();
-                let msg = match res {
-                    Ok(()) => Ok((started_at.elapsed().as_secs_f32(), name)),
-                    Err(e) => Err(format!("{e:#}")),
-                };
+                let msg = res.map(|outcome| (outcome, started_at.elapsed().as_secs_f32(), name));
                 let _ = tx.send(msg);
                 ctx_for_worker.request_repaint();
             })
@@ -207,9 +210,11 @@ impl App {
         }
         self.export_job = None;
         self.status = match msg {
-            Ok((secs, name)) => format!("Exported (f64 CPU) {name} in {secs:.1} s"),
-            Err(e) if e.contains("cancelled") => "Export cancelled.".into(),
-            Err(e) => format!("Export error: {e}"),
+            Ok((ExportOutcome::Cancelled, ..)) => "Export cancelled.".into(),
+            Ok((ExportOutcome::Finished, secs, name)) => {
+                format!("Exported (f64 CPU) {name} in {secs:.1} s")
+            }
+            Err(e) => format!("Export error: {e:#}"),
         };
     }
 }
@@ -248,15 +253,13 @@ fn pick_output_path(mut file_name: String) -> Option<PathBuf> {
 ///
 /// Returns a path that exists and is executable, or an explanatory
 /// error pointing to the build command.
-fn locate_f64_cli() -> Result<PathBuf, String> {
+fn locate_f64_cli() -> Result<PathBuf> {
     if let Ok(p) = std::env::var("SPEKTRAFILM_F64_CLI") {
         let path = PathBuf::from(&p);
         if path.is_file() {
             return Ok(path);
         }
-        return Err(format!(
-            "SPEKTRAFILM_F64_CLI points at {p} but no such file"
-        ));
+        bail!("SPEKTRAFILM_F64_CLI points at {p} but no such file");
     }
     if let Ok(exe) = std::env::current_exe()
         && let Some(dir) = exe.parent()
@@ -286,11 +289,12 @@ fn locate_f64_cli() -> Result<PathBuf, String> {
             }
         }
     }
-    Err("no f64 CLI found. Build it with \
+    bail!(
+        "no f64 CLI found. Build it with \
          `cargo build --release --features precision-f64 -p spektrafilm-cli`, \
          rename `target/release/spektrafilm` to `spektrafilm-f64`, \
          and either put it on PATH or set $SPEKTRAFILM_F64_CLI."
-        .into())
+    )
 }
 
 fn f64_cli_names() -> &'static [&'static str] {
@@ -329,10 +333,10 @@ impl Drop for TempPath {
 /// `RuntimeParams` to a temp JSON file, invokes
 /// `spektrafilm-f64 process …`, polls for completion while watching
 /// `cancel`, and surfaces the CLI's stderr verbatim on failure. If
-/// `cancel` is set the child is SIGKILLed and `Err("cancelled")` is
+/// `cancel` is set the child is SIGKILLed and `ExportOutcome::Cancelled` is
 /// returned — this prevents the orphan-process / system-freeze bug
 /// where closing the GUI mid-export left the CPU pipeline running.
-fn run_f64_export(request: &ExportRequest, cancel: &AtomicBool) -> Result<()> {
+fn run_f64_export(request: &ExportRequest, cancel: &AtomicBool) -> Result<ExportOutcome> {
     let nanos = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_nanos())
@@ -384,7 +388,7 @@ fn run_f64_export(request: &ExportRequest, cancel: &AtomicBool) -> Result<()> {
         if cancel.load(Ordering::SeqCst) {
             let _ = child.kill();
             let _ = child.wait();
-            anyhow::bail!("cancelled");
+            return Ok(ExportOutcome::Cancelled);
         }
         std::thread::sleep(Duration::from_millis(100));
     };
@@ -402,7 +406,7 @@ fn run_f64_export(request: &ExportRequest, cancel: &AtomicBool) -> Result<()> {
             .code()
             .map(|c| c.to_string())
             .unwrap_or_else(|| "(signal)".into());
-        anyhow::bail!(
+        bail!(
             "f64 CLI exited {code} — {}",
             if trimmed.is_empty() {
                 "(no stderr)"
@@ -411,5 +415,42 @@ fn run_f64_export(request: &ExportRequest, cancel: &AtomicBool) -> Result<()> {
             }
         );
     }
-    Ok(())
+    Ok(ExportOutcome::Finished)
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use std::fs;
+    use std::os::unix::fs::PermissionsExt;
+
+    use super::*;
+
+    /// Run an export with a shell script in place of the f64 CLI.
+    fn export_with(script: &str, cancel: bool) -> Result<ExportOutcome> {
+        let cli = TempPath(
+            std::env::temp_dir().join(format!("spektrafilm-export-test-{}.sh", std::process::id())),
+        );
+        fs::write(&cli.0, format!("#!/bin/sh\n{script}\n")).unwrap();
+        fs::set_permissions(&cli.0, fs::Permissions::from_mode(0o755)).unwrap();
+        let request = ExportRequest {
+            cli_path: cli.0.clone(),
+            input: "in.png".into(),
+            output: "out.png".into(),
+            film: "film".into(),
+            paper: "paper".into(),
+            params: RuntimeParams::default(),
+            data_dir: "data".into(),
+        };
+        run_f64_export(&request, &AtomicBool::new(cancel))
+    }
+
+    /// The text of a failure must not make it look like a cancelled export.
+    #[test]
+    fn only_the_cancel_flag_gives_a_cancelled_export() {
+        let cancelled = export_with("exec sleep 30", true).unwrap();
+        assert_eq!(cancelled, ExportOutcome::Cancelled);
+
+        let error = export_with("echo 'job cancelled' >&2; exit 1", false).unwrap_err();
+        assert!(error.to_string().contains("job cancelled"), "{error}");
+    }
 }

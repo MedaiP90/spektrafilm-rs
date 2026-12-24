@@ -16,6 +16,7 @@ half = "2.7"
 libm.workspace = true
 rand_mt = "5"
 rustfft.workspace = true
+thiserror.workspace = true
 
 [target.'cfg(target_os = "macos")'.dependencies]
 # Native BLAS for CPU spectral integration — matches numpy's
