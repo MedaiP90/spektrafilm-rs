@@ -10,6 +10,12 @@ version 0.1.2, commit `9dd59b0`.
 
 - `HalationGpuParams`: `scatter_core_px`, `scatter_tail_px`, and `halation_first_sigma_px` now have one value for each channel. The fields `halation_amount` and `halation_strength_avg` do not exist any more, because no backend used them.
 
+### Added
+
+- `WgpuBackend::from_device` uses the wgpu device of the application. Its documentation lists the necessary limits.
+- `WgpuBackend::error_reporter` returns a `GpuErrorReporter`. The application calls it from its own GPU error handlers, so that the backend can continue on the CPU after a failure.
+- `GpuError::LimitTooLow` gives the limit name, the necessary value, and the present value.
+
 ### Fixed
 
 - Halation on the wgpu backend now agrees with the CPU. Before, it used one Gaussian for the scatter tail (the CPU uses a sum of three), the mean blur width of the three channels, and a different filter for large blurs.

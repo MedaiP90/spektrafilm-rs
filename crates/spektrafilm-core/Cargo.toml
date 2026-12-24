@@ -29,4 +29,6 @@ libm.workspace = true
 image.workspace = true
 
 [dev-dependencies]
+pollster = "0.4"
 tracing-subscriber.workspace = true
+wgpu.workspace = true

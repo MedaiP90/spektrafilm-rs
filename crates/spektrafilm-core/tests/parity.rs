@@ -50,6 +50,7 @@ const REQUIRE_GPU_VARIABLE: &str = "SPEKTRAFILM_REQUIRE_GPU";
 const CPU_MAX_LIMIT: f64 = 0.05;
 const GPU_MEAN_LIMIT: f64 = 0.2;
 const GPU_MAX_LIMIT: f64 = 4.0;
+const SAME_GPU_MAX_LIMIT: f64 = 0.01;
 
 /// Difference between two images, in levels of 255.
 struct Difference {
@@ -256,4 +257,38 @@ fn gpu_matches_cpu_with_coupler_diffusion() {
         params.camera.film_format_mm = BLUR_TEST_FILM_FORMAT_MM;
         params.film_render.dir_couplers.diffusion_size_um = default_size_um;
     });
+}
+
+/// The default limits of wgpu are lower than the limits that `WgpuBackend::new` requests.
+#[test]
+fn application_device_gives_the_same_image() {
+    let Some(own_device) = WgpuBackend::new() else {
+        writeln!(io::stderr(), "SKIPPED: no GPU is available").unwrap();
+        return;
+    };
+    let instance = wgpu::Instance::default();
+    let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+        power_preference: wgpu::PowerPreference::HighPerformance,
+        ..Default::default()
+    }))
+    .unwrap();
+    let (device, queue) = pollster::block_on(adapter.request_device(&Default::default())).unwrap();
+    let application_device = WgpuBackend::from_device(device, queue).unwrap();
+    let input = enlarge(&read_image("input.f32"), BLUR_TEST_SCALE);
+
+    for film in GPU_FILMS {
+        // The default effects and the highlight boost add shaders to the chain.
+        let pipeline = adjusted_pipeline(film, "sRGB", |params| {
+            let defaults = RuntimeParams::default();
+            params.film_render = defaults.film_render;
+            params.film_render.halation.boost_ev = 1.0;
+            params.print_render = defaults.print_render;
+            params.scanner = defaults.scanner;
+        });
+        let expected = pipeline.process_resident_borrowed(&input, &own_device).unwrap();
+        let output = pipeline.process_resident_borrowed(&input, &application_device).unwrap();
+
+        let Difference { max, .. } = Difference::between(&output, &expected);
+        assert!(max <= SAME_GPU_MAX_LIMIT, "{film}: maximum difference {max:.4} levels");
+    }
 }
