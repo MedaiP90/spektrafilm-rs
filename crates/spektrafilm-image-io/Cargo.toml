@@ -1,0 +1,13 @@
+[package]
+name = "spektrafilm-image-io"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+spektrafilm-math.workspace = true
+image.workspace = true
+rayon.workspace = true
+rawler = "0.7"
+thiserror.workspace = true

@@ -28,12 +28,10 @@ precision-f64 = [
 [dependencies]
 spektrafilm-core.workspace = true
 spektrafilm-gpu.workspace = true
+spektrafilm-image-io.workspace = true
 spektrafilm-math.workspace = true
 clap.workspace = true
 serde_json.workspace = true
-image.workspace = true
 anyhow.workspace = true
 tracing-subscriber.workspace = true
-rayon.workspace = true
-rawler = "0.7"
 tiff = "0.10"

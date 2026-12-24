@@ -3542,12 +3542,10 @@ version = "0.1.2-inverso.1"
 dependencies = [
  "anyhow",
  "clap",
- "image",
- "rawler",
- "rayon",
  "serde_json",
  "spektrafilm-core",
  "spektrafilm-gpu",
+ "spektrafilm-image-io",
  "spektrafilm-math",
  "tiff 0.10.3",
  "tracing-subscriber",
@@ -3599,15 +3597,26 @@ dependencies = [
  "image",
  "objc2 0.5.2",
  "raw-window-handle",
- "rawler",
  "rayon",
  "rfd",
  "serde_json",
  "spektrafilm-core",
  "spektrafilm-gpu",
+ "spektrafilm-image-io",
  "spektrafilm-math",
  "tracing",
  "tracing-subscriber",
+]
+
+[[package]]
+name = "spektrafilm-image-io"
+version = "0.1.2-inverso.1"
+dependencies = [
+ "image",
+ "rawler",
+ "rayon",
+ "spektrafilm-math",
+ "thiserror 2.0.18",
 ]
 
 [[package]]

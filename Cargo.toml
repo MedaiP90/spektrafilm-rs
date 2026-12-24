@@ -5,6 +5,7 @@ members = [
     "crates/spektrafilm-gpu",
     "crates/spektrafilm-math",
     "crates/spektrafilm-model",
+    "crates/spektrafilm-image-io",
     "crates/spektrafilm-cli",
     "crates/spektrafilm-gui",
 ]
@@ -18,6 +19,7 @@ rust-version = "1.88"
 [workspace.dependencies]
 spektrafilm-core = { path = "crates/spektrafilm-core" }
 spektrafilm-gpu = { path = "crates/spektrafilm-gpu" }
+spektrafilm-image-io = { path = "crates/spektrafilm-image-io" }
 spektrafilm-math = { path = "crates/spektrafilm-math" }
 spektrafilm-model = { path = "crates/spektrafilm-model" }
 

@@ -43,6 +43,7 @@ Python reference: [andreavolpato/spektrafilm](https://github.com/andreavolpato/s
 - **Data in the binary.** The new Cargo feature `embedded-data` of `spektrafilm-core` puts the profiles, the neutral filter database, and the default spectral table in the binary (about 12.5 MB). Use `EmbeddedSource` with `Pipeline::new_with_source`. The `arctic2026alpha02` method still needs the data folder. The profiles have the license CC BY-SA 4.0, so your application must show this license and the credit to Andrea Volpato.
 - **Profile list and output path.** `list_profiles` lists all films and papers. `ProfileInfo::output_path` tells if a film needs a print, and on which stock, or a direct scan.
 - **Library functions.** Some public functions of the lower-level modules have new parameters, now return a `Result`, or do not exist any more. The changelog lists them.
+- **Image files in the GUI.** The GUI now loads and saves images with the same code as the command line tool. Some pixels of a saved image change by one level. **Save…** can also write JPEG, and the file dialog shows all supported RAW formats. An unknown file extension is now an error. Before, the GUI saved such a file as PNG.
 - **Tests.** New tests compare 20 color films with the Python reference, and the GPU with the CPU. They run on GitHub for Linux, Windows, and macOS.
 
 ### Use as a library
@@ -185,6 +186,7 @@ crates/
   spektrafilm-core/    pipeline orchestration, profiles, stage definitions
   spektrafilm-gpu/     ComputeBackend trait + CPU (rayon, plus Accelerate on macOS) and wgpu backends
   spektrafilm-shaders/ WGSL / Metal / CUDA compute shaders
+  spektrafilm-image-io/ RAW decoding, image load and save for the CLI and the GUI
   spektrafilm-cli/     `spektrafilm` (process, list-profiles, gen-lut) + `decode_raw_gui`
   spektrafilm-gui/     egui/eframe preview (wgpu renderer, Metal-backed on macOS)
 data/

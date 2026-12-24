@@ -1,7 +1,7 @@
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
-use anyhow::{Context, Result, anyhow, bail};
+use anyhow::{Context, Result, anyhow};
 use clap::{Parser, Subcommand};
 use spektrafilm_core::data_source::DirSource;
 use spektrafilm_core::params::RuntimeParams;
@@ -192,46 +192,7 @@ fn cmd_process(
     params.io.scan_film = scan_film;
 
     // Auto-detect input color space from file extension
-    let ext = input
-        .extension()
-        .and_then(|e| e.to_str())
-        .unwrap_or("")
-        .to_lowercase();
-    if ext == "png"
-        || matches!(
-            ext.as_str(),
-            "dng"
-                | "cr2"
-                | "cr3"
-                | "nef"
-                | "nrw"
-                | "arw"
-                | "srf"
-                | "sr2"
-                | "raf"
-                | "orf"
-                | "rw2"
-                | "pef"
-                | "srw"
-                | "x3f"
-                | "iiq"
-                | "3fr"
-                | "crw"
-                | "rwl"
-                | "mrw"
-                | "mef"
-                | "kdc"
-                | "ari"
-                | "bay"
-                | "dcr"
-                | "drf"
-                | "erf"
-                | "fff"
-                | "k25"
-                | "mos"
-                | "ptx"
-        )
-    {
+    if spektrafilm_image_io::loads_as_linear_srgb(input) {
         // PNG and RAW both deliver linear sRGB after our loader's
         // sRGB-decode (PNG) or disabled-basecurve+gamma (RAW) step.
         // Tell the pipeline so it doesn't decode gamma a second time.
@@ -241,7 +202,7 @@ fn cmd_process(
 
     // Load image
     let t = Instant::now();
-    let image = load_image(input)?;
+    let image = spektrafilm_image_io::load_image(input)?;
     eprintln!(
         "Image loaded: {}x{} ({} MP), {} ms",
         image.width,
@@ -283,7 +244,7 @@ fn cmd_process(
 
     // Save output
     let t = Instant::now();
-    save_image(&result, output)?;
+    spektrafilm_image_io::save_image(&result, output)?;
     eprintln!(
         "Saved: {} ({}x{}), {} ms",
         output.display(),
@@ -363,7 +324,6 @@ fn cmd_export_lut(
     Ok(())
 }
 
-/// Load an image from TIFF or PNG into an ImageBuf (f32, linear, [0-1]).
 /// Parameters for a LUT. A LUT maps each color alone, so all effects that are
 /// random or that mix adjacent pixels are off.
 fn lut_params() -> RuntimeParams {
@@ -392,216 +352,6 @@ fn lut_grid_image(size: u32) -> ImageBuf {
         }
     }
     ImageBuf::from_data(size, size * size, data)
-}
-
-fn load_image(path: &Path) -> Result<ImageBuf> {
-    let ext = path
-        .extension()
-        .and_then(|e| e.to_str())
-        .unwrap_or("")
-        .to_lowercase();
-
-    match ext.as_str() {
-        "tif" | "tiff" => load_tiff(path),
-        "png" => load_png(path),
-        // Camera RAW formats — same set as the GUI's loader.
-        "dng" | "cr2" | "cr3" | "nef" | "nrw" | "arw" | "srf" | "sr2" | "raf" | "orf" | "rw2"
-        | "pef" | "srw" | "x3f" | "iiq" | "3fr" | "crw" | "rwl" | "mrw" | "mef" | "kdc" | "ari"
-        | "bay" | "dcr" | "drf" | "erf" | "fff" | "k25" | "mos" | "ptx" => load_raw(path),
-        _ => bail!("unsupported image format: .{ext} (supported: tiff, png, raw)"),
-    }
-}
-
-/// Decode a camera RAW file via `rawler` — same code path the GUI uses
-/// (`crates/spektrafilm-gui/src/main.rs::load_raw`). The two must share a
-/// decoder: a different demosaic algorithm or camera matrix gives the f64
-/// CPU export a visible color cast, compared with the GUI preview.
-fn load_raw(path: &Path) -> Result<ImageBuf> {
-    use rawler::{
-        decode_file,
-        imgop::develop::{ProcessingStep, RawDevelop},
-    };
-    let raw = decode_file(path).map_err(|e| anyhow::anyhow!("RAW decode failed: {e:?}"))?;
-    let mut dev = RawDevelop::default();
-    // Drop the sRGB gamma step — we want linear sRGB primaries; the
-    // spektrafilm pipeline applies its own sRGB OETF at the very end.
-    dev.steps.retain(|s| !matches!(s, ProcessingStep::SRgb));
-    let intermediate = dev
-        .develop_intermediate(&raw)
-        .map_err(|e| anyhow::anyhow!("RAW develop failed: {e:?}"))?;
-    rawler_intermediate_to_image_buf(intermediate)
-}
-
-fn rawler_intermediate_to_image_buf(
-    intermediate: rawler::imgop::develop::Intermediate,
-) -> Result<ImageBuf> {
-    use rawler::imgop::develop::Intermediate;
-    use rayon::prelude::*;
-
-    let floor = |v: f32| spektrafilm_math::precision::from_f32(v.max(0.0));
-    match intermediate {
-        Intermediate::Monochrome(pixels) => {
-            let scalars: Vec<spektrafilm_math::precision::Scalar> = pixels
-                .data
-                .par_iter()
-                .flat_map_iter(|&v| {
-                    let v = floor(v);
-                    [v, v, v]
-                })
-                .collect();
-            Ok(ImageBuf::from_data(
-                pixels.width as u32,
-                pixels.height as u32,
-                scalars,
-            ))
-        }
-        Intermediate::ThreeColor(pixels) => {
-            let scalars: Vec<spektrafilm_math::precision::Scalar> = pixels
-                .data
-                .par_iter()
-                .flat_map_iter(|px| [floor(px[0]), floor(px[1]), floor(px[2])])
-                .collect();
-            Ok(ImageBuf::from_data(
-                pixels.width as u32,
-                pixels.height as u32,
-                scalars,
-            ))
-        }
-        Intermediate::FourColor(pixels) => {
-            let scalars: Vec<spektrafilm_math::precision::Scalar> = pixels
-                .data
-                .par_iter()
-                .flat_map_iter(|px| [floor(px[0]), floor(px[1]), floor(px[2])])
-                .collect();
-            Ok(ImageBuf::from_data(
-                pixels.width as u32,
-                pixels.height as u32,
-                scalars,
-            ))
-        }
-    }
-}
-
-/// Decode an image with the decoder's memory limits disabled. The
-/// `image` crate caps allocation at 512 MiB by default, which rejects
-/// large float TIFFs (a 60 MP 32-bit RGB frame alone is ~720 MiB). We
-/// trust local files, so lift the cap.
-fn decode_no_limits(path: &Path) -> Result<image::DynamicImage> {
-    let mut reader = image::ImageReader::open(path)
-        .with_context(|| format!("opening image: {}", path.display()))?
-        .with_guessed_format()
-        .with_context(|| format!("detecting image format: {}", path.display()))?;
-    reader.no_limits();
-    reader
-        .decode()
-        .with_context(|| format!("decoding image: {}", path.display()))
-}
-
-fn load_tiff(path: &Path) -> Result<ImageBuf> {
-    let img = decode_no_limits(path)?;
-    let rgb = img.to_rgb32f();
-    let (w, h) = (rgb.width(), rgb.height());
-    let data: Vec<f32> = rgb.into_raw();
-    let scalars: Vec<spektrafilm_math::precision::Scalar> = data
-        .into_iter()
-        .map(spektrafilm_math::precision::from_f32)
-        .collect();
-    Ok(ImageBuf::from_data(w, h, scalars))
-}
-
-fn load_png(path: &Path) -> Result<ImageBuf> {
-    let img = decode_no_limits(path)?;
-    let rgb = img.to_rgb32f();
-    let (w, h) = (rgb.width(), rgb.height());
-    let data: Vec<f32> = rgb.into_raw();
-    // PNG is sRGB gamma-encoded — promote to Scalar then decode to linear
-    let scalars: Vec<spektrafilm_math::precision::Scalar> = data
-        .into_iter()
-        .map(|v| spektrafilm_math::precision::srgb_decode(spektrafilm_math::precision::from_f32(v)))
-        .collect();
-    Ok(ImageBuf::from_data(w, h, scalars))
-}
-
-/// Save an ImageBuf to TIFF (16-bit) or PNG (8-bit).
-fn save_image(img: &ImageBuf, path: &Path) -> Result<()> {
-    let ext = path
-        .extension()
-        .and_then(|e| e.to_str())
-        .unwrap_or("")
-        .to_lowercase();
-
-    match ext.as_str() {
-        "tif" | "tiff" => save_tiff(img, path),
-        "png" => save_png(img, path),
-        "jpg" | "jpeg" => save_jpeg(img, path),
-        _ => bail!("unsupported output format: .{ext} (supported: tiff, png, jpg)"),
-    }
-}
-
-fn save_tiff(img: &ImageBuf, path: &Path) -> Result<()> {
-    // Convert to 16-bit
-    let data_u16: Vec<u16> = img
-        .data
-        .iter()
-        .map(|&v| ((v.clamp(0.0, 1.0) * 65535.0).round_ties_even()) as u16)
-        .collect();
-
-    let buf: image::ImageBuffer<image::Rgb<u16>, Vec<u16>> =
-        image::ImageBuffer::from_raw(img.width, img.height, data_u16)
-            .context("creating image buffer")?;
-
-    buf.save(path)
-        .with_context(|| format!("saving TIFF: {}", path.display()))?;
-    Ok(())
-}
-
-fn save_jpeg(img: &ImageBuf, path: &Path) -> Result<()> {
-    // Same 8-bit quantize as PNG; round_ties_even keeps the pre-encode
-    // pixel values numpy-identical. Quality 95 — defending the f64
-    // export path against silent quality loss; `image`'s default of 75
-    // would defeat the point of running the pipeline at f64.
-    use image::ImageEncoder;
-    let data_u8: Vec<u8> = img
-        .data
-        .iter()
-        .map(|&v| ((v.clamp(0.0, 1.0) * 255.0).round_ties_even()) as u8)
-        .collect();
-    let mut file = std::io::BufWriter::new(
-        std::fs::File::create(path)
-            .with_context(|| format!("creating JPEG: {}", path.display()))?,
-    );
-    image::codecs::jpeg::JpegEncoder::new_with_quality(&mut file, 95)
-        .write_image(
-            &data_u8,
-            img.width,
-            img.height,
-            image::ExtendedColorType::Rgb8,
-        )
-        .with_context(|| format!("saving JPEG: {}", path.display()))?;
-    Ok(())
-}
-
-fn save_png(img: &ImageBuf, path: &Path) -> Result<()> {
-    // Python: `np.round(x * 255).astype(np.uint8)`. Numpy uses
-    // round-half-to-even (banker's rounding), *not* round-half-up.
-    // `f64::round()` in Rust is round-half-away-from-zero so it
-    // disagrees with numpy at exact x.5 inputs — a rare but real
-    // diff that prevented the bare-chain output from being
-    // bit-identical with Python. `round_ties_even` (stable since
-    // Rust 1.77) matches numpy literally.
-    let data_u8: Vec<u8> = img
-        .data
-        .iter()
-        .map(|&v| ((v.clamp(0.0, 1.0) * 255.0).round_ties_even()) as u8)
-        .collect();
-
-    let buf: image::ImageBuffer<image::Rgb<u8>, Vec<u8>> =
-        image::ImageBuffer::from_raw(img.width, img.height, data_u8)
-            .context("creating image buffer")?;
-
-    buf.save(path)
-        .with_context(|| format!("saving PNG: {}", path.display()))?;
-    Ok(())
 }
 
 #[cfg(test)]
