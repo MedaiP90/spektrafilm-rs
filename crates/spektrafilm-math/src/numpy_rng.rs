@@ -18,7 +18,6 @@
 //!   * `rk_binomial_inversion`— inverse CDF (n·p ≤ 30)
 //!   * `rk_binomial_btpe`     — Kachitvichyanukul-Schmeiser BTPE (n·p > 30)
 
-use rand::RngCore as _;
 use rand_mt::Mt;
 
 /// Numpy's `rk_double`: build a 53-bit double from two MT19937 outputs.
@@ -46,14 +45,6 @@ impl GaussRng {
     pub fn new(seed: u32) -> Self {
         Self {
             rng: Mt::new(seed),
-            has_gauss: false,
-            gauss: 0.0,
-        }
-    }
-
-    pub fn from_mt(rng: Mt) -> Self {
-        Self {
-            rng,
             has_gauss: false,
             gauss: 0.0,
         }

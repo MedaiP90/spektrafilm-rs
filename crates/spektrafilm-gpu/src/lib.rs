@@ -12,9 +12,6 @@ use spektrafilm_math::image::ImageBuf;
 /// Default implementations fall back to CPU. GPU backends override the
 /// spectral methods for massive speedups.
 pub trait ComputeBackend: Send + Sync {
-    fn colorspace_convert(&self, img: &ImageBuf, matrix: &[[f32; 3]; 3]) -> ImageBuf;
-    fn cctf_encode_srgb(&self, img: &ImageBuf) -> ImageBuf;
-    fn cctf_decode_srgb(&self, img: &ImageBuf) -> ImageBuf;
     fn gaussian_blur(&self, img: &ImageBuf, sigma: f32) -> ImageBuf;
 
     /// Blur `img` with each of `sigmas`, returning one image per sigma.
@@ -25,8 +22,6 @@ pub trait ComputeBackend: Send + Sync {
     fn gaussian_blur_multi(&self, img: &ImageBuf, sigmas: &[f32]) -> Vec<ImageBuf> {
         sigmas.iter().map(|&s| self.gaussian_blur(img, s)).collect()
     }
-    fn table_lookup(&self, img: &ImageBuf, table_x: &[f32], table_y: &[[f32; 3]]) -> ImageBuf;
-    fn lut3d_interp(&self, img: &ImageBuf, lut: &Lut3D) -> ImageBuf;
 
     /// Spectral scanning: density CMY → RGB via spectral integration.
     /// GPU backends override this with a compute shader.
@@ -389,11 +384,6 @@ pub struct HalationGpuParams {
     pub halation_n_bounces: u32,
     pub halation_bounce_decay: f32,
     pub halation_renormalize: bool,
-}
-
-pub struct Lut3D {
-    pub size: u32,
-    pub data: Vec<f32>,
 }
 
 /// Select the best available backend at runtime.

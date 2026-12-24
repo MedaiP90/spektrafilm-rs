@@ -489,7 +489,6 @@ fn interp(x: f64, xp: &[f64], fp: &[f64]) -> f64 {
 
 #[cfg(test)]
 mod parity_tests {
-    use super::*;
     use crate::pipeline::Pipeline;
     use std::path::{Path, PathBuf};
 
@@ -521,14 +520,7 @@ mod parity_tests {
         params.film_render.grain.active = false;
 
         let pipeline = Pipeline::new_with_spectral(film, print, params, &dir).unwrap();
-        let cref = ColorReference::compute(&ColorReferenceInputs {
-            film: pipeline.film(),
-            print: pipeline.print(),
-            params: pipeline.params(),
-            print_illuminant: pipeline.print_illuminant_slice(),
-            print_exposure_factor: pipeline.print_exposure_factor(),
-            viewing_illuminant: &spectral::ILLUMINANT_D50_F64,
-        });
+        let cref = pipeline.color_reference();
 
         assert!(cref.has_remap(), "print path must build a luminance remap");
         let (m, q) = cref.xyz_remap.unwrap();

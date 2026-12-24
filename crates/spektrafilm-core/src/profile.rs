@@ -258,9 +258,6 @@ impl Profile {
     pub fn is_positive(&self) -> bool {
         self.info.film_type == "positive"
     }
-    pub fn is_film(&self) -> bool {
-        self.info.support == "film"
-    }
     pub fn is_paper(&self) -> bool {
         self.info.support == "paper"
     }
@@ -272,9 +269,6 @@ impl Profile {
     }
     pub fn is_filming(&self) -> bool {
         self.info.stage == "filming"
-    }
-    pub fn is_printing(&self) -> bool {
-        self.info.stage == "printing"
     }
 
     /// Get density curves as [N][3] f64 array for calibration precision.
@@ -315,21 +309,6 @@ impl Profile {
     /// Get log_exposure as f32 slice.
     pub fn log_exposure_f32(&self) -> Vec<f32> {
         self.data.log_exposure.iter().map(|&v| v as f32).collect()
-    }
-
-    /// Get log_sensitivity as [81][3] f32 array.
-    pub fn log_sensitivity_f32(&self) -> Vec<[f32; 3]> {
-        self.data
-            .log_sensitivity
-            .iter()
-            .map(|row| {
-                [
-                    row.get(0).copied().unwrap_or(0.0) as f32,
-                    row.get(1).copied().unwrap_or(0.0) as f32,
-                    row.get(2).copied().unwrap_or(0.0) as f32,
-                ]
-            })
-            .collect()
     }
 
     /// Get log_sensitivity as [81][3] f64 array (precision-preserving).

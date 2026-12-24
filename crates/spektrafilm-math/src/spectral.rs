@@ -1029,16 +1029,6 @@ pub fn tc_to_xy(tx: f64, ty: f64) -> (f64, f64) {
     (x_out, y_out)
 }
 
-/// XYZ → CIE xy chromaticity.
-#[inline]
-pub fn xyz_to_xy(xyz: [f32; 3]) -> (f32, f32) {
-    let sum = xyz[0] + xyz[1] + xyz[2];
-    if sum <= 0.0 {
-        return (0.3127, 0.3290);
-    }
-    (xyz[0] / sum, xyz[1] / sum)
-}
-
 /// Pre-computed illuminant XYZ white points (Y=1) matching Python exactly.
 /// Computed from: sum(illuminant * CMF) / sum(illuminant * CMF_Y) in f64 in Python.
 const D50_ILLUMINANT_XYZ: [f32; 3] = [0.964220, 1.0, 0.825210]; // from colour-science
@@ -1140,7 +1130,7 @@ pub fn xyz_to_xy_f64(xyz: [f64; 3]) -> (f64, f64) {
     (xyz[0] / sum, xyz[1] / sum)
 }
 
-/// Build the combined `RGB → adapted-XYZ` matrix used by `rgb_to_tc_b`.
+/// Build the combined `RGB → adapted-XYZ` matrix of the GPU front pass.
 ///
 /// `M = CAT02_adapt(src_white, dst_white) @ rgb_to_xyz`
 ///
@@ -1172,112 +1162,6 @@ pub fn build_rgb_to_adapted_xyz(
     out
 }
 
-/// RGB → tc coordinates + brightness, with full CAT02 chromatic adaptation.
-///
-/// Exact port of Python `_rgb_to_tc_b`:
-///   1. RGB → XYZ using colorspace matrix
-///   2. CAT02 adaptation from colorspace white to reference illuminant white
-///   3. XYZ → xy → tc, b = sum(XYZ)
-pub fn rgb_to_tc_b(
-    rgb: [crate::precision::Scalar; 3],
-    color_space: ColorSpace,
-    ref_illuminant: &[f32],
-    cat16: bool,
-) -> ((f64, f64), f64) {
-    let rgb_to_xyz = color_space.rgb_to_xyz();
-    let src_white = color_space.white_xyz();
-    let dst_white = illuminant_xyz_f64(ref_illuminant);
-
-    // Step 1: RGB → XYZ (in colorspace's native white) — f64 throughout
-    let rgb64 = [rgb[0] as f64, rgb[1] as f64, rgb[2] as f64];
-    let xyz_native = [
-        rgb_to_xyz[0][0] * rgb64[0] + rgb_to_xyz[0][1] * rgb64[1] + rgb_to_xyz[0][2] * rgb64[2],
-        rgb_to_xyz[1][0] * rgb64[0] + rgb_to_xyz[1][1] * rgb64[1] + rgb_to_xyz[1][2] * rgb64[2],
-        rgb_to_xyz[2][0] * rgb64[0] + rgb_to_xyz[2][1] * rgb64[1] + rgb_to_xyz[2][2] * rgb64[2],
-    ];
-
-    // Step 2: chromatic adaptation (CAT02, or CAT16 when enabled) — f64.
-    let adapt = if cat16 {
-        colorspace::chromatic_adaptation_matrix_cat16_f64(src_white, dst_white)
-    } else {
-        colorspace::chromatic_adaptation_matrix_f64(src_white, dst_white)
-    };
-    let xyz = [
-        adapt[0][0] * xyz_native[0] + adapt[0][1] * xyz_native[1] + adapt[0][2] * xyz_native[2],
-        adapt[1][0] * xyz_native[0] + adapt[1][1] * xyz_native[1] + adapt[1][2] * xyz_native[2],
-        adapt[2][0] * xyz_native[0] + adapt[2][1] * xyz_native[1] + adapt[2][2] * xyz_native[2],
-    ];
-
-    // Step 3: XYZ → xy → tc, b — fully f64 (Python parity).
-    let b = xyz[0] + xyz[1] + xyz[2];
-    if b <= 1e-10 {
-        return ((0.5, 0.5), 0.0);
-    }
-    // No xy clip (upstream 0.3.4 removed it): the input gamut compression
-    // baked into the tc_lut handles OOG chromaticities; `xy_to_tc` clamps
-    // each tc component to [0, 1] so the LUT lookup stays in-bounds.
-    let x_chrom = xyz[0] / b;
-    let y_chrom = xyz[1] / b;
-    let tc = xy_to_tc(x_chrom, y_chrom);
-    (tc, b)
-}
-
-/// Matrix-based Hanatos2025 RGB → raw — avoids per-pixel string lookups for the matrix.
-///
-/// `rgb_to_adapted_xyz` must equal `build_rgb_to_adapted_xyz(color_space, ref_illuminant)`.
-/// This is what the wgpu shader needs as a uniform (one-time CPU work, pure per-pixel GPU).
-pub fn hanatos2025_rgb_to_raw_with_matrix(
-    image: &ImageBuf,
-    tc_lut: &TcLut,
-    rgb_to_adapted_xyz: &[[f64; 3]; 3],
-) -> ImageBuf {
-    use rayon::prelude::*;
-    let size = tc_lut.size;
-    let channels = tc_lut.channels;
-    assert_eq!(channels, 3);
-
-    let mut output = ImageBuf::new(image.width, image.height);
-    output
-        .data
-        .par_chunks_exact_mut(3)
-        .zip(image.data.par_chunks_exact(3))
-        .for_each(|(out, px)| {
-            let r = px[0] as f64;
-            let g = px[1] as f64;
-            let b_in = px[2] as f64;
-            // RGB → adapted XYZ
-            let xyz0 = rgb_to_adapted_xyz[0][0] * r
-                + rgb_to_adapted_xyz[0][1] * g
-                + rgb_to_adapted_xyz[0][2] * b_in;
-            let xyz1 = rgb_to_adapted_xyz[1][0] * r
-                + rgb_to_adapted_xyz[1][1] * g
-                + rgb_to_adapted_xyz[1][2] * b_in;
-            let xyz2 = rgb_to_adapted_xyz[2][0] * r
-                + rgb_to_adapted_xyz[2][1] * g
-                + rgb_to_adapted_xyz[2][2] * b_in;
-            let b = xyz0 + xyz1 + xyz2;
-            if b <= 1e-10 {
-                out[0] = crate::precision::from_f64(0.0);
-                out[1] = crate::precision::from_f64(0.0);
-                out[2] = crate::precision::from_f64(0.0);
-                return;
-            }
-            // No xy clip (upstream 0.3.4) — `xy_to_tc` clamps the tc output.
-            let xc = xyz0 / b;
-            let yc = xyz1 / b;
-            let tc = xy_to_tc(xc, yc);
-
-            // Python: `lut[tc[0]_idx, tc[1]_idx]` — first axis = tc.0.
-            let lut_x = tc.0 * (size - 1) as f64;
-            let lut_y = tc.1 * (size - 1) as f64;
-            let interp = lut::bicubic_2d_f64(&tc_lut.data, size, size, channels, lut_x, lut_y);
-            out[0] = crate::precision::from_f64(interp[0] * b);
-            out[1] = crate::precision::from_f64(interp[1] * b);
-            out[2] = crate::precision::from_f64(interp[2] * b);
-        });
-    output
-}
-
 /// Apply a 2D TC LUT to an image using bicubic interpolation.
 ///
 /// Full Hanatos2025 path with CAT02 adaptation:
@@ -1302,7 +1186,7 @@ pub fn hanatos2025_rgb_to_raw(
 
 /// Apply the Hanatos2025 TC LUT with precomputed colour matrices.
 ///
-/// This keeps the CPU parity order of `rgb_to_tc_b`: RGB→XYZ first, then
+/// This keeps the order of Python `_rgb_to_tc_b`: RGB→XYZ first, then
 /// chromatic adaptation as a second 3×3 multiply. The matrices are simply
 /// prepared once per image instead of rebuilt for every pixel.
 pub fn hanatos2025_rgb_to_raw_prepared(
@@ -1379,13 +1263,6 @@ mod tests {
     }
 
     #[test]
-    fn test_xyz_to_xy_white() {
-        let (x, y) = xyz_to_xy([0.95047, 1.0, 1.08883]);
-        assert!((x - 0.3127).abs() < 0.001);
-        assert!((y - 0.3290).abs() < 0.001);
-    }
-
-    #[test]
     fn test_cmf_y_peak() {
         let max_idx = CMF_Y
             .iter()
@@ -1408,29 +1285,5 @@ mod tests {
         let (x, y) = illuminant_to_xy(&ILLUMINANT_D65);
         assert!((x - 0.3127).abs() < 0.01, "D65 x={x}");
         assert!((y - 0.3290).abs() < 0.01, "D65 y={y}");
-    }
-
-    #[test]
-    fn test_rgb_to_tc_b_neutral_gray() {
-        use crate::precision::from_f64;
-        // 18% gray in sRGB with D55 ref should produce balanced tc near center
-        let gray = [from_f64(0.184), from_f64(0.184), from_f64(0.184)];
-        let (tc, b) = rgb_to_tc_b(gray, ColorSpace::Srgb, &ILLUMINANT_D55, false);
-        assert!(b > 0.0, "brightness should be positive: {b}");
-        // tc should be near the D55 chromaticity mapped to tc space
-        let d55_xy = illuminant_to_xy(&ILLUMINANT_D55);
-        let d55_tc = xy_to_tc(d55_xy.0, d55_xy.1);
-        assert!(
-            (tc.0 - d55_tc.0).abs() < 0.05,
-            "tc.0 ({}) far from D55 tc ({}))",
-            tc.0,
-            d55_tc.0
-        );
-        assert!(
-            (tc.1 - d55_tc.1).abs() < 0.05,
-            "tc.1 ({}) far from D55 tc ({})",
-            tc.1,
-            d55_tc.1
-        );
     }
 }

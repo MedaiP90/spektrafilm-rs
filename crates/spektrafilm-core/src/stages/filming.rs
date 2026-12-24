@@ -4,10 +4,10 @@
 /// 2D LUT lookup (spectra × sensitivity) → per-channel film raw exposure.
 use rayon::prelude::*;
 use spektrafilm_gpu::ComputeBackend;
-use spektrafilm_math::colorspace::{ColorSpace, find_color_space};
+use spektrafilm_math::colorspace::ColorSpace;
 use spektrafilm_math::image::ImageBuf;
 use spektrafilm_math::precision::{from_f32, from_f64, to_f32};
-use spektrafilm_math::spectral::{self, TcLut};
+use spektrafilm_math::spectral::TcLut;
 use std::time::Instant;
 
 use crate::params::RuntimeParams;
@@ -401,7 +401,6 @@ pub fn expose(
             halation.halation_n_bounces,
             halation.halation_bounce_decay,
             halation.halation_renormalize,
-            backend,
         );
     }
 
@@ -440,7 +439,6 @@ pub fn develop(
     // f32 versions kept for DIR couplers (still f32 API) and grain (legacy).
     let log_exposure = &film.log_exposure_f32();
     let density_curves = &film.density_curves_f32();
-    let norm_curves = spektrafilm_model::density_curves::normalize_density_curves(density_curves);
     let gamma = params.film_render.density_curve_gamma;
 
     // Filming.develop uses NORMALIZED curves (Python `develop` subtracts nanmin).
@@ -510,31 +508,6 @@ pub fn develop(
     }
 
     density_cmy
-}
-
-/// Full filming stage: expose + develop.
-///
-/// # Errors
-///
-/// Returns an error if the reference light source of `film` or the input color
-/// space is unknown.
-pub fn process(
-    image: &ImageBuf,
-    film: &Profile,
-    params: &RuntimeParams,
-    backend: &dyn ComputeBackend,
-    tc_lut: Option<&TcLut>,
-) -> Result<ImageBuf, String> {
-    let inputs = ExposeInputs {
-        params,
-        tc_lut,
-        mallett_core: None,
-        front_illuminant: spectral::find_illuminant(&film.info.reference_illuminant)?.spd,
-        input_color_space: find_color_space(&params.io.input_color_space)?,
-        exposure_correction: 1.0,
-    };
-    let log_raw = expose(image, &inputs, backend);
-    Ok(develop(&log_raw, film, params, backend))
 }
 
 /// The RGB → XYZ matrix of `color_space`, in the precision of the exposure meter.

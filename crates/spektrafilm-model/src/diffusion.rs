@@ -66,12 +66,9 @@ pub fn apply_halation_um(
     halation_n_bounces: u32,
     halation_bounce_decay: f64,
     halation_renormalize: bool,
-    _backend: &dyn ComputeBackend,
 ) -> ImageBuf {
     // Per-channel implementation matching Python's `apply_halation_um`.
-    // The `_backend` argument is retained for API compat with the GPU
-    // resident path; on the CPU export path we operate channel-by-
-    // channel using `gaussian_blur_channel` and
+    // It operates channel by channel with `gaussian_blur_channel` and
     // `exponential_filter_channel` so that:
     //   * scatter blur σ is per-channel (Python passes a length-3
     //     `sigma_c_px` array to `fast_gaussian_filter`).

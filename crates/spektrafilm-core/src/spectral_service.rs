@@ -2,40 +2,29 @@
 /// the TC LUT for a given film stock's sensitivity.
 ///
 /// Port of Python `compute_hanatos2025_tc_lut` and `_load_hanatos2025_spectra_lut`.
-use std::path::Path;
-
 use spektrafilm_math::gemm::{Transpose, dgemm};
 use spektrafilm_math::npy;
 use spektrafilm_math::spectral::{self, N_WAVELENGTHS, TcLut};
 
-use crate::data_source::{DataSource, DirSource};
+use crate::data_source::DataSource;
 
 const SPECTRA_LUT_PATH: &str = "luts/spectral_upsampling/irradiance_xy_tc.npy";
 const ARCTIC2026ALPHA02_LUT_PATH: &str =
     "luts/spectral_upsampling/arctic2026alpha02/reflectance_xy_tc.npy";
 
-/// Load the spectra LUT from the .npy file in a data folder.
+/// Load the Hanatos2025 spectra LUT from a data source.
+///
 /// Shape: (size, size, 81) — maps tc coordinates → 81-wavelength spectra.
-pub fn load_spectra_lut(data_dir: &Path) -> Result<SpectraLut, String> {
-    load_spectra_lut_from(&DirSource::new(data_dir))
-}
-
-/// Load the same table as `load_spectra_lut` from a data source.
 pub fn load_spectra_lut_from(source: &dyn DataSource) -> Result<SpectraLut, String> {
     load_square_lut(source, SPECTRA_LUT_PATH, "spectra LUT")
 }
 
-/// Load the arctic2026alpha02 effective-reflectance LUT from a data folder.
+/// Load the arctic2026alpha02 effective-reflectance LUT from a data source.
 ///
 /// Shape: (size, size, 81). The table is a D65-recovered unit-bright
 /// reflectance surface in triangular coordinates. At render time we relight it
 /// by the film reference illuminant before integrating against film
 /// sensitivity.
-pub fn load_arctic2026alpha02_lut(data_dir: &Path) -> Result<SpectraLut, String> {
-    load_arctic2026alpha02_lut_from(&DirSource::new(data_dir))
-}
-
-/// Load the same table as `load_arctic2026alpha02_lut` from a data source.
 pub fn load_arctic2026alpha02_lut_from(source: &dyn DataSource) -> Result<SpectraLut, String> {
     load_square_lut(source, ARCTIC2026ALPHA02_LUT_PATH, "arctic2026alpha02 LUT")
 }
@@ -267,25 +256,6 @@ pub fn compute_tc_lut_with_window(
         size,
         channels,
         data,
-    }
-}
-
-/// Compute the midgray normalization factor for Hanatos2025.
-///
-/// Port of Python: `raw_midgray = einsum('k,km->m', illuminant * 0.184, sensitivity)`
-/// then normalize by `raw_midgray[1]` (green channel).
-pub fn compute_midgray_normalization(sensitivity: &[[f64; 3]], illuminant: &[f32]) -> f64 {
-    let n_wl = sensitivity.len().min(illuminant.len());
-    let mut raw_midgray = [0.0f64; 3];
-    for wl in 0..n_wl {
-        for c in 0..3 {
-            raw_midgray[c] += illuminant[wl] as f64 * 0.184 * sensitivity[wl][c];
-        }
-    }
-    if raw_midgray[1] > 1e-10 {
-        1.0 / raw_midgray[1]
-    } else {
-        1.0
     }
 }
 

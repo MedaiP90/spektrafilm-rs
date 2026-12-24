@@ -371,10 +371,9 @@ impl App {
                     .and_then(|e| e.to_str())
                     .unwrap_or("")
                     .to_lowercase();
-                // PNG (post sRGB-decode) and RAW (linear sRGB after
-                // disabling imagepipe's gamma+basecurve) both deliver
-                // linear sRGB. Tell the pipeline accordingly so it
-                // doesn't double-decode the gamma.
+                // PNG (post sRGB-decode) and RAW (`load_raw` drops the
+                // sRGB gamma step) both deliver linear sRGB. Tell the
+                // pipeline, so that it does not decode the gamma again.
                 if ext == "png" || is_raw_extension(&ext) {
                     self.params.io.input_color_space = "sRGB".to_string();
                     self.params.io.input_cctf_decoding = false;
@@ -1827,7 +1826,7 @@ fn load_image(path: &Path) -> Result<ImageBuf> {
     Ok(ImageBuf::from_data(w, h, scalars))
 }
 
-/// Camera RAW extensions supported via `imagepipe` / `rawloader`. The
+/// Camera RAW extensions supported via `rawler`. The
 /// underlying decoder handles many proprietary formats; this list is
 /// the dispatch trigger only (we still try the decoder for unknown
 /// extensions).
@@ -1868,9 +1867,8 @@ fn is_raw_extension(ext: &str) -> bool {
 }
 
 /// Decode a camera RAW file and return a **linear** image in sRGB
-/// primaries. The pipeline runs `rawler` (a modern fork of rawloader
-/// with broader camera coverage — Sony ARW, newer Nikon NEF, recent
-/// DNGs) instead of the older `imagepipe` chain.
+/// primaries. The decoder is `rawler`, which supports Sony ARW,
+/// newer Nikon NEF, and recent DNG files.
 ///
 /// `rawler::RawDevelop::default()` already covers rescale → demosaic →
 /// crop → white balance → camera→sRGB matrix. We drop the final

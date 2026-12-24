@@ -94,7 +94,6 @@ fn scan_spectral_via_lut(
     normalization: f64,
     cat: &[[f64; 3]; 3],
     xyz_to_rgb: &[[f64; 3]; 3],
-    _backend: &dyn ComputeBackend,
     data_min: [f64; 3],
     data_max: [f64; 3],
     steps: usize,
@@ -222,15 +221,11 @@ pub fn scan(
     // slightly off 1.0, which xy_to_xyY then corrects — replaying that
     // chain is bit-exact.
     let mut illu_xyz_runtime = [0.0f64; 3];
-    let illu_y_sum: f64 = (0..n_wl)
-        .map(|i| illuminant[i] * spectral::CMF_Y_F64[i])
-        .sum();
     for i in 0..n_wl {
         illu_xyz_runtime[0] += illuminant[i] * spectral::CMF_X_F64[i];
         illu_xyz_runtime[1] += illuminant[i] * spectral::CMF_Y_F64[i];
         illu_xyz_runtime[2] += illuminant[i] * spectral::CMF_Z_F64[i];
     }
-    let _ = illu_y_sum;
     for c in 0..3 {
         illu_xyz_runtime[c] /= normalization;
     }
@@ -265,7 +260,6 @@ pub fn scan(
             normalization,
             &adapt,
             &base_xyz_to_rgb,
-            backend,
             data_min,
             data_max,
             params.settings.lut_resolution as usize,
@@ -421,12 +415,4 @@ fn rgb_to_rgb_identity_matrix(color_space: ColorSpace) -> [[f64; 3]; 3] {
         }
     }
     m
-}
-
-pub fn process(
-    density_cmy: &ImageBuf,
-    inputs: &ScanInputs<'_>,
-    backend: &dyn ComputeBackend,
-) -> ImageBuf {
-    scan(density_cmy, inputs, backend)
 }

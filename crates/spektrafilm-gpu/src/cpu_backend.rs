@@ -1,100 +1,21 @@
 use rayon::prelude::*;
 use spektrafilm_math::gemm::{Transpose, dgemm};
 use spektrafilm_math::image::ImageBuf;
-use spektrafilm_math::precision::{Scalar, from_f32, from_f64, to_f32};
+use spektrafilm_math::precision::from_f64;
 use spektrafilm_math::spectral;
 
-use crate::{ComputeBackend, Lut3D};
+use crate::ComputeBackend;
 
 use spektrafilm_math::vforce::exp10_inplace;
 
 pub struct CpuBackend;
 
 impl ComputeBackend for CpuBackend {
-    fn colorspace_convert(&self, img: &ImageBuf, matrix: &[[f32; 3]; 3]) -> ImageBuf {
-        let m: [[Scalar; 3]; 3] = [
-            [
-                from_f32(matrix[0][0]),
-                from_f32(matrix[0][1]),
-                from_f32(matrix[0][2]),
-            ],
-            [
-                from_f32(matrix[1][0]),
-                from_f32(matrix[1][1]),
-                from_f32(matrix[1][2]),
-            ],
-            [
-                from_f32(matrix[2][0]),
-                from_f32(matrix[2][1]),
-                from_f32(matrix[2][2]),
-            ],
-        ];
-        let mut out = img.clone();
-        out.par_pixels_mut().for_each(|px| {
-            let r = px[0];
-            let g = px[1];
-            let b = px[2];
-            px[0] = m[0][0] * r + m[0][1] * g + m[0][2] * b;
-            px[1] = m[1][0] * r + m[1][1] * g + m[1][2] * b;
-            px[2] = m[2][0] * r + m[2][1] * g + m[2][2] * b;
-        });
-        out
-    }
-
-    fn cctf_encode_srgb(&self, img: &ImageBuf) -> ImageBuf {
-        let mut out = img.clone();
-        out.data
-            .par_iter_mut()
-            .for_each(|v| *v = spektrafilm_math::precision::srgb_encode(*v));
-        out
-    }
-
-    fn cctf_decode_srgb(&self, img: &ImageBuf) -> ImageBuf {
-        let mut out = img.clone();
-        out.data
-            .par_iter_mut()
-            .for_each(|v| *v = spektrafilm_math::precision::srgb_decode(*v));
-        out
-    }
-
     fn gaussian_blur(&self, img: &ImageBuf, sigma: f32) -> ImageBuf {
         if sigma <= 0.0 {
             return img.clone();
         }
         spektrafilm_math::gaussian::gaussian_blur(img, sigma)
-    }
-
-    fn table_lookup(&self, img: &ImageBuf, table_x: &[f32], table_y: &[[f32; 3]]) -> ImageBuf {
-        let mut out = img.clone();
-        out.par_pixels_mut().for_each(|px| {
-            for c in 0..3 {
-                let y_col: Vec<f32> = table_y.iter().map(|row| row[c]).collect();
-                px[c] = from_f32(spektrafilm_math::interp::interp_1d(
-                    table_x,
-                    &y_col,
-                    to_f32(px[c]),
-                ));
-            }
-        });
-        out
-    }
-
-    fn lut3d_interp(&self, img: &ImageBuf, lut: &Lut3D) -> ImageBuf {
-        let mut out = img.clone();
-        let size = lut.size as usize;
-        out.par_pixels_mut().for_each(|px| {
-            let rgb = spektrafilm_math::lut::trilinear_3d(
-                &lut.data,
-                size,
-                to_f32(px[0]),
-                to_f32(px[1]),
-                to_f32(px[2]),
-            );
-            px[0] = from_f32(rgb[0]);
-            px[1] = from_f32(rgb[1]);
-            px[2] = from_f32(rgb[2]);
-        });
-        out
     }
 
     fn name(&self) -> &str {
@@ -437,25 +358,5 @@ mod tests {
                 "roundtrip failed for {v}: got {decoded}"
             );
         }
-    }
-
-    #[test]
-    fn test_colorspace_convert_identity() {
-        let identity = [[1.0_f32, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]];
-        let img = ImageBuf::from_data(
-            2,
-            1,
-            vec![
-                from_f64(0.2),
-                from_f64(0.4),
-                from_f64(0.6),
-                from_f64(0.8),
-                from_f64(0.1),
-                from_f64(0.3),
-            ],
-        );
-        let backend = CpuBackend;
-        let out = backend.colorspace_convert(&img, &identity);
-        assert_eq!(img.data, out.data);
     }
 }

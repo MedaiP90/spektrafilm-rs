@@ -27,7 +27,6 @@ rayon = "1.10"
 rand = "0.9"
 rand_distr = "0.5"
 image = { version = "0.25", default-features = false, features = ["tiff", "png", "jpeg"] }
-exr = "1.73"
 wgpu = "27.0.1"
 clap = { version = "4", features = ["derive"] }
 eframe = { version = "0.33", default-features = false, features = ["wgpu", "glow", "default_fonts", "wayland", "x11"] }

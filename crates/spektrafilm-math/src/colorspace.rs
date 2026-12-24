@@ -133,20 +133,6 @@ pub const XYZ_TO_ACES: [[f32; 3]; 3] = [
     [0.0000000, 0.0000000, 0.9912520],
 ];
 
-/// CAT02 forward matrix (XYZ → LMS).
-pub const CAT02_FORWARD: [[f32; 3]; 3] = [
-    [0.7328, 0.4296, -0.1624],
-    [-0.7036, 1.6975, 0.0061],
-    [0.0030, 0.0136, 0.9834],
-];
-
-/// CAT02 inverse matrix (LMS → XYZ).
-pub const CAT02_INVERSE: [[f32; 3]; 3] = [
-    [1.096124, -0.278869, 0.182745],
-    [0.454369, 0.473533, 0.072098],
-    [-0.009628, -0.005698, 1.015326],
-];
-
 /// CIE D50 white point (XYZ, Y=1).
 pub const D50_XYZ: [f32; 3] = [0.96422, 1.0, 0.82521];
 /// CIE D55 white point (XYZ, Y=1).
@@ -155,32 +141,12 @@ pub const D55_XYZ: [f32; 3] = [0.95682, 1.0, 0.92149];
 /// Derived from xy=(0.3127, 0.3290): X=0.3127/0.3290, Z=(1-0.3127-0.3290)/0.3290
 pub const D65_XYZ: [f32; 3] = [0.95047, 1.0, 1.08883];
 
-/// sRGB whitepoint as xy chromaticity (matches Python colour-science).
-pub const SRGB_WHITE_XY: (f32, f32) = (0.3127, 0.329);
-/// Convert xy chromaticity to XYZ (Y=1).
-pub fn xy_to_xyz(x: f32, y: f32) -> [f32; 3] {
-    if y <= 0.0 {
-        return [0.0, 1.0, 0.0];
-    }
-    [x / y, 1.0, (1.0 - x - y) / y]
-}
-
 /// Convert xy chromaticity to XYZ (Y=1) in f64.
 pub fn xy_to_xyz_f64(x: f64, y: f64) -> [f64; 3] {
     if y <= 0.0 {
         return [0.0, 1.0, 0.0];
     }
     [x / y, 1.0, (1.0 - x - y) / y]
-}
-
-/// Apply 3x3 matrix to RGB triple.
-#[inline]
-pub fn mat3_mul(m: &[[f32; 3]; 3], v: [f32; 3]) -> [f32; 3] {
-    [
-        m[0][0] * v[0] + m[0][1] * v[1] + m[0][2] * v[2],
-        m[1][0] * v[0] + m[1][1] * v[1] + m[1][2] * v[2],
-        m[2][0] * v[0] + m[2][1] * v[1] + m[2][2] * v[2],
-    ]
 }
 
 /// Chromatic adaptation from source white to destination white using CAT02.
@@ -310,34 +276,6 @@ fn von_kries(
         }
     }
     result
-}
-
-/// Build a full RGB→RGB conversion matrix:
-/// src_RGB → src_XYZ → adapted_XYZ → dst_XYZ → dst_RGB
-pub fn rgb_to_rgb_matrix(
-    src_to_xyz: &[[f32; 3]; 3],
-    src_white: [f32; 3],
-    xyz_to_dst: &[[f32; 3]; 3],
-    dst_white: [f32; 3],
-) -> [[f32; 3]; 3] {
-    let adapt = chromatic_adaptation_matrix(src_white, dst_white);
-
-    // Combined = xyz_to_dst * adapt * src_to_xyz
-    let mut tmp = [[0.0f32; 3]; 3];
-    mat3_mul3(&adapt, src_to_xyz, &mut tmp);
-
-    let mut result = [[0.0f32; 3]; 3];
-    mat3_mul3(xyz_to_dst, &tmp, &mut result);
-    result
-}
-
-/// Multiply two 3x3 matrices: out = a * b
-fn mat3_mul3(a: &[[f32; 3]; 3], b: &[[f32; 3]; 3], out: &mut [[f32; 3]; 3]) {
-    for i in 0..3 {
-        for j in 0..3 {
-            out[i][j] = a[i][0] * b[0][j] + a[i][1] * b[1][j] + a[i][2] * b[2][j];
-        }
-    }
 }
 
 pub const DISPLAY_P3_TO_XYZ_F64: [[f64; 3]; 3] = [
@@ -561,21 +499,6 @@ mod tests {
                     m[i][j]
                 );
             }
-        }
-    }
-
-    #[test]
-    fn test_srgb_xyz_roundtrip() {
-        let rgb = [0.5, 0.3, 0.8];
-        let xyz = mat3_mul(&SRGB_TO_XYZ, rgb);
-        let rgb2 = mat3_mul(&XYZ_TO_SRGB, xyz);
-        for i in 0..3 {
-            assert!(
-                (rgb[i] - rgb2[i]).abs() < 1e-5,
-                "RGB roundtrip failed channel {i}: {:.6} vs {:.6}",
-                rgb[i],
-                rgb2[i]
-            );
         }
     }
 }

@@ -7,7 +7,7 @@ use spektrafilm_math::spectral::{TcLut, build_rgb_to_adapted_xyz};
 use super::WgpuBackend;
 use super::pixel_passes::{DensityCurves, PrintExposure, Scan, SpectralDensity};
 use crate::cpu_backend::CpuBackend;
-use crate::{ComputeBackend, FilmChainParams, Lut3D};
+use crate::{ComputeBackend, FilmChainParams};
 
 fn matrix_product(left: &[[f64; 3]; 3], right: &[[f64; 3]; 3]) -> [[f64; 3]; 3] {
     left.map(|row| {
@@ -16,15 +16,6 @@ fn matrix_product(left: &[[f64; 3]; 3], right: &[[f64; 3]; 3]) -> [[f64; 3]; 3] 
 }
 
 impl ComputeBackend for WgpuBackend {
-    fn colorspace_convert(&self, img: &ImageBuf, matrix: &[[f32; 3]; 3]) -> ImageBuf {
-        CpuBackend.colorspace_convert(img, matrix)
-    }
-    fn cctf_encode_srgb(&self, img: &ImageBuf) -> ImageBuf {
-        CpuBackend.cctf_encode_srgb(img)
-    }
-    fn cctf_decode_srgb(&self, img: &ImageBuf) -> ImageBuf {
-        CpuBackend.cctf_decode_srgb(img)
-    }
     fn gaussian_blur(&self, img: &ImageBuf, sigma: f32) -> ImageBuf {
         if sigma <= 0.0 {
             return img.clone();
@@ -43,12 +34,6 @@ impl ComputeBackend for WgpuBackend {
             self.gaussian_blur_multi_gpu(img, sigmas),
         )
         .unwrap_or_else(|| CpuBackend.gaussian_blur_multi(img, sigmas))
-    }
-    fn table_lookup(&self, img: &ImageBuf, table_x: &[f32], table_y: &[[f32; 3]]) -> ImageBuf {
-        CpuBackend.table_lookup(img, table_x, table_y)
-    }
-    fn lut3d_interp(&self, img: &ImageBuf, lut: &Lut3D) -> ImageBuf {
-        CpuBackend.lut3d_interp(img, lut)
     }
 
     fn scan_spectral(

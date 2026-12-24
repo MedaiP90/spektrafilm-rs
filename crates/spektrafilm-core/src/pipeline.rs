@@ -185,10 +185,6 @@ impl Pipeline {
     pub fn print_exposure_factor(&self) -> f64 {
         self.print_exposure_factor
     }
-    /// Accessor for the filtered print illuminant (parity tests).
-    pub fn print_illuminant_slice(&self) -> &[f64] {
-        &self.print_illuminant
-    }
     /// Accessor for the constant preflash raw vector (parity tests / debug).
     pub fn preflash_raw(&self) -> [f64; 3] {
         self.preflash_raw
@@ -563,7 +559,7 @@ impl Pipeline {
     }
 
     /// Exposure correction of the scanner for the active stocks and parameters.
-    fn color_reference(&self) -> ColorReference {
+    pub(crate) fn color_reference(&self) -> ColorReference {
         ColorReference::compute(&ColorReferenceInputs {
             film: &self.film,
             print: &self.print,
@@ -589,7 +585,7 @@ impl Pipeline {
             illuminant: self.viewing_illuminant.spd_f64,
             output_color_space: self.output_color_space,
         };
-        stages::scanning::process(density_cmy, &inputs, backend)
+        stages::scanning::scan(density_cmy, &inputs, backend)
     }
 
     pub fn process(&self, image: ImageBuf, backend: &dyn ComputeBackend) -> ImageBuf {

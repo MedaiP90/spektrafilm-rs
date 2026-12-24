@@ -409,12 +409,9 @@ fn load_image(path: &Path) -> Result<ImageBuf> {
 }
 
 /// Decode a camera RAW file via `rawler` — same code path the GUI uses
-/// (`crates/spektrafilm-gui/src/main.rs::load_raw`). Earlier versions
-/// used `imagepipe`+`rawloader` which produces DIFFERENT pixel values
-/// for the same ORF (different demosaic algorithm, different camera
-/// matrix), giving the f64 CPU export a visible warm/magenta cast vs
-/// the GUI preview. They must share a decoder for the export to match
-/// the preview byte-for-byte at the input boundary.
+/// (`crates/spektrafilm-gui/src/main.rs::load_raw`). The two must share a
+/// decoder: a different demosaic algorithm or camera matrix gives the f64
+/// CPU export a visible color cast, compared with the GUI preview.
 fn load_raw(path: &Path) -> Result<ImageBuf> {
     use rawler::{
         decode_file,

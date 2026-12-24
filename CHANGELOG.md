@@ -10,6 +10,23 @@ version 0.1.2, commit `9dd59b0`.
 
 - `HalationGpuParams`: `scatter_core_px`, `scatter_tail_px`, and `halation_first_sigma_px` now have one value for each channel. The fields `halation_amount` and `halation_strength_avg` do not exist any more, because no backend used them.
 - `GamutGpuParams` has two new fields, `rgb_to_xyz` and `xyz_to_rgb`, with the matrices of the output color space.
+- These items had no production use and do not exist any more:
+  - `spektrafilm-gpu`: the type `Lut3D` and the `ComputeBackend` methods `colorspace_convert`, `cctf_encode_srgb`, `cctf_decode_srgb`, `table_lookup`, and `lut3d_interp`. A custom backend must remove these methods.
+  - `spektrafilm-model`: the modules `emulsion` and `illuminants`, `glare::add_glare` (use `add_glare_with_amount`), `density_curves::interpolate_density`, and `density_curves::interpolate_exposure_to_density` (use `interpolate_exposure_to_density_f64`).
+  - `spektrafilm-math`:
+    - the module `stats`
+    - `lut::trilinear_3d` and `lut::bicubic_2d` (use `bicubic_2d_f64`)
+    - `interp::{interp_uniform, interp_uniform_3ch, fast_interp_image, fast_interp_image_perchannel}` (use the `_f64` versions of the image functions)
+    - `colorspace::{CAT02_FORWARD, CAT02_INVERSE, SRGB_WHITE_XY, rgb_to_rgb_matrix, mat3_mul, xy_to_xyz}` (use `xy_to_xyz_f64`)
+    - `spectral::{xyz_to_xy, rgb_to_tc_b, hanatos2025_rgb_to_raw_with_matrix}` (use `xyz_to_xy_f64` and `hanatos2025_rgb_to_raw`)
+    - `ImageBuf::{par_pixels, par_rows, par_rows_mut}`, `numpy_rng::GaussRng::from_mt`, and `precision::{ONE, pow10}`
+  - `spektrafilm-core`:
+    - `data::{LOG_EXPOSURE_MIN, LOG_EXPOSURE_MAX, LOG_EXPOSURE_LEN}`
+    - `enlarger::{enlarger_filtered_illuminant, ILLUMINANT_TH_KG3_DEFAULT_FILTERS}` (use the `_f64` versions)
+    - `Profile::{is_film, is_printing, log_sensitivity_f32}` and `Pipeline::print_illuminant_slice`
+    - `spectral_service::{load_spectra_lut, load_arctic2026alpha02_lut}` (use the versions with the `_from` ending) and `spectral_service::compute_midgray_normalization`
+    - `stages::filming::process` (use `expose` and `develop`), `stages::printing::process` (use `process_with_calibration`), and `stages::scanning::process` (use `scan`)
+- `diffusion::apply_halation_um` and `couplers::compute_exposure_correction` do not have the argument `backend` any more, because they did not use it.
 
 ### Added
 

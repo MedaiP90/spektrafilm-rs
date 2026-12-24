@@ -15,7 +15,7 @@ use cudarc::nvrtc::compile_ptx;
 use spektrafilm_math::image::ImageBuf;
 use spektrafilm_math::precision::Scalar;
 
-use crate::{ComputeBackend, FilmChainParams, FrontPass, Lut3D, cpu_backend};
+use crate::{ComputeBackend, FilmChainParams, FrontPass, cpu_backend};
 
 #[cfg(not(feature = "precision-f64"))]
 fn scalars_to_f32(v: &[Scalar]) -> std::borrow::Cow<'_, [f32]> {
@@ -2207,28 +2207,8 @@ impl CudaBackend {
 }
 
 impl ComputeBackend for CudaBackend {
-    fn colorspace_convert(&self, img: &ImageBuf, matrix: &[[f32; 3]; 3]) -> ImageBuf {
-        cpu_backend::CpuBackend.colorspace_convert(img, matrix)
-    }
-
-    fn cctf_encode_srgb(&self, img: &ImageBuf) -> ImageBuf {
-        cpu_backend::CpuBackend.cctf_encode_srgb(img)
-    }
-
-    fn cctf_decode_srgb(&self, img: &ImageBuf) -> ImageBuf {
-        cpu_backend::CpuBackend.cctf_decode_srgb(img)
-    }
-
     fn gaussian_blur(&self, img: &ImageBuf, sigma: f32) -> ImageBuf {
         cpu_backend::CpuBackend.gaussian_blur(img, sigma)
-    }
-
-    fn table_lookup(&self, img: &ImageBuf, table_x: &[f32], table_y: &[[f32; 3]]) -> ImageBuf {
-        cpu_backend::CpuBackend.table_lookup(img, table_x, table_y)
-    }
-
-    fn lut3d_interp(&self, img: &ImageBuf, lut: &Lut3D) -> ImageBuf {
-        cpu_backend::CpuBackend.lut3d_interp(img, lut)
     }
 
     fn scan_spectral(

@@ -29,8 +29,6 @@ tracing.workspace = true
 tracing-subscriber.workspace = true
 rfd = "0.15"
 rayon.workspace = true
-imagepipe = "0.5"
-rawloader = "0.37"
 rawler = "0.7"
 raw-window-handle = "0.6"
 
