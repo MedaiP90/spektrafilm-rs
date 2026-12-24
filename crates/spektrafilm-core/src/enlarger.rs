@@ -301,13 +301,13 @@ fn dichroic_filters_f64() -> [[f64; 3]; N_WAVELENGTHS] {
     let mut filters = [[0.0f64; 3]; N_WAVELENGTHS];
     for i in 0..N_WAVELENGTHS {
         let wl = spectral::WAVELENGTH_MIN as f64 + (i as f64) * spectral::WAVELENGTH_STEP as f64;
-        filters[i][2] = erf((wl - edges[0]) / transitions[0]) / 2.0 + 0.5;
+        filters[i][2] = libm::erf((wl - edges[0]) / transitions[0]) / 2.0 + 0.5;
         if wl <= 550.0 {
-            filters[i][1] = -erf((wl - edges[1]) / transitions[1]) / 2.0 + 0.5;
+            filters[i][1] = -libm::erf((wl - edges[1]) / transitions[1]) / 2.0 + 0.5;
         } else {
-            filters[i][1] = erf((wl - edges[2]) / transitions[2]) / 2.0 + 0.5;
+            filters[i][1] = libm::erf((wl - edges[2]) / transitions[2]) / 2.0 + 0.5;
         }
-        filters[i][0] = -erf((wl - edges[3]) / transitions[3]) / 2.0 + 0.5;
+        filters[i][0] = -libm::erf((wl - edges[3]) / transitions[3]) / 2.0 + 0.5;
     }
     filters
 }
@@ -475,12 +475,6 @@ pub fn compute_exposure_factor(
     let geomean = log_sum.exp();
 
     1.0 / geomean
-}
-
-/// f64 erf — matches scipy.special.erf at full f64 precision (libm).
-#[inline]
-fn erf(x: f64) -> f64 {
-    libm::erf(x)
 }
 
 #[cfg(test)]

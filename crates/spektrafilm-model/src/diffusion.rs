@@ -2,6 +2,7 @@
 
 use spektrafilm_gpu::ComputeBackend;
 use spektrafilm_math::image::ImageBuf;
+use spektrafilm_math::interp::interp_clamped;
 use spektrafilm_math::precision::{Scalar, ZERO, from_f32, from_f64};
 
 /// Apply unsharp mask to an image. `backend` provides the Gaussian blur
@@ -385,26 +386,8 @@ fn strength_to_scatter(strength: f64, gain: f64) -> f64 {
     }
     let log_strength = strength.max(1e-6).log2();
     let log_breaks: Vec<f64> = STRENGTH_BREAKPOINTS.iter().map(|b| b.log2()).collect();
-    let base_total = interp(log_strength, &log_breaks, &STRENGTH_TOTAL_FRACTION);
+    let base_total = interp_clamped(&log_breaks, &STRENGTH_TOTAL_FRACTION, log_strength);
     (base_total * gain).clamp(0.0, 0.99)
-}
-
-/// numpy.interp: clamped piecewise-linear interpolation on a sorted table.
-fn interp(x: f64, xs: &[f64], ys: &[f64]) -> f64 {
-    if x <= xs[0] {
-        return ys[0];
-    }
-    let last = xs.len() - 1;
-    if x >= xs[last] {
-        return ys[last];
-    }
-    for i in 1..xs.len() {
-        if x <= xs[i] {
-            let t = (x - xs[i - 1]) / (xs[i] - xs[i - 1]);
-            return ys[i - 1] + t * (ys[i] - ys[i - 1]);
-        }
-    }
-    ys[last]
 }
 
 /// `n` evenly spaced points in `[a, b]` inclusive (numpy.linspace).

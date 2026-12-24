@@ -11,7 +11,9 @@ use std::time::Instant;
 use spektrafilm_gpu::ComputeBackend;
 use spektrafilm_math::colorspace::{ColorSpace, find_color_space};
 use spektrafilm_math::image::ImageBuf;
+use spektrafilm_math::matrix::{matrix_product, matrix_vector_product};
 use spektrafilm_math::spectral::{Illuminant, TcLut, find_illuminant};
+use spektrafilm_math::timing::{print_stage_timing, stage_timings_enabled};
 
 /// Diagnostic helper: when env var `$var` is set, dump the image's f64
 /// pixel data to that path as a raw little-endian f64 blob. Used to
@@ -34,16 +36,6 @@ fn dump_if_env(var: &str, image: &ImageBuf) {
             var
         ),
         Err(e) => tracing::error!("dump {var} → {path}: {e}"),
-    }
-}
-
-fn stage_timings_enabled() -> bool {
-    std::env::var_os("SPEKTRAFILM_STAGE_TIMINGS").is_some()
-}
-
-fn print_stage_timing(enabled: bool, stage: &str, start: Instant) {
-    if enabled {
-        eprintln!("stage {stage}: {} ms", start.elapsed().as_millis());
     }
 }
 
@@ -433,7 +425,7 @@ impl Pipeline {
                     .expect("one upsampler is always built");
                 let m = crate::mallett::film_matrix(core, ColorSpace::Srgb);
                 let g = 0.184 * scale;
-                crate::mallett::apply(&m, [g, g, g])
+                matrix_vector_product(&m, [g, g, g])
             }
         };
 
@@ -833,14 +825,7 @@ impl Pipeline {
             self.output_color_space.white_xyz(),
         );
         let base_xyz_to_rgb = self.output_color_space.xyz_to_rgb();
-        let mut scan_xyz_to_rgb = [[0.0f64; 3]; 3];
-        for i in 0..3 {
-            for j in 0..3 {
-                scan_xyz_to_rgb[i][j] = base_xyz_to_rgb[i][0] * adapt[0][j]
-                    + base_xyz_to_rgb[i][1] * adapt[1][j]
-                    + base_xyz_to_rgb[i][2] * adapt[2][j];
-            }
-        }
+        let scan_xyz_to_rgb = matrix_product(&base_xyz_to_rgb, &adapt);
 
         let pix_um = stages::filming::pixel_size_um(
             self.params.camera.film_format_mm,
@@ -1065,13 +1050,8 @@ impl Pipeline {
             for c in 0..3 {
                 illu_xyz[c] /= scan_norm;
             }
-            let mut offset_rgb = [0.0f32; 3];
-            for i in 0..3 {
-                let v = scan_xyz_to_rgb[i][0] * illu_xyz[0]
-                    + scan_xyz_to_rgb[i][1] * illu_xyz[1]
-                    + scan_xyz_to_rgb[i][2] * illu_xyz[2];
-                offset_rgb[i] = (v / 100.0) as f32;
-            }
+            let offset_rgb =
+                matrix_vector_product(&scan_xyz_to_rgb, illu_xyz).map(|v| (v / 100.0) as f32);
             Some(spektrafilm_gpu::GlareGpuParams {
                 mu: mu as f32,
                 sigma: sigma as f32,

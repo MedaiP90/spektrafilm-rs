@@ -1,6 +1,7 @@
 use rayon::prelude::*;
 use spektrafilm_math::gemm::{Transpose, dgemm};
 use spektrafilm_math::image::ImageBuf;
+use spektrafilm_math::matrix::matrix_vector_product;
 use spektrafilm_math::precision::from_f64;
 use spektrafilm_math::spectral;
 
@@ -239,9 +240,7 @@ pub fn scan_spectral_cpu(
         // Apply CAT (xyz_adapted = cat @ xyz). Python's `colour.XYZ_to_RGB`
         // calls `vecmul(M_CAT, XYZ)` and `vecmul(matrix_XYZ_to_RGB, ...)`
         // as two sequential matmuls; collapsing loses ~1 ULP per output.
-        px[0] = cat[0][0] * tmp[0] + cat[0][1] * tmp[1] + cat[0][2] * tmp[2];
-        px[1] = cat[1][0] * tmp[0] + cat[1][1] * tmp[1] + cat[1][2] * tmp[2];
-        px[2] = cat[2][0] * tmp[0] + cat[2][1] * tmp[1] + cat[2][2] * tmp[2];
+        px.copy_from_slice(&matrix_vector_product(cat, tmp));
     });
 
     // ── rgb = xyz_adapted @ xyz_to_rgb.T

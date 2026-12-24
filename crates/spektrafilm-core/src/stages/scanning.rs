@@ -5,62 +5,30 @@ use rayon::prelude::*;
 use spektrafilm_gpu::ComputeBackend;
 use spektrafilm_math::colorspace::{self, ColorSpace};
 use spektrafilm_math::image::ImageBuf;
-use spektrafilm_math::pchip3d::{pchip_interp, prepare_pchip_3d};
-use spektrafilm_math::precision::{Scalar, from_f64};
+use spektrafilm_math::matrix::{matrix_product, matrix_vector_product};
+use spektrafilm_math::pchip3d::prepare_pchip_3d;
+use spektrafilm_math::precision::from_f64;
 use spektrafilm_math::spectral;
 
+use crate::color_reference::nanmax_per_channel;
 use crate::params::RuntimeParams;
 use crate::profile::Profile;
-
-/// Build a `steps × steps² × 3` ImageBuf holding the LUT-input cmy grid.
-/// Same layout as the enlarger LUT helper in `printing.rs`.
-fn build_lut_grid(steps: usize, data_min: [f64; 3], data_max: [f64; 3]) -> ImageBuf {
-    let mut grid = ImageBuf::new(steps as u32, (steps * steps) as u32);
-    let step_inv = (steps - 1) as f64;
-    for i in 0..steps {
-        let x_r = data_min[0] + (data_max[0] - data_min[0]) * (i as f64) / step_inv;
-        for j in 0..steps {
-            let x_g = data_min[1] + (data_max[1] - data_min[1]) * (j as f64) / step_inv;
-            for k in 0..steps {
-                let x_b = data_min[2] + (data_max[2] - data_min[2]) * (k as f64) / step_inv;
-                let row = i * steps + j;
-                let base = (row * steps + k) * 3;
-                grid.data[base] = from_f64(x_r);
-                grid.data[base + 1] = from_f64(x_g);
-                grid.data[base + 2] = from_f64(x_b);
-            }
-        }
-    }
-    grid
-}
+use crate::stages::cmy_lut::{apply_pchip_lut, build_lut_grid};
 
 /// Scanner LUT bounds. When scan_film=true: `-grain.density_min` to
 /// `nanmax(film.density_curves)`. Else: `nanmin..nanmax` of
 /// `print.density_curves`. Mirrors Python `ScanningStage._density_to_rgb`.
 fn scanner_lut_bounds(profile: &Profile, params: &RuntimeParams) -> ([f64; 3], [f64; 3]) {
     let curves = profile.density_curves_f64();
-    let mut dmin_curves = [f64::INFINITY; 3];
-    let mut dmax_curves = [f64::NEG_INFINITY; 3];
-    for row in &curves {
-        for c in 0..3 {
-            if !row[c].is_nan() {
-                if row[c] < dmin_curves[c] {
-                    dmin_curves[c] = row[c];
-                }
-                if row[c] > dmax_curves[c] {
-                    dmax_curves[c] = row[c];
-                }
-            }
-        }
-    }
-    let (data_min, data_max) = if params.io.scan_film {
-        let gmin = params.film_render.grain.density_min;
-        ([-gmin[0], -gmin[1], -gmin[2]], dmax_curves)
+    let mut dm = if params.io.scan_film {
+        params.film_render.grain.density_min.map(|v| -v)
     } else {
-        (dmin_curves, dmax_curves)
+        // `f64::min` ignores NaN, as `numpy.nanmin` does.
+        curves.iter().fold([f64::INFINITY; 3], |min, row| {
+            std::array::from_fn(|c| min[c].min(row[c]))
+        })
     };
-    let mut dm = data_min;
-    let mut dx = data_max;
+    let mut dx = nanmax_per_channel(&curves);
     for c in 0..3 {
         if !dm[c].is_finite() {
             dm[c] = 0.0;
@@ -109,49 +77,26 @@ fn scan_spectral_via_lut(
         normalization,
     );
     let prepared = prepare_pchip_3d(lut_log_xyz, steps);
-    let scale = (steps - 1) as f64;
-    let inv = [
-        scale / (data_max[0] - data_min[0]),
-        scale / (data_max[1] - data_min[1]),
-        scale / (data_max[2] - data_min[2]),
-    ];
-    let mut out = density_cmy.clone();
-    out.data
-        .par_chunks_exact_mut(3)
-        .zip(density_cmy.data.par_chunks_exact(3))
-        .for_each(|(dst, src)| {
-            let r = (src[0] as f64 - data_min[0]) * inv[0];
-            let g = (src[1] as f64 - data_min[1]) * inv[1];
-            let b = (src[2] as f64 - data_min[2]) * inv[2];
-            let log_xyz = pchip_interp(&prepared, r, g, b);
-            // Post-LUT: 10^log_xyz → CAT → xyz_to_rgb, mirroring Python's
-            // `_density_to_rgb` AFTER the LUT call. bw_correction and
-            // glare run after this returns (RGB space).
-            let mut xyz = [
-                10.0f64.powf(log_xyz[0]),
-                10.0f64.powf(log_xyz[1]),
-                10.0f64.powf(log_xyz[2]),
-            ];
-            // B&W/slide luminance remap on the pre-CAT scan XYZ (Python's
-            // black_white_xyz_correction). Scalar scale from the Y channel;
-            // no-op when color_ref has no remap.
-            let scale = color_ref.xyz_scale(xyz[1]);
-            if scale != 1.0 {
-                xyz[0] *= scale;
-                xyz[1] *= scale;
-                xyz[2] *= scale;
-            }
-            let xa = cat[0][0] * xyz[0] + cat[0][1] * xyz[1] + cat[0][2] * xyz[2];
-            let ya = cat[1][0] * xyz[0] + cat[1][1] * xyz[1] + cat[1][2] * xyz[2];
-            let za = cat[2][0] * xyz[0] + cat[2][1] * xyz[1] + cat[2][2] * xyz[2];
-            dst[0] =
-                from_f64(xyz_to_rgb[0][0] * xa + xyz_to_rgb[0][1] * ya + xyz_to_rgb[0][2] * za);
-            dst[1] =
-                from_f64(xyz_to_rgb[1][0] * xa + xyz_to_rgb[1][1] * ya + xyz_to_rgb[1][2] * za);
-            dst[2] =
-                from_f64(xyz_to_rgb[2][0] * xa + xyz_to_rgb[2][1] * ya + xyz_to_rgb[2][2] * za);
-        });
-    out
+    apply_pchip_lut(density_cmy, &prepared, data_min, data_max, |log_xyz| {
+        // Post-LUT: 10^log_xyz → CAT → xyz_to_rgb, mirroring Python's
+        // `_density_to_rgb` AFTER the LUT call. bw_correction and
+        // glare run after this returns (RGB space).
+        let mut xyz = [
+            10.0f64.powf(log_xyz[0]),
+            10.0f64.powf(log_xyz[1]),
+            10.0f64.powf(log_xyz[2]),
+        ];
+        // B&W/slide luminance remap on the pre-CAT scan XYZ (Python's
+        // black_white_xyz_correction). Scalar scale from the Y channel;
+        // no-op when color_ref has no remap.
+        let scale = color_ref.xyz_scale(xyz[1]);
+        if scale != 1.0 {
+            xyz[0] *= scale;
+            xyz[1] *= scale;
+            xyz[2] *= scale;
+        }
+        matrix_vector_product(xyz_to_rgb, matrix_vector_product(cat, xyz))
+    })
 }
 
 /// What the scanner needs, in addition to the image and the backend.
@@ -294,28 +239,9 @@ pub fn scan(
         }
         // Two-step: M_base @ M_cat @ illu_xyz — same order as the
         // per-pixel scan path so the glare offset stays consistent.
-        let xyz_adapt = [
-            adapt[0][0] * illu_xyz[0] + adapt[0][1] * illu_xyz[1] + adapt[0][2] * illu_xyz[2],
-            adapt[1][0] * illu_xyz[0] + adapt[1][1] * illu_xyz[1] + adapt[1][2] * illu_xyz[2],
-            adapt[2][0] * illu_xyz[0] + adapt[2][1] * illu_xyz[1] + adapt[2][2] * illu_xyz[2],
-        ];
-        let glare_rgb_offset: [Scalar; 3] = [
-            from_f64(
-                base_xyz_to_rgb[0][0] * xyz_adapt[0]
-                    + base_xyz_to_rgb[0][1] * xyz_adapt[1]
-                    + base_xyz_to_rgb[0][2] * xyz_adapt[2],
-            ),
-            from_f64(
-                base_xyz_to_rgb[1][0] * xyz_adapt[0]
-                    + base_xyz_to_rgb[1][1] * xyz_adapt[1]
-                    + base_xyz_to_rgb[1][2] * xyz_adapt[2],
-            ),
-            from_f64(
-                base_xyz_to_rgb[2][0] * xyz_adapt[0]
-                    + base_xyz_to_rgb[2][1] * xyz_adapt[1]
-                    + base_xyz_to_rgb[2][2] * xyz_adapt[2],
-            ),
-        ];
+        let glare_rgb_offset =
+            matrix_vector_product(&base_xyz_to_rgb, matrix_vector_product(&adapt, illu_xyz))
+                .map(from_f64);
         let glare_amount = spektrafilm_model::glare::compute_random_glare_amount(
             rgb.width,
             rgb.height,
@@ -366,12 +292,8 @@ pub fn scan(
     if params.io.output_cctf_encoding {
         let m = rgb_to_rgb_identity_matrix(output_color_space);
         rgb.data.par_chunks_exact_mut(3).for_each(|px| {
-            let r = px[0] as f64;
-            let g = px[1] as f64;
-            let b = px[2] as f64;
-            let r2 = m[0][0] * r + m[0][1] * g + m[0][2] * b;
-            let g2 = m[1][0] * r + m[1][1] * g + m[1][2] * b;
-            let b2 = m[2][0] * r + m[2][1] * g + m[2][2] * b;
+            let [r2, g2, b2] =
+                matrix_vector_product(&m, [px[0] as f64, px[1] as f64, px[2] as f64]);
             px[0] = spektrafilm_math::precision::srgb_encode(from_f64(r2).clamp(zero, one));
             px[1] = spektrafilm_math::precision::srgb_encode(from_f64(g2).clamp(zero, one));
             px[2] = spektrafilm_math::precision::srgb_encode(from_f64(b2).clamp(zero, one));
@@ -392,15 +314,5 @@ pub fn scan(
 /// product of 4-decimal-rounded sRGB matrices isn't exactly the
 /// identity in f64.
 fn rgb_to_rgb_identity_matrix(color_space: ColorSpace) -> [[f64; 3]; 3] {
-    let xyz_to_rgb = color_space.xyz_to_rgb();
-    let rgb_to_xyz = color_space.rgb_to_xyz();
-    let mut m = [[0.0f64; 3]; 3];
-    for i in 0..3 {
-        for j in 0..3 {
-            m[i][j] = xyz_to_rgb[i][0] * rgb_to_xyz[0][j]
-                + xyz_to_rgb[i][1] * rgb_to_xyz[1][j]
-                + xyz_to_rgb[i][2] * rgb_to_xyz[2][j];
-        }
-    }
-    m
+    matrix_product(&color_space.xyz_to_rgb(), &color_space.rgb_to_xyz())
 }

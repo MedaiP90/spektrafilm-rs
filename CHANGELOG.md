@@ -26,6 +26,9 @@ version 0.1.2, commit `9dd59b0`.
     - `Profile::{is_film, is_printing, log_sensitivity_f32}` and `Pipeline::print_illuminant_slice`
     - `spectral_service::{load_spectra_lut, load_arctic2026alpha02_lut}` (use the versions with the `_from` ending) and `spectral_service::compute_midgray_normalization`
     - `stages::filming::process` (use `expose` and `develop`), `stages::printing::process` (use `process_with_calibration`), and `stages::scanning::process` (use `scan`)
+- These duplicate items do not exist any more:
+  - `spektrafilm-core`: `mallett::apply` (use `spektrafilm_math::matrix::matrix_vector_product`)
+  - `spektrafilm-math`: `colorspace::chromatic_adaptation_matrix` and `spectral::illuminant_xyz` (use the `_f64` versions)
 - `diffusion::apply_halation_um` and `couplers::compute_exposure_correction` do not have the argument `backend` any more, because they did not use it.
 
 ### Added

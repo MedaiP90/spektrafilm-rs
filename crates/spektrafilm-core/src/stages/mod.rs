@@ -1,3 +1,4 @@
+mod cmy_lut;
 mod debug_compare;
 pub mod filming;
 pub mod printing;

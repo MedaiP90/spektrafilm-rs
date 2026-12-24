@@ -2,18 +2,13 @@
 
 use spektrafilm_math::colorspace::ColorSpace;
 use spektrafilm_math::image::ImageBuf;
+use spektrafilm_math::matrix::matrix_product;
 use spektrafilm_math::spectral::{TcLut, build_rgb_to_adapted_xyz};
 
 use super::WgpuBackend;
 use super::pixel_passes::{DensityCurves, PrintExposure, Scan, SpectralDensity};
 use crate::cpu_backend::CpuBackend;
 use crate::{ComputeBackend, FilmChainParams};
-
-fn matrix_product(left: &[[f64; 3]; 3], right: &[[f64; 3]; 3]) -> [[f64; 3]; 3] {
-    left.map(|row| {
-        [0, 1, 2].map(|c| row[0] * right[0][c] + row[1] * right[1][c] + row[2] * right[2][c])
-    })
-}
 
 impl ComputeBackend for WgpuBackend {
     fn gaussian_blur(&self, img: &ImageBuf, sigma: f32) -> ImageBuf {

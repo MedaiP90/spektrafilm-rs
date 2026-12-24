@@ -295,16 +295,10 @@ fn eval_erf4_bandpass(params: &[f64]) -> Vec<[f64; 3]> {
     let mut window = vec![[0.0f64; 3]; N_WAVELENGTHS];
     for i in 0..N_WAVELENGTHS {
         let wl = spectral::WAVELENGTH_MIN as f64 + (i as f64) * spectral::WAVELENGTH_STEP as f64;
-        let edge_uv = 0.5 * (1.0 + erf((wl - c_uv) / (sigma_uv * sqrt2)));
-        let edge_ir = 0.5 * (1.0 - erf((wl - c_ir) / (sigma_ir * sqrt2)));
+        let edge_uv = 0.5 * (1.0 + libm::erf((wl - c_uv) / (sigma_uv * sqrt2)));
+        let edge_ir = 0.5 * (1.0 - libm::erf((wl - c_ir) / (sigma_ir * sqrt2)));
         let w = edge_uv * edge_ir;
         window[i] = [w, w, w];
     }
     window
-}
-
-/// f64 erf via libm — matches scipy.special.erf at full f64 precision.
-#[inline]
-fn erf(x: f64) -> f64 {
-    libm::erf(x)
 }

@@ -19,6 +19,7 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex, OnceLock};
 
 use spektrafilm_math::colorspace::{self, ColorSpace};
+use spektrafilm_math::matrix::matrix_vector_product;
 
 use crate::params::OutputGamutCompressParams;
 
@@ -75,26 +76,17 @@ const N_H: usize = 720;
 const N_BISECT: usize = 18;
 
 #[inline]
-fn mat_vec(m: &[[f64; 3]; 3], v: [f64; 3]) -> [f64; 3] {
-    [
-        m[0][0] * v[0] + m[0][1] * v[1] + m[0][2] * v[2],
-        m[1][0] * v[0] + m[1][1] * v[1] + m[1][2] * v[2],
-        m[2][0] * v[0] + m[2][1] * v[1] + m[2][2] * v[2],
-    ]
-}
-
-#[inline]
 fn xyz_to_oklab(xyz: [f64; 3]) -> [f64; 3] {
-    let lms = mat_vec(&M1_XYZ_TO_LMS, xyz);
+    let lms = matrix_vector_product(&M1_XYZ_TO_LMS, xyz);
     let lms_ = [lms[0].cbrt(), lms[1].cbrt(), lms[2].cbrt()];
-    mat_vec(&M2_LMS_TO_LAB, lms_)
+    matrix_vector_product(&M2_LMS_TO_LAB, lms_)
 }
 
 #[inline]
 fn oklab_to_xyz(lab: [f64; 3]) -> [f64; 3] {
-    let lms_ = mat_vec(&M2_LAB_TO_LMS, lab);
+    let lms_ = matrix_vector_product(&M2_LAB_TO_LMS, lab);
     let lms = [lms_[0].powi(3), lms_[1].powi(3), lms_[2].powi(3)];
-    mat_vec(&M1_LMS_TO_XYZ, lms)
+    matrix_vector_product(&M1_LMS_TO_XYZ, lms)
 }
 
 // Ottosson 2023 "Lr": a 1D monotonic remap of OkLab L so the lightness scale
@@ -186,7 +178,7 @@ impl Space {
     /// linear RGB of `cube` → perceptual reconstruction coords `[L, a, b]`.
     #[inline]
     fn from_rgb(self, cube: Cube, rgb: [f64; 3]) -> [f64; 3] {
-        let xyz = mat_vec(cube.rgb_to_xyz(), rgb);
+        let xyz = matrix_vector_product(cube.rgb_to_xyz(), rgb);
         match self {
             // oklrab shares OkLab coords; only the C_max lookup index differs.
             Space::Oklch | Space::Oklrab => xyz_to_oklab(xyz),
@@ -200,7 +192,7 @@ impl Space {
             Space::Oklch | Space::Oklrab => oklab_to_xyz(lab),
             Space::Cam16ucs => cam16ucs_to_xyz(lab),
         };
-        mat_vec(cube.xyz_to_rgb(), xyz)
+        matrix_vector_product(cube.xyz_to_rgb(), xyz)
     }
     /// Reconstruction lightness `L` → C_max-table lookup index. Identity except
     /// oklrab, which indexes the table by Ottosson's rebased `Lr`.
@@ -526,7 +518,7 @@ fn cam16_padc_inverse(rgb: [f64; 3]) -> [f64; 3] {
 /// XYZ (Y=1) → CAM16-UCS `(Jp, ap, bp)`.
 fn xyz_to_cam16ucs(xyz: [f64; 3]) -> [f64; 3] {
     let xyz100 = [xyz[0] * 100.0, xyz[1] * 100.0, xyz[2] * 100.0];
-    let rgb = mat_vec(&CAM16_M16, xyz100);
+    let rgb = matrix_vector_product(&CAM16_M16, xyz100);
     let rgb_c = [
         rgb[0] * CAM16_D_RGB[0],
         rgb[1] * CAM16_D_RGB[1],
@@ -589,7 +581,7 @@ fn cam16ucs_to_xyz(jab: [f64; 3]) -> [f64; 3] {
         rgb_c[1] / CAM16_D_RGB[1],
         rgb_c[2] / CAM16_D_RGB[2],
     ];
-    let xyz100 = mat_vec(&CAM16_M16I, rgb);
+    let xyz100 = matrix_vector_product(&CAM16_M16I, rgb);
     [xyz100[0] / 100.0, xyz100[1] / 100.0, xyz100[2] / 100.0]
 }
 

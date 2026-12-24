@@ -2,6 +2,7 @@
 ///
 /// All matrices are row-major: output[i] = dot(matrix[i], input).
 /// Source: IEC 61966-2-1 (sRGB), ICC profiles, CIE standards.
+use crate::matrix::{matrix_product, matrix_vector_product};
 
 /// sRGB → CIE XYZ (D65), assuming linear input.
 /// Matches Python colour-science 4-digit precision for exact parity.
@@ -149,59 +150,6 @@ pub fn xy_to_xyz_f64(x: f64, y: f64) -> [f64; 3] {
     [x / y, 1.0, (1.0 - x - y) / y]
 }
 
-/// Chromatic adaptation from source white to destination white using CAT02.
-/// Computes in f64 internally for precision, returns f32.
-pub fn chromatic_adaptation_matrix(src_white: [f32; 3], dst_white: [f32; 3]) -> [[f32; 3]; 3] {
-    // High-precision CAT02 matrices (f64)
-    const FWD: [[f64; 3]; 3] = [
-        [0.7328, 0.4296, -0.1624],
-        [-0.7036, 1.6975, 0.0061],
-        [0.003, 0.0136, 0.9834],
-    ];
-    const INV: [[f64; 3]; 3] = [
-        [1.096123820835514, -0.278869000218287, 0.182745179382773],
-        [0.454369041975359, 0.473533154307412, 0.072097803717229],
-        [-0.009627608738429, -0.005698031216113, 1.015325639954543],
-    ];
-
-    let sw = [
-        src_white[0] as f64,
-        src_white[1] as f64,
-        src_white[2] as f64,
-    ];
-    let dw = [
-        dst_white[0] as f64,
-        dst_white[1] as f64,
-        dst_white[2] as f64,
-    ];
-
-    // src/dst → LMS
-    let mut src_lms = [0.0f64; 3];
-    let mut dst_lms = [0.0f64; 3];
-    for i in 0..3 {
-        src_lms[i] = FWD[i][0] * sw[0] + FWD[i][1] * sw[1] + FWD[i][2] * sw[2];
-        dst_lms[i] = FWD[i][0] * dw[0] + FWD[i][1] * dw[1] + FWD[i][2] * dw[2];
-    }
-
-    let gain = [
-        dst_lms[0] / src_lms[0],
-        dst_lms[1] / src_lms[1],
-        dst_lms[2] / src_lms[2],
-    ];
-
-    // M_adapt = INV * diag(gain) * FWD
-    let mut result = [[0.0f32; 3]; 3];
-    for i in 0..3 {
-        for j in 0..3 {
-            let sum = INV[i][0] * gain[0] * FWD[0][j]
-                + INV[i][1] * gain[1] * FWD[1][j]
-                + INV[i][2] * gain[2] * FWD[2][j];
-            result[i][j] = sum as f32;
-        }
-    }
-    result
-}
-
 /// Chromatic adaptation in full f64 precision, returning f64 matrix.
 pub fn chromatic_adaptation_matrix_f64(src_white: [f64; 3], dst_white: [f64; 3]) -> [[f64; 3]; 3] {
     const FWD: [[f64; 3]; 3] = [
@@ -255,27 +203,16 @@ fn von_kries(
     fwd: &[[f64; 3]; 3],
     inv: &[[f64; 3]; 3],
 ) -> [[f64; 3]; 3] {
-    let mut src_lms = [0.0f64; 3];
-    let mut dst_lms = [0.0f64; 3];
-    for i in 0..3 {
-        src_lms[i] = fwd[i][0] * src_white[0] + fwd[i][1] * src_white[1] + fwd[i][2] * src_white[2];
-        dst_lms[i] = fwd[i][0] * dst_white[0] + fwd[i][1] * dst_white[1] + fwd[i][2] * dst_white[2];
-    }
+    let src_lms = matrix_vector_product(fwd, src_white);
+    let dst_lms = matrix_vector_product(fwd, dst_white);
     let gain = [
         dst_lms[0] / src_lms[0],
         dst_lms[1] / src_lms[1],
         dst_lms[2] / src_lms[2],
     ];
 
-    let mut result = [[0.0f64; 3]; 3];
-    for i in 0..3 {
-        for j in 0..3 {
-            result[i][j] = inv[i][0] * gain[0] * fwd[0][j]
-                + inv[i][1] * gain[1] * fwd[1][j]
-                + inv[i][2] * gain[2] * fwd[2][j];
-        }
-    }
-    result
+    let scaled_inv = inv.map(|row| [row[0] * gain[0], row[1] * gain[1], row[2] * gain[2]]);
+    matrix_product(&scaled_inv, fwd)
 }
 
 pub const DISPLAY_P3_TO_XYZ_F64: [[f64; 3]; 3] = [
@@ -408,14 +345,14 @@ mod tests {
     fn matrix_times_its_inverse_is_near_identity() {
         for name in COLOR_SPACE_NAMES {
             let space = find_color_space(name).unwrap();
-            let (xyz_to_rgb, rgb_to_xyz) = (space.xyz_to_rgb(), space.rgb_to_xyz());
+            let product = matrix_product(&space.xyz_to_rgb(), &space.rgb_to_xyz());
             for i in 0..3 {
                 for j in 0..3 {
-                    let product: f64 = (0..3).map(|k| xyz_to_rgb[i][k] * rgb_to_xyz[k][j]).sum();
                     let expected = if i == j { 1.0 } else { 0.0 };
                     assert!(
-                        (product - expected).abs() < ROUNDED_MATRIX_TOLERANCE,
-                        "{name} [{i}][{j}]: {product}"
+                        (product[i][j] - expected).abs() < ROUNDED_MATRIX_TOLERANCE,
+                        "{name} [{i}][{j}]: {}",
+                        product[i][j]
                     );
                 }
             }
@@ -489,7 +426,7 @@ mod tests {
 
     #[test]
     fn test_identity_adaptation() {
-        let m = chromatic_adaptation_matrix(D65_XYZ, D65_XYZ);
+        let m = chromatic_adaptation_matrix_f64(D65_XYZ.map(f64::from), D65_XYZ.map(f64::from));
         for i in 0..3 {
             for j in 0..3 {
                 let expected = if i == j { 1.0 } else { 0.0 };

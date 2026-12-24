@@ -22,6 +22,7 @@
 //! `settings.rgb_to_raw_method == "mallett2019"`.
 
 use spektrafilm_math::colorspace::ColorSpace;
+use spektrafilm_math::matrix::matrix_product;
 
 /// sRGB Mallett2019 reflectance basis functions, aligned to 380–780 nm step 5.
 /// Baked from `colour.recovery.MSDS_BASIS_FUNCTIONS_sRGB_MALLETT2019`.
@@ -396,16 +397,6 @@ pub const MALLETT2019_BASIS: [[f64; 3]; 81] = [
 /// Midgray reference reflectance (upstream uses 0.184).
 const MIDGRAY: f64 = 0.184;
 
-fn matmul3(a: [[f64; 3]; 3], b: [[f64; 3]; 3]) -> [[f64; 3]; 3] {
-    let mut out = [[0.0f64; 3]; 3];
-    for i in 0..3 {
-        for j in 0..3 {
-            out[i][j] = a[i][0] * b[0][j] + a[i][1] * b[1][j] + a[i][2] * b[2][j];
-        }
-    }
-    out
-}
-
 /// Core matrix mapping linear-sRGB RGB to film raw (green-midgray normalised).
 ///
 /// `core[m][k] = (Σ_λ basis[λ][k] · illuminant[λ] · sensitivity[λ][m]) / midgray_g`,
@@ -524,29 +515,20 @@ pub fn input_cs_to_srgb(color_space: ColorSpace) -> [[f64; 3]; 3] {
         ColorSpace::Aces2065_1 => M_CS_ACES2065_1,
         // These two have the sRGB white, so CAT02 is the identity.
         ColorSpace::DisplayP3 | ColorSpace::AdobeRgb => {
-            matmul3(ColorSpace::Srgb.xyz_to_rgb(), color_space.rgb_to_xyz())
+            matrix_product(&ColorSpace::Srgb.xyz_to_rgb(), &color_space.rgb_to_xyz())
         }
     }
 }
 
 /// Full per-pixel matrix `core · M_cs` mapping input-colour-space RGB to raw.
 pub fn film_matrix(core: &[[f64; 3]; 3], color_space: ColorSpace) -> [[f64; 3]; 3] {
-    matmul3(*core, input_cs_to_srgb(color_space))
-}
-
-/// Apply a 3×3 raw matrix to one RGB triple: `raw = m · rgb`.
-#[inline]
-pub fn apply(m: &[[f64; 3]; 3], rgb: [f64; 3]) -> [f64; 3] {
-    [
-        m[0][0] * rgb[0] + m[0][1] * rgb[1] + m[0][2] * rgb[2],
-        m[1][0] * rgb[0] + m[1][1] * rgb[1] + m[1][2] * rgb[2],
-        m[2][0] * rgb[0] + m[2][1] * rgb[1] + m[2][2] * rgb[2],
-    ]
+    matrix_product(core, &input_cs_to_srgb(color_space))
 }
 
 #[cfg(test)]
 mod parity_tests {
     use super::*;
+    use spektrafilm_math::matrix::matrix_vector_product;
     use std::path::{Path, PathBuf};
 
     fn data_dir() -> PathBuf {
@@ -569,7 +551,7 @@ mod parity_tests {
             ColorSpace::Rec2020,
             ColorSpace::Aces2065_1,
         ] {
-            let white = apply(&input_cs_to_srgb(color_space), [1.0; 3]);
+            let white = matrix_vector_product(&input_cs_to_srgb(color_space), [1.0; 3]);
             for value in white {
                 // The stored matrices are rounded to 4 or 5 decimals.
                 assert!((value - 1.0).abs() < 1e-3, "{color_space:?}: {white:?}");
@@ -591,7 +573,10 @@ mod parity_tests {
             ColorSpace::Aces2065_1,
         ] {
             let adapt = chromatic_adaptation_matrix_f64(color_space.white_xyz(), srgb.white_xyz());
-            let calculated = matmul3(srgb.xyz_to_rgb(), matmul3(adapt, color_space.rgb_to_xyz()));
+            let calculated = matrix_product(
+                &srgb.xyz_to_rgb(),
+                &matrix_product(&adapt, &color_space.rgb_to_xyz()),
+            );
             let python = input_cs_to_srgb(color_space);
             for i in 0..3 {
                 for j in 0..3 {
@@ -640,7 +625,7 @@ mod parity_tests {
             ),
         ];
         for (rgb, want) in srgb_cases {
-            let got = apply(&srgb, rgb);
+            let got = matrix_vector_product(&srgb, rgb);
             for c in 0..3 {
                 assert!(
                     (got[c] - want[c]).abs() <= 1e-9 + 1e-9 * want[c].abs(),
@@ -671,7 +656,7 @@ mod parity_tests {
             ),
         ];
         for (rgb, want) in pp_cases {
-            let got = apply(&pp, rgb);
+            let got = matrix_vector_product(&pp, rgb);
             for c in 0..3 {
                 assert!(
                     (got[c] - want[c]).abs() <= 1e-9 + 1e-9 * want[c].abs(),

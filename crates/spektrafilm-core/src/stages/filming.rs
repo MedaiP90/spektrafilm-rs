@@ -6,22 +6,14 @@ use rayon::prelude::*;
 use spektrafilm_gpu::ComputeBackend;
 use spektrafilm_math::colorspace::ColorSpace;
 use spektrafilm_math::image::ImageBuf;
+use spektrafilm_math::matrix::matrix_vector_product;
 use spektrafilm_math::precision::{from_f32, from_f64, to_f32};
 use spektrafilm_math::spectral::TcLut;
+use spektrafilm_math::timing::{print_stage_timing, stage_timings_enabled};
 use std::time::Instant;
 
 use crate::params::RuntimeParams;
 use crate::profile::Profile;
-
-fn stage_timings_enabled() -> bool {
-    std::env::var_os("SPEKTRAFILM_STAGE_TIMINGS").is_some()
-}
-
-fn print_stage_timing(enabled: bool, stage: &str, start: Instant) {
-    if enabled {
-        eprintln!("stage {stage}: {} ms", start.elapsed().as_millis());
-    }
-}
 
 /// Compute pixel size in micrometers from film format and image dimensions.
 pub fn pixel_size_um(film_format_mm: f32, width: u32, height: u32) -> f32 {
@@ -264,7 +256,7 @@ fn apply_mallett_matrix(image: &ImageBuf, m: &[[f64; 3]; 3]) -> ImageBuf {
         .zip(image.data.par_chunks_exact(3))
         .for_each(|(dst, src)| {
             let rgb = [src[0] as f64, src[1] as f64, src[2] as f64];
-            let v = crate::mallett::apply(m, rgb);
+            let v = matrix_vector_product(m, rgb);
             dst[0] = from_f64(v[0]);
             dst[1] = from_f64(v[1]);
             dst[2] = from_f64(v[2]);

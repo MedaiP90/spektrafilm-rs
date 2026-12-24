@@ -32,6 +32,28 @@ pub fn interp_1d(x: &[f32], y: &[f32], xq: f32) -> f32 {
     y[i] + t * (y[i + 1] - y[i])
 }
 
+/// `numpy.interp` for one value: clamped piecewise-linear interpolation. `x`
+/// must be sorted and must not be empty.
+///
+/// This is not the f64 version of `interp_1d`. At a point of the table, it uses
+/// the segment before the point, so the last bit of a result can be different.
+pub fn interp_clamped(x: &[f64], y: &[f64], xq: f64) -> f64 {
+    let last = x.len() - 1;
+    if xq <= x[0] {
+        return y[0];
+    }
+    if xq >= x[last] {
+        return y[last];
+    }
+    for i in 1..x.len() {
+        if xq <= x[i] {
+            let t = (xq - x[i - 1]) / (x[i] - x[i - 1]);
+            return y[i - 1] + t * (y[i] - y[i - 1]);
+        }
+    }
+    y[last]
+}
+
 /// Fast image interpolation: for each pixel, look up each channel in a table
 /// with one x-axis for the three channels.
 ///
@@ -158,6 +180,14 @@ mod tests {
         let y = vec![5.0, 15.0];
         assert_eq!(interp_1d(&x, &y, -1.0), 5.0);
         assert_eq!(interp_1d(&x, &y, 2.0), 15.0);
+    }
+
+    #[test]
+    fn interp_clamped_interpolates_and_clamps() {
+        let x = [0.0, 1.0, 3.0];
+        let y = [5.0, 15.0, 35.0];
+        let results = [-1.0, 0.5, 1.0, 2.0, 4.0].map(|xq| interp_clamped(&x, &y, xq));
+        assert_eq!(results, [5.0, 10.0, 15.0, 25.0, 35.0]);
     }
 
     #[test]

@@ -28,7 +28,7 @@
 
 use spektrafilm_gpu::cpu_backend::scan_log_xyz_cpu;
 use spektrafilm_math::image::ImageBuf;
-use spektrafilm_math::interp::fast_interp_image_f64;
+use spektrafilm_math::interp::{fast_interp_image_f64, interp_clamped};
 use spektrafilm_math::precision::from_f64;
 use spektrafilm_math::spectral::{self, CMF_Y_F64};
 
@@ -165,15 +165,15 @@ impl ColorReference {
         // Positive film: density falls with exposure, so Python negates both
         // axes to feed np.interp an ascending x.
         let neg_curve: Vec<f64> = density_curve_av.iter().map(|d| -d).collect();
-        let le_corrected = -interp(
+        let le_corrected = -interp_clamped(
+            &neg_curve,
+            &log_exposure,
             -(density_midgray_corrected - density_min_av),
-            &neg_curve,
-            &log_exposure,
         );
-        let le_midgray = -interp(
-            -(density_midgray - density_min_av),
+        let le_midgray = -interp_clamped(
             &neg_curve,
             &log_exposure,
+            -(density_midgray - density_min_av),
         );
         let exposure_correction = 10f64.powf(le_corrected - le_midgray);
 
@@ -271,15 +271,15 @@ impl ColorReference {
         let density_midgray_corrected = -(midgray_corrected.log10());
         let density_curve_av = nanmean_per_step(&print_curves);
         let density_min_av = nanmean(&print_base_density);
-        let le_corrected = interp(
+        let le_corrected = interp_clamped(
+            &density_curve_av,
+            &log_exposure,
             density_midgray_corrected - density_min_av,
-            &density_curve_av,
-            &log_exposure,
         );
-        let le_midgray = interp(
-            density_midgray - density_min_av,
+        let le_midgray = interp_clamped(
             &density_curve_av,
             &log_exposure,
+            density_midgray - density_min_av,
         );
         let exposure_correction = 10f64.powf(le_corrected - le_midgray);
 
@@ -375,7 +375,7 @@ fn develop_single(
 }
 
 /// numpy.nanmax over rows, per channel (`nanmax(curves, axis=0)`).
-fn nanmax_per_channel(curves: &[[f64; 3]]) -> [f64; 3] {
+pub(crate) fn nanmax_per_channel(curves: &[[f64; 3]]) -> [f64; 3] {
     let mut m = [f64::NEG_INFINITY; 3];
     for row in curves {
         for c in 0..3 {
@@ -433,24 +433,6 @@ fn remove_srgb_cctf(v: f64) -> f64 {
         ((v + 0.055) / 1.055).powf(2.4)
     };
     ROUNDTRIP * eotf
-}
-
-/// numpy.interp: clamped piecewise-linear interpolation, `xp` ascending.
-fn interp(x: f64, xp: &[f64], fp: &[f64]) -> f64 {
-    let n = xp.len();
-    if x <= xp[0] {
-        return fp[0];
-    }
-    if x >= xp[n - 1] {
-        return fp[n - 1];
-    }
-    for i in 1..n {
-        if x <= xp[i] {
-            let t = (x - xp[i - 1]) / (xp[i] - xp[i - 1]);
-            return fp[i - 1] + t * (fp[i] - fp[i - 1]);
-        }
-    }
-    fp[n - 1]
 }
 
 #[cfg(test)]

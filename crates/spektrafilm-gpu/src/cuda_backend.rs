@@ -13,6 +13,7 @@ use cudarc::driver::{
 };
 use cudarc::nvrtc::compile_ptx;
 use spektrafilm_math::image::ImageBuf;
+use spektrafilm_math::matrix::matrix_product;
 use spektrafilm_math::precision::Scalar;
 
 use crate::{ComputeBackend, FilmChainParams, FrontPass, cpu_backend};
@@ -1837,15 +1838,7 @@ impl CudaBackend {
         let n_wl = channel_density.len();
         let n_pixels = density_cmy.pixel_count() as u32;
 
-        let mut combined = [[0.0f64; 3]; 3];
-        for i in 0..3 {
-            for j in 0..3 {
-                combined[i][j] = xyz_to_rgb[i][0] * cat[0][j]
-                    + xyz_to_rgb[i][1] * cat[1][j]
-                    + xyz_to_rgb[i][2] * cat[2][j];
-            }
-        }
-        let matrix = matrix_f32(&combined);
+        let matrix = matrix_f32(&matrix_product(xyz_to_rgb, cat));
 
         let (mut cd_flat, mut bd) = sanitize_spectral_inputs(channel_density, base_density, n_wl);
         bd.resize(n_wl, 0.0);

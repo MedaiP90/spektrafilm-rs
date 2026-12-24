@@ -1,6 +1,7 @@
 use crate::colorspace::{self, ColorSpace};
 use crate::image::ImageBuf;
 use crate::lut;
+use crate::matrix::{matrix_product, matrix_vector_product};
 use byteorder::{LittleEndian, ReadBytesExt};
 /// Spectral upsampling (Hanatos2025 method) and spectral constants.
 ///
@@ -1029,53 +1030,11 @@ pub fn tc_to_xy(tx: f64, ty: f64) -> (f64, f64) {
     (x_out, y_out)
 }
 
-/// Pre-computed illuminant XYZ white points (Y=1) matching Python exactly.
-/// Computed from: sum(illuminant * CMF) / sum(illuminant * CMF_Y) in f64 in Python.
-const D50_ILLUMINANT_XYZ: [f32; 3] = [0.964220, 1.0, 0.825210]; // from colour-science
-const D55_ILLUMINANT_XYZ: [f32; 3] = [0.956791, 1.0, 0.921367]; // exact Python value
-const D65_ILLUMINANT_XYZ: [f32; 3] = [0.950456, 1.0, 1.089058]; // from sRGB whitepoint
-
 /// f64 pre-computed illuminant XYZ. Exactly matches Python's `_illuminant_to_xy`
 /// → `(x/y, 1, (1-x-y)/y)` chain, computed at full f64 precision.
 const D50_ILLUMINANT_XYZ_F64: [f64; 3] = [0.96419686124892201, 1.0, 0.82512259200404314];
 const D55_ILLUMINANT_XYZ_F64: [f64; 3] = [0.9567908993343901, 1.0, 0.92136745658606822];
 const D65_ILLUMINANT_XYZ_F64: [f64; 3] = [0.95042966940215057, 1.0, 1.0888005470297513];
-
-/// Compute the reference illuminant's XYZ (for CAT02 target white).
-/// Uses f64 accumulation. Illuminant values are upcast from f32 source.
-/// For maximum precision, the illuminant constants should be stored at full
-/// Python f64 precision — our f32 constants lose ~1e-7 per value which
-/// accumulates to ~3e-6 in the final XYZ after 81 wavelengths.
-pub fn illuminant_xyz(illuminant: &[f32]) -> [f32; 3] {
-    // Match known illuminants by first value to use pre-computed XYZ
-    if illuminant.len() == N_WAVELENGTHS {
-        if (illuminant[0] - ILLUMINANT_D55[0]).abs() < 1e-6 {
-            return D55_ILLUMINANT_XYZ;
-        }
-        if (illuminant[0] - ILLUMINANT_D65[0]).abs() < 1e-6 {
-            return D65_ILLUMINANT_XYZ;
-        }
-        if (illuminant[0] - ILLUMINANT_D50[0]).abs() < 1e-6 {
-            return D50_ILLUMINANT_XYZ;
-        }
-    }
-
-    // Fallback: compute from SPD (f64 accumulation)
-    let n = illuminant.len().min(N_WAVELENGTHS);
-    let mut xyz = [0.0f64; 3];
-    for i in 0..n {
-        xyz[0] += illuminant[i] as f64 * CMF_X[i] as f64;
-        xyz[1] += illuminant[i] as f64 * CMF_Y[i] as f64;
-        xyz[2] += illuminant[i] as f64 * CMF_Z[i] as f64;
-    }
-    if xyz[1] > 0.0 {
-        let s = 1.0 / xyz[1];
-        xyz[0] *= s;
-        xyz[1] = 1.0;
-        xyz[2] *= s;
-    }
-    [xyz[0] as f32, xyz[1] as f32, xyz[2] as f32]
-}
 
 /// Compute the illuminant's xy chromaticity from its SPD (f64 precision).
 pub fn illuminant_to_xy(illuminant: &[f32]) -> (f64, f64) {
@@ -1151,15 +1110,7 @@ pub fn build_rgb_to_adapted_xyz(
         colorspace::chromatic_adaptation_matrix_f64(src_white, dst_white)
     };
 
-    let mut out = [[0.0f64; 3]; 3];
-    for i in 0..3 {
-        for j in 0..3 {
-            out[i][j] = adapt[i][0] * rgb_to_xyz[0][j]
-                + adapt[i][1] * rgb_to_xyz[1][j]
-                + adapt[i][2] * rgb_to_xyz[2][j];
-        }
-    }
-    out
+    matrix_product(&adapt, &rgb_to_xyz)
 }
 
 /// Apply a 2D TC LUT to an image using bicubic interpolation.
@@ -1207,25 +1158,8 @@ pub fn hanatos2025_rgb_to_raw_prepared(
         .par_chunks_exact_mut(3)
         .zip(image.data.par_chunks_exact(3))
         .for_each(|(out, px)| {
-            let r = px[0] as f64;
-            let g = px[1] as f64;
-            let b_in = px[2] as f64;
-            let xyz_native = [
-                rgb_to_xyz[0][0] * r + rgb_to_xyz[0][1] * g + rgb_to_xyz[0][2] * b_in,
-                rgb_to_xyz[1][0] * r + rgb_to_xyz[1][1] * g + rgb_to_xyz[1][2] * b_in,
-                rgb_to_xyz[2][0] * r + rgb_to_xyz[2][1] * g + rgb_to_xyz[2][2] * b_in,
-            ];
-            let xyz = [
-                adapt[0][0] * xyz_native[0]
-                    + adapt[0][1] * xyz_native[1]
-                    + adapt[0][2] * xyz_native[2],
-                adapt[1][0] * xyz_native[0]
-                    + adapt[1][1] * xyz_native[1]
-                    + adapt[1][2] * xyz_native[2],
-                adapt[2][0] * xyz_native[0]
-                    + adapt[2][1] * xyz_native[1]
-                    + adapt[2][2] * xyz_native[2],
-            ];
+            let rgb = [px[0] as f64, px[1] as f64, px[2] as f64];
+            let xyz = matrix_vector_product(adapt, matrix_vector_product(rgb_to_xyz, rgb));
             let brightness = xyz[0] + xyz[1] + xyz[2];
             if brightness <= 1e-10 {
                 out[0] = crate::precision::from_f64(0.0);
