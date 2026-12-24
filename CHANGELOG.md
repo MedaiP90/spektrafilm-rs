@@ -33,6 +33,7 @@ version 0.1.2, commit `9dd59b0`.
 
 ### Added
 
+- `RuntimeParams::ignored_non_default_names` lists the parameters that the engine ignores and whose value is not the default. The engine logs one warning with these names when it builds a pipeline. `Pipeline::with_params` does not log it.
 - `WgpuBackend::from_device` uses the wgpu device of the application. Its documentation lists the necessary limits.
 - `WgpuBackend::error_reporter` returns a `GpuErrorReporter`. The application calls it from its own GPU error handlers, so that the backend can continue on the CPU after a failure.
 - `GpuError::LimitTooLow` gives the limit name, the necessary value, and the present value.

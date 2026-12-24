@@ -44,6 +44,7 @@ Python reference: [andreavolpato/spektrafilm](https://github.com/andreavolpato/s
 - **Profile list and output path.** `list_profiles` lists all films and papers. `ProfileInfo::output_path` tells if a film needs a print, and on which stock, or a direct scan.
 - **Library functions.** Some public functions of the lower-level modules have new parameters, now return a `Result`, or do not exist any more. The changelog lists them.
 - **Image files in the GUI.** The GUI now loads and saves images with the same code as the command line tool. Some pixels of a saved image change by one level. **Save…** can also write JPEG, and the file dialog shows all supported RAW formats. An unknown file extension is now an error. Before, the GUI saved such a file as PNG.
+- **Ignored parameters.** The engine accepts some parameters that it does not use, for example `settings.preview_mode`. It now logs one warning with their names if their value is not the default.
 - **Tests.** New tests compare 20 color films with the Python reference, and the GPU with the CPU. They run on GitHub for Linux, Windows, and macOS.
 
 ### Use as a library

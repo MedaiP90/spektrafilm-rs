@@ -1710,8 +1710,6 @@ fn preview_pipeline_cache_key(film_name: &str, print_name: &str, params: &Runtim
         "settings": {
             "rgb_to_raw_method": params.settings.rgb_to_raw_method,
             "apply_hanatos2025_adaptation_window": params.settings.apply_hanatos2025_adaptation_window,
-            "apply_hanatos2025_adaptation_surface": params.settings.apply_hanatos2025_adaptation_surface,
-            "spectral_gaussian_blur": params.settings.spectral_gaussian_blur,
             "lut_resolution": params.settings.lut_resolution,
             "neutral_print_filters_from_database": params.settings.neutral_print_filters_from_database,
             "use_cat16": params.settings.use_cat16,

@@ -214,6 +214,7 @@ impl Pipeline {
     /// Returns an error if the name of a light source or of a color space
     /// is unknown.
     pub fn new(film: Profile, print: Profile, params: RuntimeParams) -> Result<Self, String> {
+        params.warn_about_ignored();
         // B&W profiles must be resolved on every construction path —
         // an unresolved family would read development-time columns as
         // R/G/B channels.
@@ -276,6 +277,7 @@ impl Pipeline {
         mut params: RuntimeParams,
         source: &dyn DataSource,
     ) -> Result<Self, String> {
+        params.warn_about_ignored();
         // B&W profiles: collapse the development-time family to the selected
         // time and broadcast the single channel onto the 3-channel engine
         // layout. Must happen before anything reads the profile data.

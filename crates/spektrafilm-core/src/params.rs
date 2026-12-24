@@ -408,7 +408,7 @@ impl Default for DirCouplersParams {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct GlareParams {
     #[serde(default = "default_true")]
     pub active: bool,
@@ -722,6 +722,90 @@ impl Default for RuntimeParams {
     }
 }
 
+impl RuntimeParams {
+    /// Names of the parameters that the engine ignores and whose value is not the default.
+    ///
+    /// The engine accepts these parameters only so that old parameter files continue to load.
+    pub fn ignored_non_default_names(&self) -> Vec<&'static str> {
+        let default = Self::default();
+        [
+            (
+                "camera.filter_uv",
+                self.camera.filter_uv != default.camera.filter_uv,
+            ),
+            (
+                "camera.filter_ir",
+                self.camera.filter_ir != default.camera.filter_ir,
+            ),
+            (
+                "enlarger.lens_blur",
+                self.enlarger.lens_blur != default.enlarger.lens_blur,
+            ),
+            (
+                "film_render.glare",
+                self.film_render.glare != default.film_render.glare,
+            ),
+            (
+                "film_render.grain.sublayers_active",
+                self.film_render.grain.sublayers_active
+                    != default.film_render.grain.sublayers_active,
+            ),
+            (
+                "film_render.grain.agx_particle_scale_layers",
+                self.film_render.grain.agx_particle_scale_layers
+                    != default.film_render.grain.agx_particle_scale_layers,
+            ),
+            (
+                "film_render.grain.blur_dye_clouds_um",
+                self.film_render.grain.blur_dye_clouds_um
+                    != default.film_render.grain.blur_dye_clouds_um,
+            ),
+            (
+                "film_render.grain.micro_structure",
+                self.film_render.grain.micro_structure != default.film_render.grain.micro_structure,
+            ),
+            ("io.crop", self.io.crop != default.io.crop),
+            (
+                "io.crop_center",
+                self.io.crop_center != default.io.crop_center,
+            ),
+            ("io.crop_size", self.io.crop_size != default.io.crop_size),
+            (
+                "settings.apply_hanatos2025_adaptation_surface",
+                self.settings.apply_hanatos2025_adaptation_surface
+                    != default.settings.apply_hanatos2025_adaptation_surface,
+            ),
+            (
+                "settings.spectral_gaussian_blur",
+                self.settings.spectral_gaussian_blur != default.settings.spectral_gaussian_blur,
+            ),
+            (
+                "settings.use_fast_stats",
+                self.settings.use_fast_stats != default.settings.use_fast_stats,
+            ),
+            (
+                "settings.preview_max_size",
+                self.settings.preview_max_size != default.settings.preview_max_size,
+            ),
+            (
+                "settings.preview_mode",
+                self.settings.preview_mode != default.settings.preview_mode,
+            ),
+        ]
+        .into_iter()
+        .filter_map(|(name, is_changed)| is_changed.then_some(name))
+        .collect()
+    }
+
+    /// Log one warning if a parameter has a value that the engine ignores.
+    pub(crate) fn warn_about_ignored(&self) {
+        let ignored = self.ignored_non_default_names();
+        if !ignored.is_empty() {
+            tracing::warn!(parameters = ?ignored, "the engine ignores these parameters");
+        }
+    }
+}
+
 // Default value helpers
 fn default_bpm() -> String {
     "black_pro_mist".into()
@@ -809,4 +893,25 @@ fn default_17() -> u32 {
 }
 fn default_640() -> u32 {
     640
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_changed_ignored_parameters_are_listed() {
+        assert!(
+            RuntimeParams::default()
+                .ignored_non_default_names()
+                .is_empty()
+        );
+
+        let changed: RuntimeParams =
+            serde_json::from_str(r#"{"settings":{"preview_mode":true}}"#).unwrap();
+        assert_eq!(
+            changed.ignored_non_default_names(),
+            ["settings.preview_mode"]
+        );
+    }
 }
