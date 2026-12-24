@@ -4,7 +4,9 @@ This file lists the changes of this fork. The fork starts from
 [turbasvin/spektrafilm-rs](https://github.com/turbasvin/spektrafilm-rs)
 version 0.1.2, commit `9dd59b0`.
 
-## Unreleased
+## 0.2.0-inverso.1
+
+The Python reference did not change since version 0.1.2-inverso.1.
 
 ### Changes that can break a caller
 
@@ -16,7 +18,13 @@ version 0.1.2, commit `9dd59b0`.
   let ev = measure_autoexposure_ev(&image, &metering_matrix(color_space), AutoExposureMethod::CenterWeighted);
   ```
 
-- The functions that gave a `String` as the error now give an enum: `spektrafilm_core::Error` or `spektrafilm_math::Error`. For example, `Pipeline::new_with_source`, `Pipeline::new_with_spectral`, `Pipeline::with_params`, `find_color_space`, and `find_illuminant`. The enums are `#[non_exhaustive]`, so a `match` needs a `_` arm.
+- The functions that gave a `String` as the error now give an enum: `spektrafilm_core::Error` or `spektrafilm_math::Error`. The enums are `#[non_exhaustive]`, so a `match` needs a `_` arm. These functions changed:
+  - `Pipeline::new_with_source`, `Pipeline::new_with_spectral`, and `Pipeline::with_params`
+  - `InputGamutCompress::build`, `enlarger_filtered_illuminant_f64`, `compute_preflash_raw`, and `morph_density_curves`
+  - `load_spectra_lut_from` and `load_arctic2026alpha02_lut_from`
+  - `find_color_space` and `find_illuminant`, which give `spektrafilm_math::Error`
+
+  Example for a caller:
 
   ```rust
   #[derive(Debug, thiserror::Error)]
@@ -28,7 +36,7 @@ version 0.1.2, commit `9dd59b0`.
   let pipeline = Pipeline::new_with_source(film, print, params, &EmbeddedSource)?;
   ```
 
-- `spektrafilm_core::Error` replaces `ProfileError` and `DataError`. `spektrafilm_math::Error` replaces `NpyError`. A custom `DataSource` must return `Error::ReadData`:
+- `spektrafilm_core::Error` replaces `ProfileError` and `DataError`. `spektrafilm_math::Error` replaces `NpyError`. This changes `load_profile`, `load_profile_by_name`, `load_profile_from`, `list_profiles`, `ListedProfile::info`, the trait `DataSource`, and `load_npy_f32`. A custom `DataSource` must return `Error::ReadData`:
 
   | Before | Now |
   |---|---|
@@ -64,9 +72,9 @@ version 0.1.2, commit `9dd59b0`.
 - `GamutGpuParams` has two new fields, `rgb_to_xyz` and `xyz_to_rgb`, with the matrices of the output color space.
 - These items had no production use and do not exist any more:
   - `spektrafilm-gpu`: the type `Lut3D` and the `ComputeBackend` methods `colorspace_convert`, `cctf_encode_srgb`, `cctf_decode_srgb`, `table_lookup`, and `lut3d_interp`. A custom backend must remove these methods.
-  - `spektrafilm-model`: the modules `emulsion` and `illuminants`, `glare::add_glare` (use `add_glare_with_amount`), `density_curves::interpolate_density`, and `density_curves::interpolate_exposure_to_density` (use `interpolate_exposure_to_density_f64`).
+  - `spektrafilm-model`: the modules `emulsion` and `illuminants` with all their functions (no replacement), `glare::add_glare` (use `add_glare_with_amount`), `density_curves::interpolate_density`, and `density_curves::interpolate_exposure_to_density` (use `interpolate_exposure_to_density_f64`).
   - `spektrafilm-math`:
-    - the module `stats`
+    - the module `stats` with all its functions (no replacement)
     - `lut::trilinear_3d` and `lut::bicubic_2d` (use `bicubic_2d_f64`)
     - `interp::{interp_uniform, interp_uniform_3ch, fast_interp_image, fast_interp_image_perchannel}` (use the `_f64` versions of the image functions)
     - `colorspace::{CAT02_FORWARD, CAT02_INVERSE, SRGB_WHITE_XY, rgb_to_rgb_matrix, mat3_mul, xy_to_xyz}` (use `xy_to_xyz_f64`)
@@ -97,12 +105,30 @@ version 0.1.2, commit `9dd59b0`.
   | `density_curves::normalize_density_curves_f64` | `density_curves::normalize_density_curves`, for `f32` and `f64` |
   | `density_curves::max_density_f64` | `density_curves::max_density`, for `f32` and `f64` |
 
+- `export-lut` accepts only a `--size` from 2 to 256.
+- **Save…** in the GUI gives an error for an unknown file extension. Before, it wrote a PNG file.
+
 ### Changes in the image
 
+- `export-lut` made LUTs with wrong colors, because it did not use the spectral upsampling and the print calibration. For example, the gray points of a Kodak Portra 400 LUT were too dark and green. The LUTs now use the same calibration as a render. Glare, lens blur, and the unsharp mask are off, because a LUT maps each color alone. Make your old LUT files again.
+- The GUI now rounds the pixel values of a saved image as the command line tool does: a tie goes to the even number. Some pixels change by one level.
 - On Linux and Windows, the CPU path uses a faster function for powers of 10. The last bits of the result can change. macOS still uses Accelerate.
+
+### Speed
+
+The CPU path is faster with the default parameters, but a little slower with the enlarger and scanner tables. These are the median times of 5 renders of a 3000x2000 image with Kodak Portra 400, on Linux with a Core i7-10710U (12 threads) and the f32 build:
+
+| Parameters | 0.1.2-inverso.1 | 0.2.0-inverso.1 |
+|---|---|---|
+| Default | 7.8 s | 6.9 s |
+| `use_enlarger_lut` and `use_scanner_lut` on | 3.4 s | 3.6 s |
+
+The printing and scanning stages are faster. The film exposure stage needs about 0.12 s more, and the DIR couplers need about 0.06 s more.
 
 ### Added
 
+- The crate `spektrafilm-image-io` loads RAW, TIFF, and PNG files, and saves TIFF, PNG, and JPEG files. The command line tool and the GUI use it.
+- **Save…** in the GUI can write JPEG files.
 - `RuntimeParams::ignored_non_default_names` lists the parameters that the engine ignores and whose value is not the default. The engine logs one warning with these names when it builds a pipeline. `Pipeline::with_params` does not log it.
 - `WgpuBackend::from_device` uses the wgpu device of the application. Its documentation lists the necessary limits.
 - `WgpuBackend::error_reporter` returns a `GpuErrorReporter`. The application calls it from its own GPU error handlers, so that the backend can continue on the CPU after a failure.
@@ -116,7 +142,15 @@ version 0.1.2, commit `9dd59b0`.
 - A coupler `diffusion_size_um` of 0 now also disables the tail of the blur on the GPU backends, as on the CPU.
 - `interp_1d` gives NaN for a NaN input. Before, it panicked. A caller does not need a change.
 - The CUDA backend no longer reads after the end of a table. If the length of a table or of the image data is incorrect, the backend logs a warning and the CPU does the work.
+- The CUDA backend keeps the values outside 0 to 1 when the output gamut compression is on. Before, it cut them off before the compression.
+- If the CUDA or NVRTC library is not installed, the engine uses a different backend. Before, it panicked.
 - A density curve gamma of 0 on the CUDA backend now keeps the shape of the curves, as on the wgpu backend.
+
+The CUDA corrections were compiled, but not tested on a CUDA device.
+
+### Known limits
+
+See [Known limits](README.md#known-limits) in the README.
 
 ## 0.1.2-inverso.1
 

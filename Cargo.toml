@@ -11,7 +11,7 @@ members = [
 ]
 
 [workspace.package]
-version = "0.1.2-inverso.1"
+version = "0.2.0-inverso.1"
 edition = "2024"
 license = "GPL-3.0-only"
 rust-version = "1.88"

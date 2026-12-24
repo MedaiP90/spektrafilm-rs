@@ -11,7 +11,7 @@
 
 A Rust port of [andreavolpato/spektrafilm](https://github.com/andreavolpato/spektrafilm) — a spectral simulator for analogue colour film and the print-and-scan chain.
 
-The same spectral integration the original Python project does (RGB → film dye density → enlarger illuminant → print paper → scanner RGB), reimplemented in Rust with a GPU preview and a parity-faithful CPU export. The point of the port is **bit-identical output to the Python reference** at f64 precision while running in a fraction of the wall time.
+The same spectral integration the original Python project does (RGB → film dye density → enlarger illuminant → print paper → scanner RGB), reimplemented in Rust with a GPU preview and a CPU export. The goal of the original port was bit-identical output to the Python reference at f64 precision. This fork does not promise an exact match. Its tests keep the CPU output within 0.05 levels of 255 of the reference (see [Parity](#parity)).
 
 ---
 
@@ -28,7 +28,7 @@ Python reference: [andreavolpato/spektrafilm](https://github.com/andreavolpato/s
 - **Provia and Velvia.** Fujifilm Provia 100F and Velvia 100 now use their own DIR coupler values, as in the Python reference. Before, they used the general slide film values.
 - **No glare on direct film scans.** Viewing glare now applies only to prints, as in the Python reference. Before, it made the deep shadows of film scans too bright.
 - **Tungsten and projector light sources.** Kodak Vision3 200T and 500T now use tungsten light for the exposure. Prints on Kodak 2383 and 2393 now use the cinema projector light for viewing. Before, the port used daylight, and the tungsten films had a strong blue cast.
-- **Unknown light sources.** An unknown light source name is now an error. `Pipeline::new` and `Pipeline::with_params` now return a `Result`, as `Pipeline::new_with_spectral` does.
+- **Unknown light sources.** An unknown light source name is now an error. `Pipeline::with_params` now returns a `Result`, as `Pipeline::new_with_spectral` does.
 - **Display P3 and Adobe RGB output.** `io.output_color_space` now accepts `Display P3` and `Adobe RGB (1998)`, also with gamut compression. Set `io.output_cctf_encoding` to `false` for these spaces and encode the image yourself, because the pipeline has only the sRGB curve. The GPU also makes these images.
 - **Unknown color spaces.** An unknown input or output color space name is now an error. Before, the port used ProPhoto RGB for the input and the sRGB matrix for the output, and gave no message.
 - **ProPhoto RGB input.** The ProPhoto RGB input matrix now has the same values as the Python reference. The colors of ProPhoto RGB images change a little.
@@ -43,11 +43,13 @@ Python reference: [andreavolpato/spektrafilm](https://github.com/andreavolpato/s
 - **Data in the binary.** The new Cargo feature `embedded-data` of `spektrafilm-core` puts the profiles, the neutral filter database, and the default spectral table in the binary (about 12.5 MB). Use `EmbeddedSource` with `Pipeline::new_with_source`. The `arctic2026alpha02` method still needs the data folder. The profiles have the license CC BY-SA 4.0, so your application must show this license and the credit to Andrea Volpato.
 - **Profile list and output path.** `list_profiles` lists all films and papers. `ProfileInfo::output_path` tells if a film needs a print, and on which stock, or a direct scan.
 - **Library functions.** Some public functions of the lower-level modules have new parameters, now return a `Result`, or do not exist any more. The changelog lists them.
+- **LUT export.** `export-lut` now uses the same calibration as a render. Before, its colors were wrong, so make your old LUT files again.
+- **CUDA corrections.** The CUDA backend no longer reads after the end of a table, keeps the values that the gamut compression needs, and does not panic if a CUDA library is missing. These corrections were compiled, but not tested on a CUDA device.
 - **Image files in the GUI.** The GUI now loads and saves images with the same code as the command line tool. Some pixels of a saved image change by one level. **Save…** can also write JPEG, and the file dialog shows all supported RAW formats. An unknown file extension is now an error. Before, the GUI saved such a file as PNG.
 - **Ignored parameters.** The engine accepts some parameters that it does not use, for example `settings.preview_mode`. It now logs one warning with their names if their value is not the default.
 - **Unknown setting names.** An unknown metering method, diffusion filter family, or gamut compression algorithm in a parameter file is now an error that shows the permitted names. Before, the engine used 0 EV or disabled the filter or the compression.
 - **Error messages.** The library functions give typed errors in place of text. The command line tool and the GUI show an error with all its causes. Before, the GUI did not show the cause when an image file could not be loaded or saved.
-- **Faster CPU render.** On Linux and Windows, the CPU path uses a faster function for powers of 10. The last bits of the result can differ from the Python reference, but the limits of the parity tests did not change.
+- **CPU speed.** On Linux and Windows, the CPU path uses a faster function for powers of 10. A render with the default parameters is faster, but a render with the enlarger and scanner tables is a little slower (see [Performance](#performance)). The last bits of the result can differ from the Python reference, but the limits of the parity tests did not change.
 - **Tests.** New tests compare 20 color films with the Python reference, and the GPU with the CPU. They run on GitHub for Linux, Windows, and macOS.
 
 ### Use as a library
@@ -56,7 +58,7 @@ Use the tag, not a branch name, because a branch can change:
 
 ```toml
 [dependencies]
-spektrafilm-core = { git = "https://github.com/MedaiP90/spektrafilm-rs", tag = "v0.1.2-inverso.1" }
+spektrafilm-core = { git = "https://github.com/MedaiP90/spektrafilm-rs", tag = "v0.2.0-inverso.1" }
 ```
 
 To put the data in the binary, add `features = ["embedded-data"]`. The fork publishes only the tag. It does not publish packages or programs.
@@ -71,7 +73,7 @@ To put the data in the binary, add `features = ["embedded-data"]`. The fork publ
 
 - **Spectral pipeline.** Hanatos2025 RGB→raw spectral upsampling, full 81-wavelength film/print/scanner spectral integration, density-curve interpolation, halation, DIR couplers, grain (bit-exact numpy `MT19937` port), glare, output CCTF encoding.
 - **Live interactive preview** on the GPU (wgpu / Metal on macOS) — slider drags update at 60 fps on a 6 MP working image.
-- **Reference-quality export** on the CPU at f64 — verified bit-identical to the Python reference for the bare chain (max diff 1/255 from 8-bit quantisation, mean 0.00004).
+- **Reference-quality export** on the CPU at f64 — the tests compare it with the Python reference, without the random effects and blurs (see [Parity](#parity)).
 - **Decoupled preview + export.** GUI uses f32 GPU for iteration, then shells out to the f64 CPU binary for the final write. The export runs in a worker thread with a cancel button and proper child-process lifecycle.
 - **Profiles bundled.** 30+ film and paper profiles in `data/profiles/` — Kodak Gold/Portra/Ektar, Fuji Velvia/Provia, Kodak Endura papers, Fuji Crystal Archive papers.
 
@@ -92,14 +94,13 @@ cargo build --release -p spektrafilm-cli
 cargo build --release -p spektrafilm-cli --features spektrafilm-gpu/cuda-backend
 
 # f64 CLI — reference precision (CPU only; WGSL has no f64)
-cargo build --release --features precision-f64 -p spektrafilm-cli
-cp target/release/spektrafilm target/release/spektrafilm-f64
+cargo build --release --features precision-f64 -p spektrafilm-cli --bin spektrafilm-f64
 
-# Helper used by the GUI's Export button — bit-identical RAW decode
+# Helper used by the GUI's Export button — same RAW decode as the CLI
 cargo build --release -p spektrafilm-cli --bin decode_raw_gui
 ```
 
-The GUI auto-detects the f64 binary via `$SPEKTRAFILM_F64_CLI`, then `spektrafilm-f64` on `PATH`, then next to its own executable, then `target/release/spektrafilm-f64`.
+The GUI auto-detects the f64 binary via `$SPEKTRAFILM_F64_CLI`, then `spektrafilm-f64` next to its own executable, then on `PATH`, then `target/release/spektrafilm-f64`.
 
 Windows builds use the WGSL/wgpu backend by default. On macOS, the CPU path uses the Accelerate framework, which is part of the system. On Linux and Windows, the CPU path uses a pure Rust loop, so the build needs no native BLAS library.
 
@@ -140,11 +141,16 @@ SPEKTRAFILM_BACKEND=cpu \
 # Override any params via JSON (matches RuntimeParams struct)
 ... --params my_params.json
 
+# Export a 3D LUT (.cube)
+./target/release/spektrafilm export-lut --film kodak_portra_400 -o portra.cube --data-dir data
+
 # List available film + paper profiles
 ./target/release/spektrafilm list-profiles --data-dir data
 ```
 
 ## Parity
+
+The tests of this fork compare 20 color films with Python `spektrafilm` v0.3.4 on linear output, without random effects and blurs. The maximum permitted difference is 0.05 levels of 255 on the CPU. [scripts/parity/README.md](scripts/parity/README.md) has all limits.
 
 The numbers in this table are measurements of the original project, not of this fork.
 
@@ -159,11 +165,18 @@ Verified against the upstream Python `spektrafilm` v0.3.2 reference on the bare-
 
 With grain on, the binomial sampler's rejection step is sensitive to upstream ULP shifts and the rendered grain texture diverges per pixel — this is by design (matches numpy's behaviour) and produces the same average tone with a different grain pattern.
 
-The LUT path (`use_enlarger_lut` + `use_scanner_lut`, the typical export config) uses a bit-exact port of Python's PCHIP 3D interpolation (`crates/spektrafilm-math/src/pchip3d.rs` ↔ `spektrafilm/utils/fast_interp_lut.py`). Parity numbers above hold for both the LUT and non-LUT paths.
+The LUT path (`use_enlarger_lut` + `use_scanner_lut`, the typical export config) uses a port of Python's PCHIP 3D interpolation (`crates/spektrafilm-math/src/pchip3d.rs` ↔ `spektrafilm/utils/fast_interp_lut.py`). The original project measured the same parity numbers with and without the LUTs.
 
 ## Performance
 
-The numbers in this table are measurements of the original project, not of this fork.
+This fork on the CPU: median of 5 renders of a 3000x2000 image with Kodak Portra 400, on Linux with a Core i7-10710U (12 threads) and the f32 build.
+
+| Parameters | 0.1.2-inverso.1 | 0.2.0-inverso.1 |
+|---|---|---|
+| Default | 7.8 s | 6.9 s |
+| `use_enlarger_lut` and `use_scanner_lut` on | 3.4 s | 3.6 s |
+
+All other numbers in this section are measurements of the original project, not of this fork.
 
 f64 CPU export on a 16 MP Olympus ORF (kodak_gold_200 → kodak_portra_endura, full FX):
 
@@ -175,7 +188,7 @@ f64 CPU export on a 16 MP Olympus ORF (kodak_gold_200 → kodak_portra_endura, f
 What gets it there:
 
 - **PCHIP LUTs** for the spectral integrations (enlarger + scanner) — same approximation Python uses, same accuracy budget.
-- **`vForce vvpow`** for `10^x` on the spectral chain — Accelerate's SIMD pow, bit-identical to libm `pow(10, x)`.
+- **`vForce vvpow`** (macOS only) for `10^x` on the spectral chain — Accelerate's SIMD pow, bit-identical to libm `pow(10, x)`.
 - **Accelerate BLAS dgemm** (macOS only) for the spectral reductions — a single `cblas_dgemm` per contraction, parallelised internally by Accelerate. (It is not safe to call concurrently from multiple threads, so the matmul is never split across rayon.)
 - **Parallelised hot per-pixel loops** in the printing and scanning post-stages.
 
@@ -191,7 +204,7 @@ crates/
   spektrafilm-gpu/     ComputeBackend trait + CPU (rayon, plus Accelerate on macOS) and wgpu backends
   spektrafilm-shaders/ WGSL compute shaders
   spektrafilm-image-io/ RAW decoding, image load and save for the CLI and the GUI
-  spektrafilm-cli/     `spektrafilm` (process, list-profiles, gen-lut) + `decode_raw_gui`
+  spektrafilm-cli/     `spektrafilm` (process, list-profiles, export-lut) + `decode_raw_gui`
   spektrafilm-gui/     egui/eframe preview (wgpu renderer, Metal-backed on macOS)
 data/
   profiles/            film + paper JSON profiles (spectral sensitivities, density curves, etc.)
