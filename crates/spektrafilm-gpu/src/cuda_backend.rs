@@ -16,6 +16,7 @@ use cudarc::nvrtc::compile_ptx;
 use spektrafilm_math::image::ImageBuf;
 use spektrafilm_math::matrix::matrix_product;
 use spektrafilm_math::precision::Scalar;
+use spektrafilm_math::spectral::N_WAVELENGTHS;
 
 use crate::{ComputeBackend, FilmChainParams, PrintExposure, SpectralScan, cpu_backend};
 
@@ -121,6 +122,36 @@ fn launch_2d(width: u32, height: u32) -> LaunchConfig {
     }
 }
 
+/// The number of pixels of `image`, if the kernels can use its size and data.
+fn checked_pixel_count(image: &ImageBuf) -> Result<u32, Box<dyn std::error::Error + Send + Sync>> {
+    let n_values = image.pixel_count() * 3;
+    if image.data.len() != n_values {
+        return Err(format!(
+            "the image has {} values, but its size needs {n_values}",
+            image.data.len()
+        )
+        .into());
+    }
+    // The kernels index the values with `unsigned int`.
+    let n_values = u32::try_from(n_values)
+        .map_err(|_| format!("the image has {n_values} values, more than the kernels can index"))?;
+    Ok(n_values / 3)
+}
+
+/// Make sure that a kernel does not read after the end of a table.
+fn check_length(
+    table: &str,
+    length: usize,
+    necessary: usize,
+) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    if length < necessary {
+        return Err(
+            format!("{table} has {length} values, but the kernel reads {necessary}").into(),
+        );
+    }
+    Ok(())
+}
+
 /// Launch a kernel of `CUDA_SRC`. All launches of this backend use this function.
 ///
 /// The compiler cannot compare the arguments with the kernel. If you change a
@@ -136,17 +167,15 @@ fn launch_kernel(
     //   the launch borrows as `&mut`, so the `__restrict__` pointers are
     //   different buffers.
     // - Image buffers: they hold `n_pixels * 3` values, and the kernels return
-    //   for a thread index outside the image. This needs an `ImageBuf` with
-    //   `width * height * 3` values and a pixel count that fits in `u32`.
+    //   for a thread index outside the image. `checked_pixel_count` makes sure
+    //   that the image has these values and that their count fits in `u32`. The
+    //   small image of a diffusion plan is not larger than the full image.
     // - Fixed tables: the matrices hold 9 or 18 values, a blur kernel holds
     //   `2 * radius + 1`, and `max_reduce_kernel` gets one output for each block.
     //   The LUT and gamut kernels clamp their table indices.
     // - Profile tables: the kernels use the wavelength count or the length of
-    //   `log_exposure` for all the tables of a launch. The caller must give
-    //   tables of the same length. This backend does not check the lengths.
-    // - Known gap: for a uniform grid, rounding in `interp_density_channel` can
-    //   select the last point. The kernel then reads one row after the table,
-    //   with the weight 0.
+    //   `log_exposure` for all the tables of a launch. `check_length` makes sure
+    //   that no table is shorter, before the launch.
     unsafe { launch.launch(config) }?;
     Ok(())
 }
@@ -400,6 +429,7 @@ __device__ float interp_density_channel(
     const float* __restrict__ density_curves
 ) {
     if (k == 0u) return 0.0f;
+    if (k == 1u) return density_curves[channel];
     float xa0 = log_exposure[0] * gamma_inv;
     float xa_last = log_exposure[k - 1u] * gamma_inv;
     if (xq <= xa0) return density_curves[channel];
@@ -407,7 +437,8 @@ __device__ float interp_density_channel(
     if (uniform_grid != 0u) {
         float step = (xa_last - xa0) / (float)(k - 1u);
         float t = (xq - xa0) / step;
-        unsigned int i = (unsigned int)floorf(t);
+        // Rounding can give the last point, which has no next row.
+        unsigned int i = min((unsigned int)floorf(t), k - 2u);
         float frac = t - (float)i;
         float y0 = density_curves[i * 3u + channel];
         float y1 = density_curves[(i + 1u) * 3u + channel];
@@ -1728,6 +1759,13 @@ impl CudaBackend {
         n_pixels: u32,
         gp: &crate::GamutGpuParams<'_>,
     ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+        // Mode 0 (aces_rgc) does not read the table.
+        if gp.mode != 0 {
+            if gp.n_l < 2 || gp.n_h == 0 {
+                return Err(format!("invalid gamut table grid {}x{}", gp.n_l, gp.n_h).into());
+            }
+            check_length("cmax", gp.cmax.len(), gp.n_l as usize * gp.n_h as usize)?;
+        }
         let cmax_f32: Vec<f32> = if gp.cmax.is_empty() {
             vec![0.0]
         } else {
@@ -1835,6 +1873,11 @@ impl CudaBackend {
         self.add_scaled(&tail, n_pixels, w, false, &mut mix)?;
         self.add_scaled(&mix, n_pixels, -1.0, false, log_raw)?;
 
+        check_length(
+            "density_curves",
+            dp.density_curves_0.len(),
+            dp.log_exposure.len(),
+        )?;
         let log_exp_f32: Vec<f32> = dp.log_exposure.iter().map(|&v| v as f32).collect();
         let curves_f32 = flatten_curves_f32(dp.density_curves_0);
         let log_exp_dev = self.stream.clone_htod(&log_exp_f32)?;
@@ -1866,7 +1909,9 @@ impl CudaBackend {
         scan: &SpectralScan<'_>,
     ) -> Result<Vec<f32>, Box<dyn std::error::Error + Send + Sync>> {
         let n_wl = scan.medium.channels.len();
-        let n_pixels = density_cmy.pixel_count() as u32;
+        let n_pixels = checked_pixel_count(density_cmy)?;
+        check_length("illuminant", scan.illuminant.len(), n_wl)?;
+        check_length("color matching functions", N_WAVELENGTHS, n_wl)?;
 
         let matrix = matrix_f32(&matrix_product(scan.xyz_to_rgb, scan.cat));
 
@@ -1922,7 +1967,9 @@ impl CudaBackend {
         exposure: &PrintExposure<'_>,
     ) -> Result<Vec<f32>, Box<dyn std::error::Error + Send + Sync>> {
         let n_wl = exposure.film.channels.len();
-        let n_pixels = density_cmy.pixel_count() as u32;
+        let n_pixels = checked_pixel_count(density_cmy)?;
+        check_length("illuminant", exposure.illuminant.len(), n_wl)?;
+        check_length("sensitivity", exposure.sensitivity.len(), n_wl)?;
 
         let (mut cd_flat, mut bd) =
             sanitize_spectral_inputs(exposure.film.channels, exposure.film.base, n_wl);
@@ -2021,5 +2068,29 @@ impl ComputeBackend for CudaBackend {
 
     fn name(&self) -> &str {
         &self.device_name
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn checked_pixel_count_accepts_an_image_with_the_correct_length() {
+        assert_eq!(checked_pixel_count(&ImageBuf::new(4, 3)).unwrap(), 12);
+    }
+
+    #[test]
+    fn checked_pixel_count_rejects_a_wrong_data_length() {
+        let mut image = ImageBuf::new(4, 3);
+        image.data.pop();
+        assert!(checked_pixel_count(&image).is_err());
+    }
+
+    #[test]
+    fn check_length_rejects_only_a_short_table() {
+        assert!(check_length("table", 80, 81).is_err());
+        assert!(check_length("table", 81, 81).is_ok());
+        assert!(check_length("table", 82, 81).is_ok());
     }
 }

@@ -109,6 +109,7 @@ version 0.1.2, commit `9dd59b0`.
 - The DIR coupler blur on the wgpu backend now also uses the sum of three Gaussians for its tail.
 - A coupler `diffusion_size_um` of 0 now also disables the tail of the blur on the GPU backends, as on the CPU.
 - `interp_1d` gives NaN for a NaN input. Before, it panicked. A caller does not need a change.
+- The CUDA backend no longer reads after the end of a table. If the length of a table or of the image data is incorrect, the backend logs a warning and the CPU does the work.
 
 ## 0.1.2-inverso.1
 

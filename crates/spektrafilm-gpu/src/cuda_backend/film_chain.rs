@@ -2,10 +2,11 @@
 
 use cudarc::driver::{CudaSlice, LaunchConfig, PushKernelArg};
 use spektrafilm_math::image::ImageBuf;
+use spektrafilm_math::spectral::N_WAVELENGTHS;
 
 use super::{
-    CudaBackend, f32_to_scalars, flatten_curves_f32, is_uniform_grid, launch_kernel, matrix_f32,
-    sanitize_spectral_inputs, scalars_to_f32,
+    CudaBackend, check_length, checked_pixel_count, f32_to_scalars, flatten_curves_f32,
+    is_uniform_grid, launch_kernel, matrix_f32, sanitize_spectral_inputs, scalars_to_f32,
 };
 use crate::{FilmChainParams, FrontPass, SpectralDensity};
 
@@ -26,7 +27,7 @@ impl CudaBackend {
         p: &FilmChainParams<'_>,
     ) -> Result<Option<ImageBuf>, Box<dyn std::error::Error + Send + Sync>> {
         let image = p.image;
-        let n_pixels = image.pixel_count() as u32;
+        let n_pixels = checked_pixel_count(image)?;
         let input_f32 = scalars_to_f32(&image.data);
         let mut buffers = ChainBuffers {
             buf_a: self.stream.clone_htod(input_f32.as_ref())?,
@@ -91,6 +92,7 @@ impl CudaBackend {
                 tc_lut,
                 rgb_to_adapted_xyz,
             } => {
+                check_length("tc_lut", tc_lut.data.len(), tc_lut.size * tc_lut.size * 3)?;
                 let matrix = matrix_f32(rgb_to_adapted_xyz);
                 let tc_lut_f32: Vec<f32> = tc_lut.data.iter().map(|&v| v as f32).collect();
                 let matrix_dev = self.stream.clone_htod(&matrix)?;
@@ -177,6 +179,8 @@ impl CudaBackend {
     ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         let n_pixels = buffers.n_pixels;
         let n_wl = p.film_channel_density.len();
+        check_length("print_illuminant", p.print_illuminant.len(), n_wl)?;
+        check_length("print_sensitivity", p.print_sensitivity.len(), n_wl)?;
         let (mut film_cd, mut film_bd) =
             sanitize_spectral_inputs(p.film_channel_density, p.film_base_density, n_wl);
         film_bd.resize(n_wl, 0.0);
@@ -259,6 +263,8 @@ impl CudaBackend {
             }
         };
         let n_wl = medium.channels.len();
+        check_length("viewing_illuminant", p.viewing_illuminant.len(), n_wl)?;
+        check_length("color matching functions", N_WAVELENGTHS, n_wl)?;
         let (mut scan_cd, mut scan_bd) =
             sanitize_spectral_inputs(medium.channels, medium.base, n_wl);
         scan_bd.resize(n_wl, 0.0);
@@ -311,6 +317,7 @@ impl CudaBackend {
         gamma: f64,
     ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         let n_pixels = buffers.n_pixels;
+        check_length("density_curves", density_curves.len(), log_exposure.len())?;
         let log_exp_f32: Vec<f32> = log_exposure.iter().map(|&v| v as f32).collect();
         let curves_f32 = flatten_curves_f32(density_curves);
         let log_exp_dev = self.stream.clone_htod(&log_exp_f32)?;
