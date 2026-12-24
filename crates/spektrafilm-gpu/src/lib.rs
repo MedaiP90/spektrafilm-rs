@@ -342,6 +342,9 @@ pub struct GamutGpuParams<'a> {
     pub cmax: &'a [f64],
     pub n_l: u32,
     pub n_h: u32,
+    /// Linear output RGB → XYZ, and its inverse. Not used by aces_rgc.
+    pub rgb_to_xyz: &'a [[f64; 3]; 3],
+    pub xyz_to_rgb: &'a [[f64; 3]; 3],
 }
 
 /// Unsharp mask parameters: blur sigma in pixels and amount.

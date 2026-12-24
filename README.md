@@ -29,7 +29,7 @@ Python reference: [andreavolpato/spektrafilm](https://github.com/andreavolpato/s
 - **No glare on direct film scans.** Viewing glare now applies only to prints, as in the Python reference. Before, it made the deep shadows of film scans too bright.
 - **Tungsten and projector light sources.** Kodak Vision3 200T and 500T now use tungsten light for the exposure. Prints on Kodak 2383 and 2393 now use the cinema projector light for viewing. Before, the port used daylight, and the tungsten films had a strong blue cast.
 - **Unknown light sources.** An unknown light source name is now an error. `Pipeline::new` and `Pipeline::with_params` now return a `Result`, as `Pipeline::new_with_spectral` does.
-- **Display P3 and Adobe RGB output.** `io.output_color_space` now accepts `Display P3` and `Adobe RGB (1998)`, also with gamut compression. Set `io.output_cctf_encoding` to `false` for these spaces and encode the image yourself, because the pipeline has only the sRGB curve. With gamut compression on, the CPU makes these images (see [Known limits](#known-limits)).
+- **Display P3 and Adobe RGB output.** `io.output_color_space` now accepts `Display P3` and `Adobe RGB (1998)`, also with gamut compression. Set `io.output_cctf_encoding` to `false` for these spaces and encode the image yourself, because the pipeline has only the sRGB curve. The GPU also makes these images.
 - **Unknown color spaces.** An unknown input or output color space name is now an error. Before, the port used ProPhoto RGB for the input and the sRGB matrix for the output, and gave no message.
 - **ProPhoto RGB input.** The ProPhoto RGB input matrix now has the same values as the Python reference. The colors of ProPhoto RGB images change a little.
 - **Display P3 and Adobe RGB input.** `io.input_color_space` now accepts `Display P3` and `Adobe RGB (1998)`. The input must be linear.
@@ -59,7 +59,6 @@ To put the data in the binary, add `features = ["embedded-data"]`. The fork publ
 ### Known limits
 
 - **Halation and coupler blur on CUDA.** The CUDA backend still uses one Gaussian for the blur tails, and the mean blur width of the three channels for halation. The wgpu backend had the same calculation before its correction. With halation on, a 1024x768 test image with hard color edges had a mean difference of 0.9 levels of 255 from the CPU, and a maximum of 108. The CUDA result itself is not measured. Use wgpu or the CPU for an exact image.
-- **Display P3 and Adobe RGB on the GPU.** With the gamut compression methods `cam16ucs` (the default), `oklch`, and `oklrab`, the CPU makes the images in these spaces, also if you select the GPU. The render is slower.
 - **Black-and-white stocks.** Kodak Tri-X, Double-X, and 2302 are not compared with the Python reference. A direct scan of Tri-X makes a mid-gray brighter than the other films do (about 195 and 116 of 255).
 - **Effects.** Grain, halation, and glare are not compared with the Python reference. The comparison tests set these effects to off.
 

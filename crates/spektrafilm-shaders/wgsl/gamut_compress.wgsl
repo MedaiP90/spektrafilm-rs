@@ -24,6 +24,9 @@ struct Params {
     lightness: vec4<f32>,
     // x=l_white (perceptual white), y=l_min, z=l_max (table L-axis bounds).
     lspace: vec4<f32>,
+    // Linear RGB of the output color space ↔ XYZ.
+    rgb_to_xyz: mat3x3<f32>,
+    xyz_to_rgb: mat3x3<f32>,
 }
 
 @group(0) @binding(0) var<uniform> params: Params;
@@ -31,14 +34,6 @@ struct Params {
 @group(0) @binding(2) var<storage, read_write> img: array<f32>;  // [H*W*3]
 
 const PI: f32 = 3.141592653589793;
-
-// sRGB linear RGB ↔ XYZ (colour-science's rounded sRGB matrices, D65).
-const RGB2XYZ_R0 = vec3<f32>(0.4124, 0.3576, 0.1805);
-const RGB2XYZ_R1 = vec3<f32>(0.2126, 0.7152, 0.0722);
-const RGB2XYZ_R2 = vec3<f32>(0.0193, 0.1192, 0.9505);
-const XYZ2RGB_R0 = vec3<f32>(3.2406, -1.5372, -0.4986);
-const XYZ2RGB_R1 = vec3<f32>(-0.9689, 1.8758, 0.0415);
-const XYZ2RGB_R2 = vec3<f32>(0.0557, -0.204, 1.057);
 
 // OkLab (Ottosson) matrices.
 const M1_R0 = vec3<f32>(0.8189330101, 0.3618667424, -0.1288597137);
@@ -263,7 +258,7 @@ fn compress_aces_rgc(rgb: vec3<f32>) -> vec3<f32> {
 }
 
 fn compress_perceptual(rgb: vec3<f32>) -> vec3<f32> {
-    let xyz = mv(RGB2XYZ_R0, RGB2XYZ_R1, RGB2XYZ_R2, rgb);
+    let xyz = params.rgb_to_xyz * rgb;
     var lab: vec3<f32>;
     if params.mode == 3u {
         lab = xyz_to_cam16ucs(xyz);
@@ -300,7 +295,7 @@ fn compress_perceptual(rgb: vec3<f32>) -> vec3<f32> {
     } else {
         xyz_new = oklab_to_xyz(lab_new);
     }
-    return mv(XYZ2RGB_R0, XYZ2RGB_R1, XYZ2RGB_R2, xyz_new);
+    return params.xyz_to_rgb * xyz_new;
 }
 
 // The backend lowers this value when the device allows fewer invocations.

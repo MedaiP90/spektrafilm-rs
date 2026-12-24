@@ -355,19 +355,17 @@ impl OutputGamutCompress {
     }
 
     /// GPU-pass inputs for the active compressor (mode id matching
-    /// `gamut_compress.wgsl`, knee/lightness coefficients, table geometry
-    /// and the baked `C_max` table). `None` when the compressor is off, and also when the
-    /// shader does not support the output space. Use `is_active` to tell the
-    /// two cases apart: the pass can be skipped only when the compressor is off.
+    /// `gamut_compress.wgsl`, knee/lightness coefficients, table geometry,
+    /// the baked `C_max` table, and the matrices of the output space). `None`
+    /// when the compressor is off.
     pub fn gpu_params(&self) -> Option<spektrafilm_gpu::GamutGpuParams<'_>> {
-        let mode = match self.kind {
+        let (mode, cube) = match self.kind {
             Kind::Off => return None,
-            Kind::AcesRgc => 0,
-            Kind::Perceptual(Space::Oklch, Cube::Srgb) => 1,
-            Kind::Perceptual(Space::Oklrab, Cube::Srgb) => 2,
-            Kind::Perceptual(Space::Cam16ucs, Cube::Srgb) => 3,
-            // The GPU shader has only the sRGB matrices.
-            Kind::Perceptual(_, Cube::DisplayP3 | Cube::AdobeRgb) => return None,
+            // This mode does not use the matrices.
+            Kind::AcesRgc => (0, Cube::Srgb),
+            Kind::Perceptual(Space::Oklch, cube) => (1, cube),
+            Kind::Perceptual(Space::Oklrab, cube) => (2, cube),
+            Kind::Perceptual(Space::Cam16ucs, cube) => (3, cube),
         };
         Some(spektrafilm_gpu::GamutGpuParams {
             mode,
@@ -381,6 +379,8 @@ impl OutputGamutCompress {
             cmax: &self.cmax,
             n_l: N_L as u32,
             n_h: N_H as u32,
+            rgb_to_xyz: cube.rgb_to_xyz(),
+            xyz_to_rgb: cube.xyz_to_rgb(),
         })
     }
 
@@ -848,12 +848,17 @@ mod tests {
     }
 
     #[test]
-    fn spaces_without_shader_matrices_are_active_but_have_no_gpu_params() {
+    fn gpu_params_have_the_matrices_of_the_output_space() {
         let params = OutputGamutCompressParams::default();
-        for color_space in [ColorSpace::DisplayP3, ColorSpace::AdobeRgb] {
+        for (color_space, cube) in [
+            (ColorSpace::Srgb, Cube::Srgb),
+            (ColorSpace::DisplayP3, Cube::DisplayP3),
+            (ColorSpace::AdobeRgb, Cube::AdobeRgb),
+        ] {
             let comp = OutputGamutCompress::build(&params, color_space);
-            assert!(comp.is_active(), "{color_space:?}");
-            assert!(comp.gpu_params().is_none(), "{color_space:?}");
+            let gpu = comp.gpu_params().expect("the compressor is on");
+            assert_eq!(gpu.rgb_to_xyz, cube.rgb_to_xyz(), "{color_space:?}");
+            assert_eq!(gpu.xyz_to_rgb, cube.xyz_to_rgb(), "{color_space:?}");
         }
     }
 

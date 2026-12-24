@@ -6,7 +6,8 @@
 use spektrafilm_math::gaussian::{EXPONENTIAL_GAUSSIAN_FIT, GaussianFilter, RecursiveCoefficients};
 use spektrafilm_math::precision::to_f32;
 
-use super::{CachedPipelineRef, ChainImages, WgpuBackend};
+use super::film_chain::ChainImages;
+use super::{CachedPipelineRef, WgpuBackend};
 
 /// Workgroup size of `recursive_gaussian_blur.wgsl`, in image lines.
 const LINES_PER_WORKGROUP: u32 = 64;

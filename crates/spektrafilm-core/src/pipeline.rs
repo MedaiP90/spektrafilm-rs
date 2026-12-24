@@ -739,11 +739,6 @@ impl Pipeline {
         backend: &dyn ComputeBackend,
         color_ref: &crate::color_reference::ColorReference,
     ) -> Option<ImageBuf> {
-        // The gamut shader has only the sRGB matrices. For the other output
-        // spaces, the per-stage path does the compression on the CPU.
-        if self.output_gamut.is_active() && self.output_gamut.gpu_params().is_none() {
-            return None;
-        }
         // Bake the exposure scale (auto-exposure × manual EV compensation)
         // into the front-pass matrix. Both upsamplers (hanatos and mallett)
         // are homogeneous in the input RGB, so scaling the matrix is

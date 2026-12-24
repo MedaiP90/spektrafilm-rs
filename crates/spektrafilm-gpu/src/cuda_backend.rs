@@ -1097,7 +1097,9 @@ extern "C" __global__ void gamut_compress_kernel(
     float l_white,
     float l_min,
     float l_max,
-    const float* __restrict__ cmax
+    const float* __restrict__ cmax,
+    // Row-major RGB -> XYZ, then XYZ -> RGB, of the output color space.
+    const float* __restrict__ matrices
 ) {
     unsigned int idx = blockIdx.x * blockDim.x + threadIdx.x;
     if (idx >= n_pixels) return;
@@ -1118,9 +1120,9 @@ extern "C" __global__ void gamut_compress_kernel(
         }
     } else {
         float3 xyz = mv3_g(
-            make_float3(0.4124f, 0.3576f, 0.1805f),
-            make_float3(0.2126f, 0.7152f, 0.0722f),
-            make_float3(0.0193f, 0.1192f, 0.9505f),
+            make_float3(matrices[0], matrices[1], matrices[2]),
+            make_float3(matrices[3], matrices[4], matrices[5]),
+            make_float3(matrices[6], matrices[7], matrices[8]),
             rgb);
         float3 lab = mode == 3u ? xyz_to_cam16ucs_g(xyz) : xyz_to_oklab_g(xyz);
         float l = lab.x;
@@ -1136,9 +1138,9 @@ extern "C" __global__ void gamut_compress_kernel(
         float3 lab_new = make_float3(l, c_new * cosf(h), c_new * sinf(h));
         float3 xyz_new = mode == 3u ? cam16ucs_to_xyz_g(lab_new) : oklab_to_xyz_g(lab_new);
         out = mv3_g(
-            make_float3(3.2406f, -1.5372f, -0.4986f),
-            make_float3(-0.9689f, 1.8758f, 0.0415f),
-            make_float3(0.0557f, -0.204f, 1.057f),
+            make_float3(matrices[9], matrices[10], matrices[11]),
+            make_float3(matrices[12], matrices[13], matrices[14]),
+            make_float3(matrices[15], matrices[16], matrices[17]),
             xyz_new);
     }
     img[base] = out.x;
@@ -1672,6 +1674,13 @@ impl CudaBackend {
             gp.cmax.iter().map(|&v| v as f32).collect()
         };
         let cmax_dev = self.stream.clone_htod(&cmax_f32)?;
+        let matrices: Vec<f32> = [gp.rgb_to_xyz, gp.xyz_to_rgb]
+            .into_iter()
+            .flatten()
+            .flatten()
+            .map(|&value| value as f32)
+            .collect();
+        let matrices_dev = self.stream.clone_htod(&matrices)?;
         let light = gp.lightness.unwrap_or([0.0, 1.0, 1.0]);
         let light_enable = if gp.lightness.is_some() { 1u32 } else { 0u32 };
         let mut launch = self.stream.launch_builder(&self.gamut_kernel);
@@ -1691,7 +1700,8 @@ impl CudaBackend {
             .arg(&gp.l_white)
             .arg(&gp.l_min)
             .arg(&gp.l_max)
-            .arg(&cmax_dev);
+            .arg(&cmax_dev)
+            .arg(&matrices_dev);
         unsafe { launch.launch(LaunchConfig::for_num_elems(n_pixels)) }?;
         Ok(())
     }

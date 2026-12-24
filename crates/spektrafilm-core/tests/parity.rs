@@ -218,20 +218,22 @@ fn assert_gpu_matches_cpu(test: &str, input: &ImageBuf, adjust: impl Fn(&mut Run
     };
 
     for film in GPU_FILMS {
-        let pipeline = adjusted_pipeline(film, "sRGB", &adjust);
-        let expected = pipeline.process(input.clone(), &CpuBackend);
-        // `process` continues on the CPU after a GPU failure, which hides the failure.
-        let output = pipeline
-            .process_resident_borrowed(input, &gpu)
-            .unwrap_or_else(|| panic!("{film}, sRGB: the {} render failed", gpu.name()));
+        for (_, output_space) in OUTPUT_SPACES {
+            let pipeline = adjusted_pipeline(film, output_space, &adjust);
+            let expected = pipeline.process(input.clone(), &CpuBackend);
+            // `process` continues on the CPU after a GPU failure, which hides the failure.
+            let output = pipeline
+                .process_resident_borrowed(input, &gpu)
+                .unwrap_or_else(|| panic!("{film}, {output_space}: the {} render failed", gpu.name()));
 
-        let Difference { mean, max } = Difference::between(&output, &expected);
-        println!("{film}, sRGB: GPU mean {mean:.4}, maximum {max:.4} levels");
-        assert!(
-            mean <= GPU_MEAN_LIMIT && max <= GPU_MAX_LIMIT,
-            "{film}, sRGB: mean difference {mean:.4} (limit {GPU_MEAN_LIMIT}), \
-             maximum difference {max:.4} (limit {GPU_MAX_LIMIT}) levels"
-        );
+            let Difference { mean, max } = Difference::between(&output, &expected);
+            println!("{film}, {output_space}: GPU mean {mean:.4}, maximum {max:.4} levels");
+            assert!(
+                mean <= GPU_MEAN_LIMIT && max <= GPU_MAX_LIMIT,
+                "{film}, {output_space}: mean difference {mean:.4} (limit {GPU_MEAN_LIMIT}), \
+                 maximum difference {max:.4} (limit {GPU_MAX_LIMIT}) levels"
+            );
+        }
     }
 }
 
@@ -256,6 +258,17 @@ fn gpu_matches_cpu_with_coupler_diffusion() {
     assert_gpu_matches_cpu("gpu_matches_cpu_with_coupler_diffusion", &input, |params| {
         params.camera.film_format_mm = BLUR_TEST_FILM_FORMAT_MM;
         params.film_render.dir_couplers.diffusion_size_um = default_size_um;
+    });
+}
+
+#[test]
+fn gpu_matches_cpu_with_lens_blur_and_sharpening() {
+    let input = enlarge(&read_image("input.f32"), BLUR_TEST_SCALE);
+    assert_gpu_matches_cpu("gpu_matches_cpu_with_lens_blur_and_sharpening", &input, |params| {
+        params.camera.film_format_mm = BLUR_TEST_FILM_FORMAT_MM;
+        params.camera.lens_blur_um = 15.0;
+        params.scanner.lens_blur = 1.5;
+        params.scanner.unsharp_mask = [1.0, 0.7];
     });
 }
 

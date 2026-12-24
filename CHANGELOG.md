@@ -9,12 +9,14 @@ version 0.1.2, commit `9dd59b0`.
 ### Changes that can break a caller
 
 - `HalationGpuParams`: `scatter_core_px`, `scatter_tail_px`, and `halation_first_sigma_px` now have one value for each channel. The fields `halation_amount` and `halation_strength_avg` do not exist any more, because no backend used them.
+- `GamutGpuParams` has two new fields, `rgb_to_xyz` and `xyz_to_rgb`, with the matrices of the output color space.
 
 ### Added
 
 - `WgpuBackend::from_device` uses the wgpu device of the application. Its documentation lists the necessary limits.
 - `WgpuBackend::error_reporter` returns a `GpuErrorReporter`. The application calls it from its own GPU error handlers, so that the backend can continue on the CPU after a failure.
 - `GpuError::LimitTooLow` gives the limit name, the necessary value, and the present value.
+- The GPU backends now make Display P3 and Adobe RGB images with the gamut compression methods `cam16ucs`, `oklch`, and `oklrab`. Before, the CPU made them. A 24 megapixel render on a GeForce GTX 1650 with wgpu now takes about 1.5 s (before, about 17 s).
 
 ### Fixed
 
