@@ -38,7 +38,7 @@ mod integration_tests {
         let backend = spektrafilm_gpu::cpu_backend::CpuBackend;
         let img = ImageBuf::from_data(8, 8, vec![from_f64(MID_GRAY); 8 * 8 * 3]);
 
-        let pipeline = Pipeline::new(film, print, params).unwrap();
+        let pipeline = Pipeline::new_with_spectral(film, print, params, &dir).unwrap();
         let result = pipeline.process(img, &backend);
 
         assert_eq!(result.width, 8);
@@ -207,7 +207,7 @@ mod integration_tests {
         let backend = spektrafilm_gpu::cpu_backend::CpuBackend;
         let img = ImageBuf::from_data(4, 4, vec![from_f64(MID_GRAY); 4 * 4 * 3]);
 
-        let pipeline = Pipeline::new(film, print, params).unwrap();
+        let pipeline = Pipeline::new_with_spectral(film, print, params, &dir).unwrap();
         let result = pipeline.process(img, &backend);
         let mean: Scalar =
             result.data.iter().copied().sum::<Scalar>() / result.data.len() as Scalar;
@@ -306,7 +306,7 @@ mod integration_tests {
         params.print_render.glare.active = glare_active;
 
         let img = ImageBuf::from_data(8, 8, vec![from_f64(0.001); 8 * 8 * 3]);
-        Pipeline::new(film, print, params)
+        Pipeline::new_with_spectral(film, print, params, &dir)
             .unwrap()
             .process(img, &spektrafilm_gpu::cpu_backend::CpuBackend)
     }

@@ -6,7 +6,7 @@ use spektrafilm_gpu::ComputeBackend;
 use spektrafilm_math::image::ImageBuf;
 use spektrafilm_math::precision::from_f64;
 
-use crate::density_curves::normalize_density_curves;
+use crate::density_curves::{max_density, normalize_density_curves};
 
 /// DIR couplers matrix [3][3]. Row = donor layer, Column = receiver layer.
 pub fn compute_dir_couplers_matrix(
@@ -33,6 +33,42 @@ pub fn compute_dir_couplers_matrix(
 /// Multiply the DIR couplers matrix by the coupler `amount`.
 pub fn scale_dir_couplers_matrix(matrix: &[[f64; 3]; 3], amount: f64) -> [[f64; 3]; 3] {
     matrix.map(|row| row.map(|v| v * amount))
+}
+
+/// The DIR coupler data that depends only on the film and the coupler settings.
+#[derive(Debug, Clone)]
+pub struct PreparedDirCouplers {
+    /// Couplers matrix multiplied by the coupler amount.
+    pub matrix_scaled: [[f64; 3]; 3],
+    /// Normalized density curves without the effect of the couplers.
+    pub density_curves_0: Vec<[f64; 3]>,
+    /// Maximum of each normalized density curve.
+    pub density_max: [f32; 3],
+}
+
+/// Prepare the DIR couplers for the CPU path and for the GPU path.
+///
+/// The curve steps use f32, as the profile curves do. A different type changes the renders.
+pub fn prepare_dir_couplers(
+    density_curves: &[[f32; 3]],
+    log_exposure: &[f32],
+    couplers_matrix: &[[f64; 3]; 3],
+    amount: f64,
+    positive: bool,
+) -> PreparedDirCouplers {
+    let matrix_scaled = scale_dir_couplers_matrix(couplers_matrix, amount);
+    let matrix_scaled_f32 = matrix_scaled.map(|row| row.map(|v| v as f32));
+    let norm_curves = normalize_density_curves(density_curves);
+    let density_curves_0 =
+        compute_curves_before_dir(&norm_curves, log_exposure, &matrix_scaled_f32, positive);
+    PreparedDirCouplers {
+        matrix_scaled,
+        density_curves_0: density_curves_0
+            .iter()
+            .map(|row| row.map(f64::from))
+            .collect(),
+        density_max: max_density(&norm_curves),
+    }
 }
 
 /// Apply exposure correction from DIR couplers.
@@ -148,21 +184,13 @@ pub fn apply_density_correction(
     gamma_factor: f32,
     backend: &dyn ComputeBackend,
 ) -> ImageBuf {
-    let matrix_scaled = scale_dir_couplers_matrix(couplers_matrix, amount);
-
-    // Compute density curves before DIR couplers — still uses f32
-    // density_curves from the profile because that's how the curves
-    // come in; we promote to f64 just for the matrix coupling.
-    let norm_curves = normalize_density_curves(density_curves);
-    let matrix_scaled_f32 = matrix_scaled.map(|row| row.map(|v| v as f32));
-    let density_curves_0 =
-        compute_curves_before_dir(&norm_curves, log_exposure, &matrix_scaled_f32, positive);
-    let density_max_f32 = crate::density_curves::max_density(&norm_curves);
-    let density_max = [
-        density_max_f32[0] as f64,
-        density_max_f32[1] as f64,
-        density_max_f32[2] as f64,
-    ];
+    let prepared = prepare_dir_couplers(
+        density_curves,
+        log_exposure,
+        couplers_matrix,
+        amount,
+        positive,
+    );
 
     let diffusion_size_px = (diffusion_size_um / pixel_size_um as f64) as f32;
     let diffusion_tail_px = (diffusion_tail_um / pixel_size_um as f64) as f32;
@@ -170,8 +198,8 @@ pub fn apply_density_correction(
     let log_raw_corrected = compute_exposure_correction(
         log_raw,
         density_cmy,
-        density_max,
-        &matrix_scaled,
+        prepared.density_max.map(f64::from),
+        &prepared.matrix_scaled,
         diffusion_size_px,
         diffusion_tail_px,
         diffusion_tail_weight,
@@ -179,20 +207,16 @@ pub fn apply_density_correction(
     );
 
     let log_exposure_f64: Vec<f64> = log_exposure.iter().map(|&v| v as f64).collect();
-    let density_curves_0_f64: Vec<[f64; 3]> = density_curves_0
-        .iter()
-        .map(|row| [row[0] as f64, row[1] as f64, row[2] as f64])
-        .collect();
     backend.density_curve_interp(
         &log_raw_corrected,
         &log_exposure_f64,
-        &density_curves_0_f64,
+        &prepared.density_curves_0,
         gamma_factor as f64,
     )
 }
 
 /// Compute density curves before DIR coupler effects.
-pub fn compute_curves_before_dir(
+fn compute_curves_before_dir(
     density_curves: &[[f32; 3]],
     log_exposure: &[f32],
     couplers_matrix: &[[f32; 3]; 3],
@@ -202,7 +226,7 @@ pub fn compute_curves_before_dir(
     let mut dc_silver = density_curves.to_vec();
 
     if positive {
-        let max_d = crate::density_curves::max_density(density_curves);
+        let max_d = max_density(density_curves);
         for row in &mut dc_silver {
             for c in 0..3 {
                 row[c] = max_d[c] - row[c];

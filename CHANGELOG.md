@@ -31,6 +31,8 @@ version 0.1.2, commit `9dd59b0`.
   - `spektrafilm-math`: `colorspace::chromatic_adaptation_matrix` and `spectral::illuminant_xyz` (use the `_f64` versions)
 - `diffusion::apply_halation_um` and `couplers::compute_exposure_correction` do not have the argument `backend` any more, because they did not use it.
 - `lut::bicubic_2d_f64` returns `[f64; 3]` in place of a `Vec`. The argument `channels` does not exist any more, because the table always has 3 channels.
+- `Pipeline::new` does not exist any more, because it skipped the spectral upsampling and the print calibration. Use `Pipeline::new_with_spectral` or `Pipeline::new_with_source`.
+- `couplers::compute_curves_before_dir` is private now. Use `couplers::prepare_dir_couplers`, which returns the new struct `PreparedDirCouplers`.
 
 ### Changes in the image
 
