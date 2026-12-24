@@ -1,7 +1,7 @@
 //! Scatter and halation stage of the film chain.
 
 use super::WgpuBackend;
-use super::film_chain::ChainImages;
+use super::chain_images::ChainImages;
 use super::gaussian_mixture::{Blend, GaussianComponent, MixtureBuffers, core_and_tail};
 
 impl WgpuBackend {
@@ -14,7 +14,7 @@ impl WgpuBackend {
         halation: &crate::HalationGpuParams,
         images: &ChainImages,
     ) {
-        let blurred = self.create_image_buffer("halation_blurred", images);
+        let blurred = self.scratch_buffer("halation_blurred", images.size_bytes());
         let buffers = MixtureBuffers {
             source: &images.buf_b,
             scratch: &images.buf_a,
@@ -38,7 +38,10 @@ impl WgpuBackend {
                 },
             );
         }
-        let has_halation = halation.halation_a_tot.iter().any(|strength| *strength > 0.0);
+        let has_halation = halation
+            .halation_a_tot
+            .iter()
+            .any(|strength| *strength > 0.0);
         if halation.halation_n_bounces > 0 && has_halation {
             blur_and_blend(&halation_bounces(halation), &halation_blend(halation));
         }

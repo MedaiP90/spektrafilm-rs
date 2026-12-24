@@ -6,15 +6,12 @@
 use spektrafilm_math::gaussian::{EXPONENTIAL_GAUSSIAN_FIT, GaussianFilter, RecursiveCoefficients};
 use spektrafilm_math::precision::to_f32;
 
-use super::film_chain::ChainImages;
-use super::{CachedPipelineRef, WgpuBackend};
+use super::WgpuBackend;
+use super::chain_images::ChainImages;
+use super::compute_pass::{ComputePass, vec4};
 
 /// Workgroup size of `recursive_gaussian_blur.wgsl`, in image lines.
 const LINES_PER_WORKGROUP: u32 = 64;
-
-const UNIFORM: wgpu::BufferBindingType = wgpu::BufferBindingType::Uniform;
-const READ_ONLY: wgpu::BufferBindingType = wgpu::BufferBindingType::Storage { read_only: true };
-const READ_WRITE: wgpu::BufferBindingType = wgpu::BufferBindingType::Storage { read_only: false };
 
 /// One Gaussian of a mixture. The arrays have one value for each channel.
 pub(super) struct GaussianComponent {
@@ -171,10 +168,6 @@ impl WgpuBackend {
         weight: [f32; 3],
         accumulate: bool,
     ) {
-        let pipeline = self.cached_pipeline(
-            include_str!("../../../spektrafilm-shaders/wgsl/gaussian_mixture_blur.wgsl"),
-            &[UNIFORM, READ_ONLY, READ_ONLY, READ_WRITE],
-        );
         let mut encode_axis = |vertical, accumulate, kernel: &[[f32; 4]], input, output| {
             let params = KernelBlurParams {
                 width: images.width,
@@ -184,12 +177,20 @@ impl WgpuBackend {
                 accumulate,
                 _pad: [0; 3],
             };
-            let params =
-                self.mixture_buffer(bytemuck::bytes_of(&params), wgpu::BufferUsages::UNIFORM);
-            let kernel =
-                self.mixture_buffer(bytemuck::cast_slice(kernel), wgpu::BufferUsages::STORAGE);
-            let bindings = [&params, input, &kernel, output];
-            self.encode_mixture_pass(encoder, &pipeline, &bindings, images.blur_workgroups());
+            ComputePass {
+                label: "mixture_kernel_blur",
+                shader: include_str!(
+                    "../../../spektrafilm-shaders/wgsl/gaussian_mixture_blur.wgsl"
+                ),
+                params: &self.uniform_buffer("mixture_kernel_params", &params),
+                inputs: &[
+                    input,
+                    &self.storage_buffer("mixture_kernel", kernel.as_flattened()),
+                ],
+                outputs: &[output],
+                workgroups: images.tile_workgroups(),
+            }
+            .encode(self, encoder);
         };
         let horizontal = weighted_kernel(kernels, [1.0; 3]);
         let vertical = weighted_kernel(kernels, weight);
@@ -212,10 +213,6 @@ impl WgpuBackend {
         weight: [f32; 3],
         accumulate: bool,
     ) {
-        let pipeline = self.cached_pipeline(
-            include_str!("../../../spektrafilm-shaders/wgsl/recursive_gaussian_blur.wgsl"),
-            &[UNIFORM, READ_ONLY, READ_WRITE, READ_WRITE],
-        );
         let mut params = RecursiveBlurParams {
             width: images.width,
             height: images.height,
@@ -241,11 +238,17 @@ impl WgpuBackend {
         }
         for (vertical, line_count) in [(0, images.height), (1, images.width)] {
             params.vertical = vertical;
-            let params =
-                self.mixture_buffer(bytemuck::bytes_of(&params), wgpu::BufferUsages::UNIFORM);
-            let bindings = [&params, buffers.source, buffers.scratch, buffers.blurred];
-            let workgroups = (line_count.div_ceil(LINES_PER_WORKGROUP), 1);
-            self.encode_mixture_pass(encoder, &pipeline, &bindings, workgroups);
+            ComputePass {
+                label: "mixture_recursive_blur",
+                shader: include_str!(
+                    "../../../spektrafilm-shaders/wgsl/recursive_gaussian_blur.wgsl"
+                ),
+                params: &self.uniform_buffer("mixture_recursive_params", &params),
+                inputs: &[buffers.source],
+                outputs: &[buffers.scratch, buffers.blurred],
+                workgroups: (line_count.div_ceil(LINES_PER_WORKGROUP), 1),
+            }
+            .encode(self, encoder);
         }
     }
 
@@ -258,61 +261,20 @@ impl WgpuBackend {
         target: &wgpu::Buffer,
         blend: &Blend,
     ) {
-        let pipeline = self.cached_pipeline(
-            include_str!("../../../spektrafilm-shaders/wgsl/blend_per_channel.wgsl"),
-            &[UNIFORM, READ_ONLY, READ_WRITE],
-        );
-        let [keep_r, keep_g, keep_b] = blend.keep;
-        let [gain_r, gain_g, gain_b] = blend.gain;
         let params = BlendParams {
             n_pixels,
             _pad: [0; 3],
-            keep: [keep_r, keep_g, keep_b, 0.0],
-            gain: [gain_r, gain_g, gain_b, 0.0],
+            keep: vec4(blend.keep),
+            gain: vec4(blend.gain),
         };
-        let params = self.mixture_buffer(bytemuck::bytes_of(&params), wgpu::BufferUsages::UNIFORM);
-        self.encode_mixture_pass(
-            encoder,
-            &pipeline,
-            &[&params, source, target],
-            (n_pixels.div_ceil(self.workgroup_size), 1),
-        );
-    }
-
-    fn mixture_buffer(&self, contents: &[u8], usage: wgpu::BufferUsages) -> wgpu::Buffer {
-        self.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-            label: Some("gaussian_mixture"),
-            contents,
-            usage,
-        })
-    }
-
-    /// Encode one pass. `buffers` are the bindings of the shader, in order.
-    fn encode_mixture_pass(
-        &self,
-        encoder: &mut wgpu::CommandEncoder,
-        pipeline: &CachedPipelineRef,
-        buffers: &[&wgpu::Buffer],
-        workgroups: (u32, u32),
-    ) {
-        let entries: Vec<wgpu::BindGroupEntry<'_>> = (0..)
-            .zip(buffers)
-            .map(|(binding, buffer)| wgpu::BindGroupEntry {
-                binding,
-                resource: buffer.as_entire_binding(),
-            })
-            .collect();
-        let bind_group = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("gaussian_mixture"),
-            layout: &pipeline.layout,
-            entries: &entries,
-        });
-        let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
-            label: Some("gaussian_mixture"),
-            timestamp_writes: None,
-        });
-        pass.set_pipeline(&pipeline.pipeline);
-        pass.set_bind_group(0, &bind_group, &[]);
-        pass.dispatch_workgroups(workgroups.0, workgroups.1, 1);
+        ComputePass {
+            label: "blend",
+            shader: include_str!("../../../spektrafilm-shaders/wgsl/blend_per_channel.wgsl"),
+            params: &self.uniform_buffer("blend_params", &params),
+            inputs: &[source],
+            outputs: &[target],
+            workgroups: self.item_workgroups(n_pixels),
+        }
+        .encode(self, encoder);
     }
 }

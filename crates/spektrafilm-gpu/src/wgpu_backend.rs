@@ -1,47 +1,32 @@
-/// wgpu compute backend — dispatches WGSL shaders on GPU via Metal/Vulkan/DX12.
+//! wgpu compute backend — dispatches WGSL shaders on GPU via Metal/Vulkan/DX12.
 
-#[cfg(feature = "wgpu-backend")]
 use std::borrow::Cow;
+use std::collections::HashMap;
+use std::sync::Mutex;
 
-#[cfg(feature = "wgpu-backend")]
 use spektrafilm_math::image::ImageBuf;
 
-#[cfg(feature = "wgpu-backend")]
+mod chain_images;
+mod compute_pass;
 mod couplers;
-#[cfg(feature = "wgpu-backend")]
 mod device;
-#[cfg(feature = "wgpu-backend")]
 mod diffusion;
-#[cfg(feature = "wgpu-backend")]
 mod film_chain;
-#[cfg(feature = "wgpu-backend")]
 mod gamut;
-#[cfg(feature = "wgpu-backend")]
 mod gaussian_blur;
-#[cfg(feature = "wgpu-backend")]
 mod gaussian_mixture;
-#[cfg(feature = "wgpu-backend")]
 mod glare;
-#[cfg(feature = "wgpu-backend")]
 mod grain;
-#[cfg(feature = "wgpu-backend")]
 mod halation;
-#[cfg(feature = "wgpu-backend")]
 mod highlight_boost;
-#[cfg(feature = "wgpu-backend")]
 mod inplace_unary;
-#[cfg(feature = "wgpu-backend")]
-mod lens_blur;
-#[cfg(feature = "wgpu-backend")]
 mod operations;
-#[cfg(feature = "wgpu-backend")]
+mod pixel_passes;
 mod unsharp;
 
-#[cfg(feature = "wgpu-backend")]
 pub use device::GpuErrorReporter;
 
 /// A GPU failure. The caller then does the same work on the CPU.
-#[cfg(feature = "wgpu-backend")]
 #[derive(Debug, thiserror::Error)]
 #[non_exhaustive]
 pub enum GpuError {
@@ -55,7 +40,9 @@ pub enum GpuError {
     Map(#[from] wgpu::BufferAsyncError),
     #[error("wgpu dropped the readback callback")]
     CallbackDropped(#[from] std::sync::mpsc::RecvError),
-    #[error("the device limit {name} is too low: {required} is necessary, {available} is available")]
+    #[error(
+        "the device limit {name} is too low: {required} is necessary, {available} is available"
+    )]
     LimitTooLow {
         /// Name of the field in `wgpu::Limits`.
         name: &'static str,
@@ -66,103 +53,95 @@ pub enum GpuError {
 
 /// Borrow a `&[Scalar]` as `&[f32]` for GPU upload.
 /// Zero-copy in f32 mode; allocates a converted Vec in f64 mode.
-#[cfg(all(feature = "wgpu-backend", not(feature = "precision-f64")))]
+#[cfg(not(feature = "precision-f64"))]
 #[inline]
-fn scalars_to_f32(v: &[spektrafilm_math::precision::Scalar]) -> std::borrow::Cow<'_, [f32]> {
-    std::borrow::Cow::Borrowed(v)
+fn scalars_to_f32(v: &[spektrafilm_math::precision::Scalar]) -> Cow<'_, [f32]> {
+    Cow::Borrowed(v)
 }
 
-#[cfg(all(feature = "wgpu-backend", feature = "precision-f64"))]
+#[cfg(feature = "precision-f64")]
 #[inline]
-fn scalars_to_f32(v: &[spektrafilm_math::precision::Scalar]) -> std::borrow::Cow<'static, [f32]> {
-    std::borrow::Cow::Owned(v.iter().map(|&s| s as f32).collect())
+fn scalars_to_f32(v: &[spektrafilm_math::precision::Scalar]) -> Cow<'static, [f32]> {
+    Cow::Owned(v.iter().map(|&s| s as f32).collect())
 }
 
 /// Convert a `Vec<f32>` from GPU readback into `Vec<Scalar>`.
 /// Zero-copy (identity) in f32 mode; allocates in f64 mode.
-#[cfg(all(feature = "wgpu-backend", not(feature = "precision-f64")))]
+#[cfg(not(feature = "precision-f64"))]
 #[inline]
 fn f32_to_scalars(v: Vec<f32>) -> Vec<spektrafilm_math::precision::Scalar> {
     v
 }
 
-/// Sanitize NaN values in spectral inputs before GPU upload.
-///
-/// **Why this exists**: profile JSON has NaN values for `channel_density` /
-/// `base_density` at UV/IR wavelengths where the dye/base density isn't
-/// measured. Python's `density_to_light` zeros NaN values out (correctly
-/// excluding those wavelengths from the einsum). WGSL on Metal compiles with
-/// fast-math semantics and optimizes away `x != x` NaN checks, so we cannot
-/// rely on in-shader NaN handling. We sanitize CPU-side instead:
-///
-/// - `channel_density` NaN → 0
-/// - `base_density` NaN OR any of its row in channel_density is NaN → +1000
-///   (so `pow(10, -1000) ≈ 0` zeros the whole wavelength's contribution)
-///
-/// This preserves Python's wavelength-skipping semantics exactly.
-#[cfg(feature = "wgpu-backend")]
-fn sanitize_spectral_inputs(
-    channel_density: &[[f64; 3]],
-    base_density: &[f64],
-    n_wl: usize,
-) -> (Vec<f32>, Vec<f32>) {
-    let mut cd = Vec::with_capacity(n_wl * 3);
-    let mut bd = Vec::with_capacity(n_wl);
-    for wl in 0..n_wl {
-        let r = channel_density[wl][0];
-        let g = channel_density[wl][1];
-        let b = channel_density[wl][2];
-        let base = if wl < base_density.len() {
-            base_density[wl]
-        } else {
-            f64::NAN
-        };
-        let row_has_nan = r.is_nan() || g.is_nan() || b.is_nan() || base.is_nan();
-        cd.push(if r.is_nan() { 0.0 } else { r as f32 });
-        cd.push(if g.is_nan() { 0.0 } else { g as f32 });
-        cd.push(if b.is_nan() { 0.0 } else { b as f32 });
-        bd.push(if row_has_nan { 1000.0 } else { base as f32 });
-    }
-    (cd, bd)
-}
-
-#[cfg(all(feature = "wgpu-backend", feature = "precision-f64"))]
+#[cfg(feature = "precision-f64")]
 #[inline]
 fn f32_to_scalars(v: Vec<f32>) -> Vec<spektrafilm_math::precision::Scalar> {
     v.into_iter().map(|x| x as f64).collect()
 }
 
-#[cfg(feature = "wgpu-backend")]
 pub struct WgpuBackend {
     device: wgpu::Device,
     queue: wgpu::Queue,
     /// Invocations per workgroup of the per-pixel shaders on this device.
     workgroup_size: u32,
-    /// Cache compiled compute pipelines keyed by shader source pointer.
-    /// `&'static str` is fine because all our shader sources come from `include_str!`.
-    pipeline_cache: std::sync::Mutex<std::collections::HashMap<usize, CachedPipeline>>,
+    /// Compiled pipelines. See [`WgpuBackend::cached_pipeline`].
+    pipeline_cache: Mutex<HashMap<usize, CachedPipeline>>,
     error_reporter: GpuErrorReporter,
 }
 
-#[cfg(feature = "wgpu-backend")]
+/// The clones share one pipeline.
+#[derive(Clone)]
 struct CachedPipeline {
-    bind_group_layout: wgpu::BindGroupLayout,
+    layout: wgpu::BindGroupLayout,
     pipeline: wgpu::ComputePipeline,
 }
 
-#[cfg(feature = "wgpu-backend")]
 impl WgpuBackend {
-    /// Create a buffer and upload its contents. The wgpu function with the
-    /// same name maps the buffer, and that panics if wgpu could not create it.
-    fn create_buffer_init(&self, desc: &wgpu::util::BufferInitDescriptor<'_>) -> wgpu::Buffer {
-        let buffer = self.device.create_buffer(&wgpu::BufferDescriptor {
-            label: desc.label,
-            size: desc.contents.len() as u64,
-            usage: desc.usage | wgpu::BufferUsages::COPY_DST,
+    /// Usage of the buffers that hold the images and the intermediate results.
+    const IMAGE_USAGE: wgpu::BufferUsages = wgpu::BufferUsages::STORAGE
+        .union(wgpu::BufferUsages::COPY_DST)
+        .union(wgpu::BufferUsages::COPY_SRC);
+
+    fn create_buffer(&self, label: &str, size: u64, usage: wgpu::BufferUsages) -> wgpu::Buffer {
+        self.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some(label),
+            size,
+            usage,
             mapped_at_creation: false,
-        });
-        self.queue.write_buffer(&buffer, 0, desc.contents);
+        })
+    }
+
+    fn scratch_buffer(&self, label: &str, size: u64) -> wgpu::Buffer {
+        self.create_buffer(label, size, Self::IMAGE_USAGE)
+    }
+
+    fn readback_buffer(&self, size: u64) -> wgpu::Buffer {
+        let usage = wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST;
+        self.create_buffer("readback", size, usage)
+    }
+
+    /// Create a buffer and upload its contents. `create_buffer_init` of wgpu maps
+    /// the buffer, and that panics if wgpu could not create it.
+    fn upload_buffer(
+        &self,
+        label: &str,
+        contents: &[u8],
+        usage: wgpu::BufferUsages,
+    ) -> wgpu::Buffer {
+        let usage = usage | wgpu::BufferUsages::COPY_DST;
+        let buffer = self.create_buffer(label, contents.len() as u64, usage);
+        self.queue.write_buffer(&buffer, 0, contents);
         buffer
+    }
+
+    fn storage_buffer(&self, label: &str, data: &[f32]) -> wgpu::Buffer {
+        let contents = bytemuck::cast_slice(data);
+        self.upload_buffer(label, contents, wgpu::BufferUsages::STORAGE)
+    }
+
+    fn uniform_buffer<T: bytemuck::Pod>(&self, label: &str, params: &T) -> wgpu::Buffer {
+        let contents = bytemuck::bytes_of(params);
+        self.upload_buffer(label, contents, wgpu::BufferUsages::UNIFORM)
     }
 
     /// Wait until the GPU completes the submitted work.
@@ -238,91 +217,30 @@ impl WgpuBackend {
         }
     }
 
-    /// Get or compile + cache a pipeline keyed by shader source pointer.
-    /// All shader sources come from `include_str!` so the pointer is stable.
-    fn get_or_compile_pipeline<F>(
-        &self,
-        shader_source: &'static str,
-        layout_entries_fn: F,
-    ) -> std::sync::MutexGuard<'_, std::collections::HashMap<usize, CachedPipeline>>
-    where
-        F: FnOnce() -> Vec<wgpu::BindGroupLayoutEntry>,
-    {
-        let key = shader_source.as_ptr() as usize;
-        let mut cache = self.pipeline_cache.lock().unwrap();
-        if !cache.contains_key(&key) {
-            let shader = self
-                .device
-                .create_shader_module(wgpu::ShaderModuleDescriptor {
-                    label: Some("compute_shader"),
-                    source: wgpu::ShaderSource::Wgsl(Cow::Borrowed(shader_source)),
-                });
-            let entries = layout_entries_fn();
-            let bind_group_layout =
-                self.device
-                    .create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-                        label: Some("compute_layout"),
-                        entries: &entries,
-                    });
-            let pipeline_layout =
-                self.device
-                    .create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-                        label: Some("compute_pipeline_layout"),
-                        bind_group_layouts: &[&bind_group_layout],
-                        push_constant_ranges: &[],
-                    });
-            let pipeline = self
-                .device
-                .create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
-                    label: Some("compute_pipeline"),
-                    layout: Some(&pipeline_layout),
-                    module: &shader,
-                    entry_point: Some("main"),
-                    compilation_options: wgpu::PipelineCompilationOptions {
-                        constants: &self.shader_constants(shader_source),
-                        ..Default::default()
-                    },
-                    cache: None,
-                });
-            cache.insert(
-                key,
-                CachedPipeline {
-                    bind_group_layout,
-                    pipeline,
-                },
-            );
-        }
-        cache
-    }
-
-    fn storage_buffer(&self, label: &str, data: &[f32]) -> wgpu::Buffer {
-        self.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-            label: Some(label),
-            contents: bytemuck::cast_slice(data),
-            usage: wgpu::BufferUsages::STORAGE,
-        })
-    }
-
-    fn uniform_buffer<T: bytemuck::Pod>(&self, label: &str, params: &T) -> wgpu::Buffer {
-        self.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-            label: Some(label),
-            contents: bytemuck::bytes_of(params),
-            usage: wgpu::BufferUsages::UNIFORM,
-        })
-    }
-
-    /// Get-or-compile a pipeline by shader source + binding layout. Cached by
-    /// shader source pointer.
+    /// Compile the shader on the first use. The key is the source pointer, which
+    /// is stable because all sources come from `include_str!`.
     fn cached_pipeline(
         &self,
         shader_source: &'static str,
         binding_types: &[wgpu::BufferBindingType],
-    ) -> CachedPipelineRef {
-        let entries: Vec<wgpu::BindGroupLayoutEntry> = binding_types
-            .iter()
-            .enumerate()
-            .map(|(i, &ty)| wgpu::BindGroupLayoutEntry {
-                binding: i as u32,
+    ) -> CachedPipeline {
+        self.pipeline_cache
+            .lock()
+            .unwrap()
+            .entry(shader_source.as_ptr() as usize)
+            .or_insert_with(|| self.compile_pipeline(shader_source, binding_types))
+            .clone()
+    }
+
+    fn compile_pipeline(
+        &self,
+        shader_source: &str,
+        binding_types: &[wgpu::BufferBindingType],
+    ) -> CachedPipeline {
+        let entries: Vec<_> = (0..)
+            .zip(binding_types)
+            .map(|(binding, &ty)| wgpu::BindGroupLayoutEntry {
+                binding,
                 visibility: wgpu::ShaderStages::COMPUTE,
                 ty: wgpu::BindingType::Buffer {
                     ty,
@@ -332,125 +250,51 @@ impl WgpuBackend {
                 count: None,
             })
             .collect();
-        let entries_for_compile = entries;
-        let mut cache = self.pipeline_cache.lock().unwrap();
-        let key = shader_source.as_ptr() as usize;
-        if !cache.contains_key(&key) {
-            let shader = self
-                .device
-                .create_shader_module(wgpu::ShaderModuleDescriptor {
-                    label: Some("compute_shader"),
-                    source: wgpu::ShaderSource::Wgsl(Cow::Borrowed(shader_source)),
-                });
-            let bind_group_layout =
-                self.device
-                    .create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-                        label: Some("compute_layout"),
-                        entries: &entries_for_compile,
-                    });
-            let pipeline_layout =
-                self.device
-                    .create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-                        label: Some("compute_pipeline_layout"),
-                        bind_group_layouts: &[&bind_group_layout],
-                        push_constant_ranges: &[],
-                    });
-            let pipeline = self
-                .device
-                .create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
-                    label: Some("compute_pipeline"),
-                    layout: Some(&pipeline_layout),
-                    module: &shader,
-                    entry_point: Some("main"),
-                    compilation_options: wgpu::PipelineCompilationOptions {
-                        constants: &self.shader_constants(shader_source),
-                        ..Default::default()
-                    },
-                    cache: None,
-                });
-            cache.insert(
-                key,
-                CachedPipeline {
-                    bind_group_layout,
-                    pipeline,
-                },
-            );
-        }
-        // Drop the guard but the underlying Arc keeps the entries alive.
-        // Return cloned handles.
-        let cached = cache.get(&key).unwrap();
-        CachedPipelineRef {
-            pipeline: cached.pipeline.clone(),
-            layout: cached.bind_group_layout.clone(),
-        }
+        let device = &self.device;
+        let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("compute_layout"),
+            entries: &entries,
+        });
+        let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("compute_pipeline_layout"),
+            bind_group_layouts: &[&layout],
+            push_constant_ranges: &[],
+        });
+        let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("compute_shader"),
+            source: wgpu::ShaderSource::Wgsl(Cow::Borrowed(shader_source)),
+        });
+        let pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+            label: Some("compute_pipeline"),
+            layout: Some(&pipeline_layout),
+            module: &shader,
+            entry_point: Some("main"),
+            compilation_options: wgpu::PipelineCompilationOptions {
+                constants: &self.shader_constants(shader_source),
+                ..Default::default()
+            },
+            cache: None,
+        });
+        CachedPipeline { layout, pipeline }
     }
 }
 
-#[cfg(feature = "wgpu-backend")]
-#[derive(Clone)]
-struct CachedPipelineRef {
-    pipeline: wgpu::ComputePipeline,
-    layout: wgpu::BindGroupLayout,
-}
+/// Size of one pixel on the GPU: three `f32` values.
+const BYTES_PER_PIXEL: u64 = 3 * size_of::<f32>() as u64;
 
-#[cfg(feature = "wgpu-backend")]
 fn pixel_count(image: &ImageBuf) -> u64 {
     u64::from(image.width) * u64::from(image.height)
 }
 
-/// Size of `image` on the GPU, with three `f32` values for each pixel.
-#[cfg(feature = "wgpu-backend")]
 fn image_bytes(image: &ImageBuf) -> u64 {
-    pixel_count(image) * 3 * size_of::<f32>() as u64
+    pixel_count(image) * BYTES_PER_PIXEL
 }
 
-#[cfg(feature = "wgpu-backend")]
 fn narrow_to_f32(values: &[f64]) -> Vec<f32> {
     values.iter().map(|&v| v as f32).collect()
 }
 
-/// Flatten per-channel rows to f32. NaN becomes 0, because Metal compiles
-/// shaders without NaN support.
-#[cfg(feature = "wgpu-backend")]
-fn flatten_without_nan(rows: &[[f64; 3]]) -> Vec<f32> {
-    rows.iter()
-        .flatten()
-        .map(|&v| if v.is_nan() { 0.0 } else { v as f32 })
-        .collect()
-}
-
-/// Convert a row-major matrix to the std140 layout of a WGSL `mat3x3`: three
-/// columns, each padded to a vec4.
-#[cfg(feature = "wgpu-backend")]
-fn std140_columns(m: &[[f64; 3]; 3]) -> [[f32; 4]; 3] {
-    [0, 1, 2].map(|c| [m[0][c] as f32, m[1][c] as f32, m[2][c] as f32, 0.0])
-}
-
-#[cfg(feature = "wgpu-backend")]
-struct DispatchJob {
-    _params_buf: wgpu::Buffer,
-    pipeline: CachedPipelineRef,
-    bg: wgpu::BindGroup,
-}
-
-/// Detects whether a 1D sequence is uniformly spaced (within tight tolerance).
-#[cfg(feature = "wgpu-backend")]
-fn is_uniform(xs: &[f64]) -> bool {
-    if xs.len() < 3 {
-        return true;
-    }
-    let step = (xs[xs.len() - 1] - xs[0]) / (xs.len() as f64 - 1.0);
-    let tol = step.abs() * 1e-9 + 1e-12;
-    for i in 1..xs.len() {
-        let expected = xs[0] + (i as f64) * step;
-        if (xs[i] - expected).abs() > tol {
-            return false;
-        }
-    }
-    true
-}
-
-#[cfg(all(test, feature = "wgpu-backend"))]
+#[cfg(test)]
 mod tests {
     use super::*;
     use crate::{ComputeBackend, cpu_backend};

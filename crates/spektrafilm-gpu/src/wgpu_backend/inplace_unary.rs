@@ -1,180 +1,101 @@
 //! Stages of the film chain that change each pixel in place, without other inputs.
 
-use super::{DispatchJob, WgpuBackend};
+use super::WgpuBackend;
+use super::chain_images::ChainImages;
+use super::compute_pass::{ComputePass, CountParams};
 
-pub(super) struct InplaceUnaryState {
-    job: DispatchJob,
-}
+impl WgpuBackend {
+    /// Film raw → log10.
+    pub(super) fn encode_log10(&self, encoder: &mut wgpu::CommandEncoder, images: &ChainImages) {
+        self.encode_in_place(
+            encoder,
+            images,
+            include_str!("../../../spektrafilm-shaders/wgsl/log10_inplace.wgsl"),
+            &CountParams::new(images.n_pixels()),
+        );
+    }
 
-impl InplaceUnaryState {
-    pub(super) fn encode_passes(
+    /// Print log_raw → linear raw, multiplied by `scale`.
+    pub(super) fn encode_log_to_linear(
         &self,
         encoder: &mut wgpu::CommandEncoder,
-        n_pixels: u32,
-        workgroup_size: u32,
-    ) {
-        let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
-            label: Some("inplace_unary"),
-            timestamp_writes: None,
-        });
-        pass.set_pipeline(&self.job.pipeline.pipeline);
-        pass.set_bind_group(0, &self.job.bg, &[]);
-        pass.dispatch_workgroups(n_pixels.div_ceil(workgroup_size), 1, 1);
-    }
-}
-
-pub(super) fn build_log_to_linear_state(
-    device: &wgpu::Device,
-    n_pixels: u32,
-    scale: f32,
-    img: &wgpu::Buffer,
-    backend: &WgpuBackend,
-) -> InplaceUnaryState {
-    #[repr(C)]
-    #[derive(Copy, Clone, bytemuck::Pod, bytemuck::Zeroable)]
-    struct Params {
-        n_pixels: u32,
+        images: &ChainImages,
         scale: f32,
-        _pad: [u32; 2],
-    }
-    let pipe = backend.cached_pipeline(
-        include_str!("../../../spektrafilm-shaders/wgsl/log_to_linear_scaled.wgsl"),
-        &[
-            wgpu::BufferBindingType::Uniform,
-            wgpu::BufferBindingType::Storage { read_only: false },
-        ],
-    );
-    let params_buf = backend.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-        label: Some("print_log_to_linear_params"),
-        contents: bytemuck::bytes_of(&Params {
-            n_pixels,
-            scale,
-            _pad: [0; 2],
-        }),
-        usage: wgpu::BufferUsages::UNIFORM,
-    });
-    let bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
-        label: Some("print_log_to_linear_bg"),
-        layout: &pipe.layout,
-        entries: &[
-            wgpu::BindGroupEntry {
-                binding: 0,
-                resource: params_buf.as_entire_binding(),
+    ) {
+        #[repr(C)]
+        #[derive(Copy, Clone, bytemuck::Pod, bytemuck::Zeroable)]
+        struct Params {
+            n_pixels: u32,
+            scale: f32,
+            _pad: [u32; 2],
+        }
+        self.encode_in_place(
+            encoder,
+            images,
+            include_str!("../../../spektrafilm-shaders/wgsl/log_to_linear_scaled.wgsl"),
+            &Params {
+                n_pixels: images.n_pixels(),
+                scale,
+                _pad: [0; 2],
             },
-            wgpu::BindGroupEntry {
-                binding: 1,
-                resource: img.as_entire_binding(),
-            },
-        ],
-    });
-    InplaceUnaryState {
-        job: DispatchJob {
-            _params_buf: params_buf,
-            pipeline: pipe,
-            bg,
-        },
+        );
     }
-}
 
-pub(super) fn build_linear_to_log_state(
-    device: &wgpu::Device,
-    n_pixels: u32,
-    img: &wgpu::Buffer,
-    backend: &WgpuBackend,
-) -> InplaceUnaryState {
-    #[repr(C)]
-    #[derive(Copy, Clone, bytemuck::Pod, bytemuck::Zeroable)]
-    struct Params {
-        n_pixels: u32,
-        _pad: [u32; 7],
+    /// Linear print raw → log10.
+    pub(super) fn encode_linear_to_log(
+        &self,
+        encoder: &mut wgpu::CommandEncoder,
+        images: &ChainImages,
+    ) {
+        self.encode_in_place(
+            encoder,
+            images,
+            include_str!("../../../spektrafilm-shaders/wgsl/linear_to_log10_outer.wgsl"),
+            &CountParams::new(images.n_pixels()),
+        );
     }
-    let pipe = backend.cached_pipeline(
-        include_str!("../../../spektrafilm-shaders/wgsl/linear_to_log10_outer.wgsl"),
-        &[
-            wgpu::BufferBindingType::Uniform,
-            wgpu::BufferBindingType::Storage { read_only: false },
-        ],
-    );
-    let params_buf = backend.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-        label: Some("print_linear_to_log_params"),
-        contents: bytemuck::bytes_of(&Params {
-            n_pixels,
-            _pad: [0; 7],
-        }),
-        usage: wgpu::BufferUsages::UNIFORM,
-    });
-    let bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
-        label: Some("print_linear_to_log_bg"),
-        layout: &pipe.layout,
-        entries: &[
-            wgpu::BindGroupEntry {
-                binding: 0,
-                resource: params_buf.as_entire_binding(),
-            },
-            wgpu::BindGroupEntry {
-                binding: 1,
-                resource: img.as_entire_binding(),
-            },
-        ],
-    });
-    InplaceUnaryState {
-        job: DispatchJob {
-            _params_buf: params_buf,
-            pipeline: pipe,
-            bg,
-        },
-    }
-}
 
-pub(super) fn build_post_scan_state(
-    device: &wgpu::Device,
-    n_pixels: u32,
-    output_cctf_encoding: bool,
-    img: &wgpu::Buffer,
-    backend: &WgpuBackend,
-) -> InplaceUnaryState {
-    #[repr(C)]
-    #[derive(Copy, Clone, bytemuck::Pod, bytemuck::Zeroable)]
-    struct Params {
-        n_pixels: u32,
-        output_cctf_encoding: u32,
-        _pad: [u32; 2],
+    /// Clamp the final RGB and optionally encode it as sRGB.
+    pub(super) fn encode_post_scan(
+        &self,
+        encoder: &mut wgpu::CommandEncoder,
+        images: &ChainImages,
+        output_cctf_encoding: bool,
+    ) {
+        #[repr(C)]
+        #[derive(Copy, Clone, bytemuck::Pod, bytemuck::Zeroable)]
+        struct Params {
+            n_pixels: u32,
+            output_cctf_encoding: u32,
+            _pad: [u32; 2],
+        }
+        self.encode_in_place(
+            encoder,
+            images,
+            include_str!("../../../spektrafilm-shaders/wgsl/post_scan.wgsl"),
+            &Params {
+                n_pixels: images.n_pixels(),
+                output_cctf_encoding: u32::from(output_cctf_encoding),
+                _pad: [0; 2],
+            },
+        );
     }
-    let pipe = backend.cached_pipeline(
-        include_str!("../../../spektrafilm-shaders/wgsl/post_scan.wgsl"),
-        &[
-            wgpu::BufferBindingType::Uniform,
-            wgpu::BufferBindingType::Storage { read_only: false },
-        ],
-    );
-    let params_buf = backend.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-        label: Some("post_scan_params"),
-        contents: bytemuck::bytes_of(&Params {
-            n_pixels,
-            output_cctf_encoding: u32::from(output_cctf_encoding),
-            _pad: [0; 2],
-        }),
-        usage: wgpu::BufferUsages::UNIFORM,
-    });
-    let bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
-        label: Some("post_scan_bg"),
-        layout: &pipe.layout,
-        entries: &[
-            wgpu::BindGroupEntry {
-                binding: 0,
-                resource: params_buf.as_entire_binding(),
-            },
-            wgpu::BindGroupEntry {
-                binding: 1,
-                resource: img.as_entire_binding(),
-            },
-        ],
-    });
-    InplaceUnaryState {
-        job: DispatchJob {
-            _params_buf: params_buf,
-            pipeline: pipe,
-            bg,
-        },
+
+    fn encode_in_place<T: bytemuck::Pod>(
+        &self,
+        encoder: &mut wgpu::CommandEncoder,
+        images: &ChainImages,
+        shader: &'static str,
+        params: &T,
+    ) {
+        ComputePass {
+            label: "inplace_unary",
+            shader,
+            params: &self.uniform_buffer("inplace_unary_params", params),
+            inputs: &[],
+            outputs: &[&images.buf_b],
+            workgroups: self.item_workgroups(images.n_pixels()),
+        }
+        .encode(self, encoder);
     }
 }

@@ -1,5 +1,6 @@
 //! The wgpu device of the backend: setup, limits, and errors.
 
+use super::compute_pass::TILE_SIZE;
 use super::{GpuError, WgpuBackend};
 
 /// Largest number of invocations per workgroup of the per-pixel shaders.
@@ -8,9 +9,6 @@ const MAX_WORKGROUP_SIZE: u32 = 1024;
 /// Invocations per workgroup of the shaders with a fixed size: 256 in
 /// `max_reduce.wgsl`, and 16×16 in the blur shaders.
 const MIN_WORKGROUP_SIZE: u32 = 256;
-
-/// Height of the 16×16 workgroups of the blur shaders.
-const BLUR_WORKGROUP_HEIGHT: u32 = 16;
 
 /// Largest number of storage buffers of one shader (`scan_spectral.wgsl`).
 const MAX_STORAGE_BUFFERS: u32 = 8;
@@ -47,6 +45,31 @@ impl GpuErrorReporter {
     }
 }
 
+/// The limits that `WgpuBackend::new` requests from the adapter.
+fn necessary_limits(adapter_limits: &wgpu::Limits) -> wgpu::Limits {
+    // The default `Limits` cap storage buffer bindings at 128 MB,
+    // which a 6-channel ≥ 14 MP image exceeds (image_bytes =
+    // width × height × 3 × 4). Bump every relevant limit up to the
+    // adapter's hardware ceiling so we can render arbitrary
+    // megapixel counts (within RAM).
+    let mut limits = wgpu::Limits::default();
+    limits.max_storage_buffer_binding_size = adapter_limits.max_storage_buffer_binding_size;
+    limits.max_buffer_size = adapter_limits.max_buffer_size;
+    limits.max_compute_workgroups_per_dimension =
+        adapter_limits.max_compute_workgroups_per_dimension;
+    limits.max_bind_groups = adapter_limits.max_bind_groups.max(limits.max_bind_groups);
+    // Our per-pixel shaders use large workgroups so the dispatch grid
+    // stays under the 65535-per-dimension limit even for 30+ MP images.
+    // The default Limits cap workgroup invocations at 256, so we have to
+    // lift that here too. DirectX 12 allows only 768 in wgpu.
+    limits.max_compute_invocations_per_workgroup =
+        adapter_limits.max_compute_invocations_per_workgroup;
+    limits.max_compute_workgroup_size_x = adapter_limits.max_compute_workgroup_size_x;
+    limits.max_compute_workgroup_size_y = adapter_limits.max_compute_workgroup_size_y;
+    limits.max_compute_workgroup_size_z = adapter_limits.max_compute_workgroup_size_z;
+    limits
+}
+
 impl WgpuBackend {
     /// Open the most powerful GPU. Use [`WgpuBackend::from_device`] to share the
     /// device of the application.
@@ -63,28 +86,7 @@ impl WgpuBackend {
         }))
         .ok()?;
 
-        // The default `Limits` cap storage buffer bindings at 128 MB,
-        // which a 6-channel ≥ 14 MP image exceeds (image_bytes =
-        // width × height × 3 × 4). Bump every relevant limit up to the
-        // adapter's hardware ceiling so we can render arbitrary
-        // megapixel counts (within RAM).
         let adapter_info = adapter.get_info();
-        let adapter_limits = adapter.limits();
-        let mut limits = wgpu::Limits::default();
-        limits.max_storage_buffer_binding_size = adapter_limits.max_storage_buffer_binding_size;
-        limits.max_buffer_size = adapter_limits.max_buffer_size;
-        limits.max_compute_workgroups_per_dimension =
-            adapter_limits.max_compute_workgroups_per_dimension;
-        limits.max_bind_groups = adapter_limits.max_bind_groups.max(limits.max_bind_groups);
-        // Our per-pixel shaders use large workgroups so the dispatch grid
-        // stays under the 65535-per-dimension limit even for 30+ MP images.
-        // The default Limits cap workgroup invocations at 256, so we have to
-        // lift that here too. DirectX 12 allows only 768 in wgpu.
-        limits.max_compute_invocations_per_workgroup =
-            adapter_limits.max_compute_invocations_per_workgroup;
-        limits.max_compute_workgroup_size_x = adapter_limits.max_compute_workgroup_size_x;
-        limits.max_compute_workgroup_size_y = adapter_limits.max_compute_workgroup_size_y;
-        limits.max_compute_workgroup_size_z = adapter_limits.max_compute_workgroup_size_z;
         // MAPPABLE_PRIMARY_BUFFERS lets the input/output STORAGE buffers also
         // be MAP_WRITE / MAP_READ, so they map directly for a zero-copy
         // upload/readback. On unified-memory GPUs this skips the slow
@@ -98,7 +100,7 @@ impl WgpuBackend {
         let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
             label: Some("spektrafilm"),
             required_features: opt_feats,
-            required_limits: limits,
+            required_limits: necessary_limits(&adapter.limits()),
             memory_hints: wgpu::MemoryHints::Performance,
             experimental_features: wgpu::ExperimentalFeatures::disabled(),
             trace: wgpu::Trace::Off,
@@ -115,27 +117,28 @@ impl WgpuBackend {
             })
             .ok()?;
 
-        // Without these callbacks, wgpu panics on an error and does not report
-        // a lost device.
-        let uncaptured = backend.error_reporter();
-        backend
-            .device
-            .on_uncaptured_error(std::sync::Arc::new(move |error: wgpu::Error| {
-                uncaptured.report_error(&error);
-            }));
-        let lost = backend.error_reporter();
-        backend
-            .device
-            .set_device_lost_callback(move |reason, message| {
-                lost.report_device_lost(reason, &message);
-            });
-
+        backend.install_error_callbacks();
         tracing::info!(
             adapter = adapter_info.name,
             backend = ?adapter_info.backend,
             "wgpu backend initialized"
         );
         Some(backend)
+    }
+
+    /// Without these callbacks, wgpu panics on an error and does not report a
+    /// lost device.
+    fn install_error_callbacks(&self) {
+        let uncaptured = self.error_reporter();
+        self.device
+            .on_uncaptured_error(std::sync::Arc::new(move |error: wgpu::Error| {
+                uncaptured.report_error(&error);
+            }));
+        let lost = self.error_reporter();
+        self.device
+            .set_device_lost_callback(move |reason, message| {
+                lost.report_device_lost(reason, &message);
+            });
     }
 
     /// Use a device that the application opened. No optional feature is necessary.
@@ -190,7 +193,7 @@ impl WgpuBackend {
             ),
             (
                 "max_compute_workgroup_size_y",
-                BLUR_WORKGROUP_HEIGHT,
+                TILE_SIZE,
                 limits.max_compute_workgroup_size_y,
             ),
             (
@@ -209,7 +212,7 @@ impl WgpuBackend {
             device,
             queue,
             workgroup_size,
-            pipeline_cache: std::sync::Mutex::new(std::collections::HashMap::new()),
+            pipeline_cache: Default::default(),
             error_reporter: GpuErrorReporter::default(),
         })
     }
