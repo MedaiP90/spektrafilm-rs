@@ -18,7 +18,9 @@ use spektrafilm_math::matrix::matrix_product;
 use spektrafilm_math::precision::Scalar;
 use spektrafilm_math::spectral::N_WAVELENGTHS;
 
-use crate::{ComputeBackend, FilmChainParams, PrintExposure, SpectralScan, cpu_backend};
+use crate::{
+    ComputeBackend, FilmChainParams, PrintExposure, SpectralDensity, SpectralScan, cpu_backend,
+};
 
 mod film_chain;
 
@@ -1212,6 +1214,18 @@ extern "C" __global__ void gamut_compress_kernel(
 
 "#;
 
+/// What the scan kernel needs, in addition to the density image.
+struct DeviceScan<'a> {
+    medium: SpectralDensity<'a>,
+    illuminant: &'a [f64],
+    normalization: f64,
+    /// XYZ → output RGB, with the adaptation to the output white.
+    xyz_to_rgb: [[f64; 3]; 3],
+    bw_xyz_remap: Option<(f64, f64)>,
+    /// Keep the values outside [0, 1].
+    skip_clamp: bool,
+}
+
 pub struct CudaBackend {
     stream: Arc<CudaStream>,
     _module: Arc<CudaModule>,
@@ -1873,22 +1887,35 @@ impl CudaBackend {
         self.add_scaled(&tail, n_pixels, w, false, &mut mix)?;
         self.add_scaled(&mix, n_pixels, -1.0, false, log_raw)?;
 
-        check_length(
-            "density_curves",
-            dp.density_curves_0.len(),
-            dp.log_exposure.len(),
-        )?;
-        let log_exp_f32: Vec<f32> = dp.log_exposure.iter().map(|&v| v as f32).collect();
-        let curves_f32 = flatten_curves_f32(dp.density_curves_0);
+        self.run_density_curves_device(
+            log_raw,
+            density,
+            n_pixels,
+            dp.log_exposure,
+            dp.density_curves_0,
+            dp.gamma_factor,
+        )
+    }
+
+    /// Interpolate the characteristic curves: `log_raw` (log exposure) →
+    /// `density`.
+    fn run_density_curves_device(
+        &self,
+        log_raw: &CudaSlice<f32>,
+        density: &mut CudaSlice<f32>,
+        n_pixels: u32,
+        log_exposure: &[f64],
+        density_curves: &[[f64; 3]],
+        gamma: f64,
+    ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+        check_length("density_curves", density_curves.len(), log_exposure.len())?;
+        let log_exp_f32: Vec<f32> = log_exposure.iter().map(|&v| v as f32).collect();
+        let curves_f32 = flatten_curves_f32(density_curves);
         let log_exp_dev = self.stream.clone_htod(&log_exp_f32)?;
         let curves_dev = self.stream.clone_htod(&curves_f32)?;
-        let k = dp.log_exposure.len() as u32;
-        let uniform = if is_uniform_grid(dp.log_exposure) {
-            1u32
-        } else {
-            0u32
-        };
-        let gamma_inv = (1.0 / dp.gamma_factor) as f32;
+        let k = log_exposure.len() as u32;
+        let uniform = u32::from(is_uniform_grid(log_exposure));
+        let gamma_inv = (1.0 / gamma) as f32;
         let mut launch = self.stream.launch_builder(&self.density_kernel);
         launch
             .arg(log_raw)
@@ -1899,8 +1926,98 @@ impl CudaBackend {
             .arg(&log_exp_dev)
             .arg(&curves_dev)
             .arg(density);
-        launch_kernel(&mut launch, LaunchConfig::for_num_elems(n_pixels))?;
-        Ok(())
+        launch_kernel(&mut launch, LaunchConfig::for_num_elems(n_pixels))
+    }
+
+    /// Spectral integration of the viewing light: `density_cmy` → `output`
+    /// (linear rgb).
+    fn run_scan_device(
+        &self,
+        density_cmy: &CudaSlice<f32>,
+        n_pixels: u32,
+        scan: &DeviceScan<'_>,
+        output: &mut CudaSlice<f32>,
+    ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+        let n_wl = scan.medium.channels.len();
+        check_length("viewing illuminant", scan.illuminant.len(), n_wl)?;
+        check_length("color matching functions", N_WAVELENGTHS, n_wl)?;
+        let (channel_density, base_density) =
+            sanitize_spectral_inputs(scan.medium.channels, scan.medium.base, n_wl);
+        let illuminant: Vec<f32> = scan.illuminant.iter().map(|&v| v as f32).collect();
+        let channel_density_dev = self.stream.clone_htod(&channel_density)?;
+        let base_density_dev = self.stream.clone_htod(&base_density)?;
+        let illuminant_dev = self.stream.clone_htod(&illuminant)?;
+        let matrix_dev = self.stream.clone_htod(&matrix_f32(&scan.xyz_to_rgb))?;
+        let cmf_x_dev = self.stream.clone_htod(&spektrafilm_math::spectral::CMF_X)?;
+        let cmf_y_dev = self.stream.clone_htod(&spektrafilm_math::spectral::CMF_Y)?;
+        let cmf_z_dev = self.stream.clone_htod(&spektrafilm_math::spectral::CMF_Z)?;
+        let n_wavelengths = n_wl as u32;
+        let normalization = scan.normalization as f32;
+        let (bw_m, bw_q, bw_enable) = match scan.bw_xyz_remap {
+            Some((m, q)) => (m as f32, q as f32, 1u32),
+            None => (1.0f32, 0.0f32, 0u32),
+        };
+        let skip_clamp = u32::from(scan.skip_clamp);
+        let mut launch = self.stream.launch_builder(&self.scan_kernel);
+        launch
+            .arg(density_cmy)
+            .arg(&n_pixels)
+            .arg(&n_wavelengths)
+            .arg(&normalization)
+            .arg(&matrix_dev)
+            .arg(&bw_m)
+            .arg(&bw_q)
+            .arg(&bw_enable)
+            .arg(&skip_clamp)
+            .arg(&channel_density_dev)
+            .arg(&base_density_dev)
+            .arg(&illuminant_dev)
+            .arg(&cmf_x_dev)
+            .arg(&cmf_y_dev)
+            .arg(&cmf_z_dev)
+            .arg(output);
+        launch_kernel(&mut launch, LaunchConfig::for_num_elems(n_pixels))
+    }
+
+    /// Spectral integration of the film light: `density_cmy` → `output` (log
+    /// print exposure).
+    fn run_print_exposure_device(
+        &self,
+        density_cmy: &CudaSlice<f32>,
+        n_pixels: u32,
+        exposure: &PrintExposure<'_>,
+        output: &mut CudaSlice<f32>,
+    ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+        let n_wl = exposure.film.channels.len();
+        check_length("print illuminant", exposure.illuminant.len(), n_wl)?;
+        check_length("print sensitivity", exposure.sensitivity.len(), n_wl)?;
+        let (channel_density, base_density) =
+            sanitize_spectral_inputs(exposure.film.channels, exposure.film.base, n_wl);
+        let illuminant: Vec<f32> = exposure.illuminant.iter().map(|&v| v as f32).collect();
+        let channel_density_dev = self.stream.clone_htod(&channel_density)?;
+        let base_density_dev = self.stream.clone_htod(&base_density)?;
+        let illuminant_dev = self.stream.clone_htod(&illuminant)?;
+        let sensitivity_dev = self
+            .stream
+            .clone_htod(&flatten_curves_f32(exposure.sensitivity))?;
+        let n_wavelengths = n_wl as u32;
+        let normalization_factor = exposure.normalization_factor as f32;
+        let [preflash_r, preflash_g, preflash_b] = exposure.preflash.map(|v| v as f32);
+        let mut launch = self.stream.launch_builder(&self.print_kernel);
+        launch
+            .arg(density_cmy)
+            .arg(&n_pixels)
+            .arg(&n_wavelengths)
+            .arg(&normalization_factor)
+            .arg(&preflash_r)
+            .arg(&preflash_g)
+            .arg(&preflash_b)
+            .arg(&channel_density_dev)
+            .arg(&base_density_dev)
+            .arg(&illuminant_dev)
+            .arg(&sensitivity_dev)
+            .arg(output);
+        launch_kernel(&mut launch, LaunchConfig::for_num_elems(n_pixels))
     }
 
     fn run_scan_spectral(
@@ -1908,56 +2025,19 @@ impl CudaBackend {
         density_cmy: &ImageBuf,
         scan: &SpectralScan<'_>,
     ) -> Result<Vec<f32>, Box<dyn std::error::Error + Send + Sync>> {
-        let n_wl = scan.medium.channels.len();
         let n_pixels = checked_pixel_count(density_cmy)?;
-        check_length("illuminant", scan.illuminant.len(), n_wl)?;
-        check_length("color matching functions", N_WAVELENGTHS, n_wl)?;
-
-        let matrix = matrix_f32(&matrix_product(scan.xyz_to_rgb, scan.cat));
-
-        let (mut cd_flat, mut bd) =
-            sanitize_spectral_inputs(scan.medium.channels, scan.medium.base, n_wl);
-        bd.resize(n_wl, 0.0);
-        cd_flat.resize(n_wl * 3, 0.0);
-        let illu_f32: Vec<f32> = scan.illuminant.iter().map(|&v| v as f32).collect();
         let input_f32 = scalars_to_f32(&density_cmy.data);
-
         let input_dev = self.stream.clone_htod(input_f32.as_ref())?;
-        let matrix_dev = self.stream.clone_htod(&matrix)?;
-        let cd_dev = self.stream.clone_htod(&cd_flat)?;
-        let bd_dev = self.stream.clone_htod(&bd)?;
-        let illu_dev = self.stream.clone_htod(&illu_f32)?;
-        let cmf_x_dev = self.stream.clone_htod(&spektrafilm_math::spectral::CMF_X)?;
-        let cmf_y_dev = self.stream.clone_htod(&spektrafilm_math::spectral::CMF_Y)?;
-        let cmf_z_dev = self.stream.clone_htod(&spektrafilm_math::spectral::CMF_Z)?;
         let mut out_dev = self.alloc_f32(n_pixels as usize * 3)?;
-
-        let n_wl_u32 = n_wl as u32;
-        let normalization_f32 = scan.normalization as f32;
-        let bw_m = 1.0f32;
-        let bw_q = 0.0f32;
-        let bw_enable = 0u32;
-        let skip_clamp = 1u32;
-        let mut launch = self.stream.launch_builder(&self.scan_kernel);
-        launch
-            .arg(&input_dev)
-            .arg(&n_pixels)
-            .arg(&n_wl_u32)
-            .arg(&normalization_f32)
-            .arg(&matrix_dev)
-            .arg(&bw_m)
-            .arg(&bw_q)
-            .arg(&bw_enable)
-            .arg(&skip_clamp)
-            .arg(&cd_dev)
-            .arg(&bd_dev)
-            .arg(&illu_dev)
-            .arg(&cmf_x_dev)
-            .arg(&cmf_y_dev)
-            .arg(&cmf_z_dev)
-            .arg(&mut out_dev);
-        launch_kernel(&mut launch, LaunchConfig::for_num_elems(n_pixels))?;
-
+        let device_scan = DeviceScan {
+            medium: scan.medium,
+            illuminant: scan.illuminant,
+            normalization: scan.normalization,
+            xyz_to_rgb: matrix_product(scan.xyz_to_rgb, scan.cat),
+            bw_xyz_remap: None,
+            skip_clamp: true,
+        };
+        self.run_scan_device(&input_dev, n_pixels, &device_scan, &mut out_dev)?;
         Ok(self.stream.clone_dtoh(&out_dev)?)
     }
 
@@ -1966,51 +2046,11 @@ impl CudaBackend {
         density_cmy: &ImageBuf,
         exposure: &PrintExposure<'_>,
     ) -> Result<Vec<f32>, Box<dyn std::error::Error + Send + Sync>> {
-        let n_wl = exposure.film.channels.len();
         let n_pixels = checked_pixel_count(density_cmy)?;
-        check_length("illuminant", exposure.illuminant.len(), n_wl)?;
-        check_length("sensitivity", exposure.sensitivity.len(), n_wl)?;
-
-        let (mut cd_flat, mut bd) =
-            sanitize_spectral_inputs(exposure.film.channels, exposure.film.base, n_wl);
-        bd.resize(n_wl, 0.0);
-        cd_flat.resize(n_wl * 3, 0.0);
-        let illu_f32: Vec<f32> = exposure.illuminant.iter().map(|&v| v as f32).collect();
-        let sens_flat: Vec<f32> = exposure
-            .sensitivity
-            .iter()
-            .flat_map(|r| r.iter().map(|&v| if v.is_nan() { 0.0 } else { v as f32 }))
-            .collect();
         let input_f32 = scalars_to_f32(&density_cmy.data);
-
         let input_dev = self.stream.clone_htod(input_f32.as_ref())?;
-        let cd_dev = self.stream.clone_htod(&cd_flat)?;
-        let bd_dev = self.stream.clone_htod(&bd)?;
-        let illu_dev = self.stream.clone_htod(&illu_f32)?;
-        let sens_dev = self.stream.clone_htod(&sens_flat)?;
         let mut out_dev = self.alloc_f32(n_pixels as usize * 3)?;
-
-        let n_wl_u32 = n_wl as u32;
-        let normalization_factor_f32 = exposure.normalization_factor as f32;
-        let preflash_r = exposure.preflash[0] as f32;
-        let preflash_g = exposure.preflash[1] as f32;
-        let preflash_b = exposure.preflash[2] as f32;
-        let mut launch = self.stream.launch_builder(&self.print_kernel);
-        launch
-            .arg(&input_dev)
-            .arg(&n_pixels)
-            .arg(&n_wl_u32)
-            .arg(&normalization_factor_f32)
-            .arg(&preflash_r)
-            .arg(&preflash_g)
-            .arg(&preflash_b)
-            .arg(&cd_dev)
-            .arg(&bd_dev)
-            .arg(&illu_dev)
-            .arg(&sens_dev)
-            .arg(&mut out_dev);
-        launch_kernel(&mut launch, LaunchConfig::for_num_elems(n_pixels))?;
-
+        self.run_print_exposure_device(&input_dev, n_pixels, exposure, &mut out_dev)?;
         Ok(self.stream.clone_dtoh(&out_dev)?)
     }
 }
