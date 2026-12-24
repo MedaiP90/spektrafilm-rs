@@ -1,9 +1,10 @@
 //! Output gamut compression stage of the film chain.
 
+use super::WgpuBackend;
 use super::chain_images::ChainImages;
 use super::compute_pass::{ComputePass, vec4};
 use super::pixel_passes::std140_columns;
-use super::{WgpuBackend, narrow_to_f32};
+use crate::gpu_data::narrow_to_f32;
 
 impl WgpuBackend {
     /// Gamut compression in place on buf_b (the scan output), between glare and

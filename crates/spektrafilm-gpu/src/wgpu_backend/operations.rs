@@ -6,8 +6,8 @@ use spektrafilm_math::matrix::matrix_product;
 use spektrafilm_math::spectral::{TcLut, build_rgb_to_adapted_xyz};
 
 use super::WgpuBackend;
-use super::pixel_passes::{DensityCurves, Scan};
 use crate::cpu_backend::CpuBackend;
+use crate::gpu_data::{DensityCurves, Scan};
 use crate::{ComputeBackend, FilmChainParams, PrintExposure, SpectralScan};
 
 impl ComputeBackend for WgpuBackend {

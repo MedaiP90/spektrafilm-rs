@@ -4,9 +4,8 @@ use spektrafilm_math::image::ImageBuf;
 
 use super::chain_images::ChainImages;
 use super::gaussian_blur::SeparableBlur;
-use super::pixel_passes::{DensityCurves, Scan};
 use super::{GpuError, WgpuBackend, pixel_count};
-use crate::{FilmChainParams, FrontPass, PrintExposure, SpectralDensity};
+use crate::{FilmChainParams, FrontPass};
 
 /// The highlight boost processes each channel value and not each pixel.
 const BOOST_ITEMS_PER_PIXEL: u64 = 3;
@@ -73,15 +72,10 @@ impl WgpuBackend {
         // The front pass outputs raw (not log_raw), so a small log10 shader
         // transforms buf_b in place first.
         self.encode_log10(encoder, images);
-        let curves = DensityCurves {
-            log_exposure: p.film_log_exposure,
-            densities: p.film_density_curves_normalized,
-            gamma: p.film_gamma,
-        };
         self.encode_density_curves(
             encoder,
             images.size(),
-            &curves,
+            &p.film_curves(),
             &images.buf_b,
             &images.buf_a,
         );
@@ -101,41 +95,17 @@ impl WgpuBackend {
         p: &FilmChainParams<'_>,
         images: &ChainImages,
     ) {
-        // With enlarger diffusion, the log-to-linear pass applies the scale.
-        let scale_is_separate =
-            p.enlarger_diffusion.is_some() && p.print_exposure_scale as f32 != 0.0;
-        let normalization_factor = if scale_is_separate {
-            p.print_normalization_factor / p.print_exposure_scale
-        } else {
-            p.print_normalization_factor
-        };
-        let exposure = PrintExposure {
-            film: SpectralDensity {
-                channels: p.film_channel_density,
-                base: p.film_base_density,
-            },
-            illuminant: p.print_illuminant,
-            sensitivity: p.print_sensitivity,
-            normalization_factor,
-            preflash: p.preflash,
-        };
-        self.encode_print_exposure(encoder, images, &exposure);
+        self.encode_print_exposure(encoder, images, &p.print_exposure());
         // The diffusion filter needs linear raw, not log_raw.
         if let Some(plan) = &p.enlarger_diffusion {
             self.encode_log_to_linear(encoder, images, p.print_exposure_scale as f32);
             self.encode_diffusion(encoder, plan, images);
             self.encode_linear_to_log(encoder, images);
         }
-        // Raw curves: the print path has no normalization.
-        let curves = DensityCurves {
-            log_exposure: p.print_log_exposure,
-            densities: p.print_density_curves,
-            gamma: p.print_gamma,
-        };
         self.encode_density_curves(
             encoder,
             images.size(),
-            &curves,
+            &p.print_curves(),
             &images.buf_b,
             &images.buf_a,
         );
@@ -149,28 +119,7 @@ impl WgpuBackend {
         p: &FilmChainParams<'_>,
         images: &ChainImages,
     ) {
-        // For scan_film we scan the developed film directly, so feed the
-        // film's spectral densities; otherwise the print's.
-        let medium = if p.scan_film {
-            SpectralDensity {
-                channels: p.film_channel_density,
-                base: p.film_base_density,
-            }
-        } else {
-            SpectralDensity {
-                channels: p.print_channel_density,
-                base: p.print_base_density,
-            }
-        };
-        let scan = Scan {
-            medium,
-            illuminant: p.viewing_illuminant,
-            normalization: p.scan_normalization,
-            xyz_to_rgb: p.scan_xyz_to_rgb,
-            bw_xyz_remap: p.bw_xyz_remap,
-            clamp: p.gamut.is_none(),
-        };
-        self.encode_scan(encoder, images, &scan);
+        self.encode_scan(encoder, images, &p.scan());
         // buf_a is free after the scan pass consumed the density.
         if let Some(glare) = &p.glare {
             self.encode_glare(encoder, glare, images);

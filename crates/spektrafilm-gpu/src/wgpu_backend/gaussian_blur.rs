@@ -3,34 +3,8 @@
 use spektrafilm_math::image::ImageBuf;
 
 use super::compute_pass::{ComputePass, tile_workgroups};
-use super::{GpuError, WgpuBackend, f32_to_scalars, image_bytes, scalars_to_f32};
-
-/// FIR Gaussian-blur half-width `ceil(3σ)`, hard-capped so a pathological σ
-/// can never build a multi-thousand-tap kernel that hangs the GPU (a
-/// monster kernel froze the display once). Callers that need a blur wider
-/// than this must downsample first (the diffusion filter does). 256 → at
-/// most a 513-tap separable kernel. Halation and the DIR couplers do not have
-/// this limit, because they use the recursive filter for a large σ.
-const MAX_BLUR_RADIUS: u32 = 256;
-
-/// The standard deviation of a blur that changes nothing in 32-bit precision. A
-/// smaller value would divide by zero in the kernel.
-const MIN_BLUR_SIGMA: f32 = 0.01;
-
-/// Kernel of `gaussian_blur_h.wgsl` and `gaussian_blur_v.wgsl`, with a sum of 1.
-/// It has `2 * radius + 1` values.
-fn gaussian_kernel(sigma: f32, radius: u32) -> Vec<f32> {
-    let two_sigma_sq = 2.0 * f64::from(sigma) * f64::from(sigma);
-    let radius = radius as i32;
-    let kernel: Vec<f64> = (-radius..=radius)
-        .map(|offset| {
-            let x = f64::from(offset);
-            (-x * x / two_sigma_sq).exp()
-        })
-        .collect();
-    let sum: f64 = kernel.iter().sum();
-    kernel.into_iter().map(|v| (v / sum) as f32).collect()
-}
+use super::{GpuError, WgpuBackend, image_bytes};
+use crate::gpu_data::{blur_kernel, f32_to_scalars, scalars_to_f32};
 
 /// A blur with a horizontal pass and a vertical pass. `output` can be the same
 /// buffer as `source`, because each pass uses only two of the three buffers.
@@ -55,8 +29,7 @@ impl SeparableBlur<'_> {
             radius: u32,
             _pad: u32,
         }
-        let sigma = self.sigma.max(MIN_BLUR_SIGMA);
-        let radius = ((3.0 * sigma).ceil() as u32).min(MAX_BLUR_RADIUS);
+        let (radius, weights) = blur_kernel(self.sigma);
         let (width, height) = self.size;
         let params = BlurParams {
             width,
@@ -65,7 +38,7 @@ impl SeparableBlur<'_> {
             _pad: 0,
         };
         let params = backend.uniform_buffer("blur_params", &params);
-        let kernel = backend.storage_buffer("blur_kernel", &gaussian_kernel(sigma, radius));
+        let kernel = backend.storage_buffer("blur_kernel", &weights);
 
         let horizontal = include_str!("../../../spektrafilm-shaders/wgsl/gaussian_blur_h.wgsl");
         let vertical = include_str!("../../../spektrafilm-shaders/wgsl/gaussian_blur_v.wgsl");

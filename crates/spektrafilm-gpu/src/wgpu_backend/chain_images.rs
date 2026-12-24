@@ -3,7 +3,8 @@
 use spektrafilm_math::image::ImageBuf;
 
 use super::compute_pass::tile_workgroups;
-use super::{GpuError, WgpuBackend, f32_to_scalars, image_bytes, pixel_count, scalars_to_f32};
+use super::{GpuError, WgpuBackend, image_bytes, pixel_count};
+use crate::gpu_data::{f32_to_scalars, scalars_to_f32};
 
 /// The two image buffers that the passes read and write in turn (H*W*3 f32
 /// values each). `readback` is `None` when `buf_b` can be mapped directly.

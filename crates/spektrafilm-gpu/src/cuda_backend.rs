@@ -15,100 +15,29 @@ use cudarc::driver::{
 use cudarc::nvrtc::compile_ptx;
 use spektrafilm_math::image::ImageBuf;
 use spektrafilm_math::matrix::matrix_product;
-use spektrafilm_math::precision::Scalar;
 use spektrafilm_math::spectral::N_WAVELENGTHS;
 
+use crate::gpu_data::{
+    DensityCurves, MIN_GRAIN_BLUR_PX, Scan, blur_kernel, f32_to_scalars, flatten_without_nan,
+    inverse_gamma, is_uniform, narrow_to_f32, sanitize_spectral_density, scalars_to_f32,
+};
 use crate::{
     ComputeBackend, FilmChainParams, PrintExposure, SpectralDensity, SpectralScan, cpu_backend,
 };
 
 mod film_chain;
 
-#[cfg(not(feature = "precision-f64"))]
-fn scalars_to_f32(v: &[Scalar]) -> std::borrow::Cow<'_, [f32]> {
-    std::borrow::Cow::Borrowed(v)
-}
+/// The caller logs the error, and the CPU does the work.
+type CudaResult<T = ()> = Result<T, Box<dyn std::error::Error + Send + Sync>>;
 
-#[cfg(feature = "precision-f64")]
-fn scalars_to_f32(v: &[Scalar]) -> std::borrow::Cow<'_, [f32]> {
-    std::borrow::Cow::Owned(v.iter().map(|&s| s as f32).collect())
-}
+/// Width and height of a thread block for a 2D kernel.
+const TILE_SIZE: u32 = 16;
 
-#[cfg(not(feature = "precision-f64"))]
-fn f32_to_scalars(v: Vec<f32>) -> Vec<Scalar> {
-    v
-}
-
-#[cfg(feature = "precision-f64")]
-fn f32_to_scalars(v: Vec<f32>) -> Vec<Scalar> {
-    v.into_iter().map(|x| x as f64).collect()
-}
-
-fn sanitize_spectral_inputs(
-    channel_density: &[[f64; 3]],
-    base_density: &[f64],
-    n_wl: usize,
-) -> (Vec<f32>, Vec<f32>) {
-    let mut cd = Vec::with_capacity(n_wl * 3);
-    let mut bd = Vec::with_capacity(n_wl);
-    for wl in 0..n_wl {
-        let r = channel_density[wl][0];
-        let g = channel_density[wl][1];
-        let b = channel_density[wl][2];
-        let base = if wl < base_density.len() {
-            base_density[wl]
-        } else {
-            f64::NAN
-        };
-        let row_has_nan = r.is_nan() || g.is_nan() || b.is_nan() || base.is_nan();
-        cd.push(if r.is_nan() { 0.0 } else { r as f32 });
-        cd.push(if g.is_nan() { 0.0 } else { g as f32 });
-        cd.push(if b.is_nan() { 0.0 } else { b as f32 });
-        bd.push(if row_has_nan { 1000.0 } else { base as f32 });
-    }
-    (cd, bd)
-}
+/// Threads in a block of `max_reduce_kernel`. Its shared array has this size.
+const REDUCE_BLOCK_SIZE: u32 = 256;
 
 fn matrix_f32(m: &[[f64; 3]; 3]) -> Vec<f32> {
     m.iter().flat_map(|r| r.iter().map(|&v| v as f32)).collect()
-}
-
-fn flatten_curves_f32(v: &[[f64; 3]]) -> Vec<f32> {
-    v.iter()
-        .flat_map(|r| r.iter().map(|&v| if v.is_nan() { 0.0 } else { v as f32 }))
-        .collect()
-}
-
-fn is_uniform_grid(xs: &[f64]) -> bool {
-    if xs.len() < 3 {
-        return true;
-    }
-    let step = xs[1] - xs[0];
-    let tol = step.abs().max(1.0) * 1e-6;
-    xs.windows(2).all(|w| ((w[1] - w[0]) - step).abs() <= tol)
-}
-
-const MAX_BLUR_RADIUS: u32 = 256;
-
-fn fir_blur_radius(sigma: f32) -> u32 {
-    ((3.0_f32 * sigma).ceil() as u32).min(MAX_BLUR_RADIUS)
-}
-
-fn gaussian_kernel_f32(sigma: f32) -> (u32, Vec<f32>) {
-    let sigma = sigma.max(0.01);
-    let radius = fir_blur_radius(sigma);
-    let r_i32 = radius as i32;
-    let two_sigma_sq = 2.0_f64 * sigma as f64 * sigma as f64;
-    let mut kernel = Vec::with_capacity((radius * 2 + 1) as usize);
-    for k in 0..(radius * 2 + 1) {
-        let x = (k as i32 - r_i32) as f64;
-        kernel.push((-x * x / two_sigma_sq).exp());
-    }
-    let sum: f64 = kernel.iter().sum();
-    (
-        radius,
-        kernel.into_iter().map(|v| (v / sum) as f32).collect(),
-    )
 }
 
 /// The blur kernels have one width for all channels.
@@ -118,14 +47,14 @@ fn channel_mean(widths: [f32; 3]) -> f32 {
 
 fn launch_2d(width: u32, height: u32) -> LaunchConfig {
     LaunchConfig {
-        grid_dim: (width.div_ceil(16), height.div_ceil(16), 1),
-        block_dim: (16, 16, 1),
+        grid_dim: (width.div_ceil(TILE_SIZE), height.div_ceil(TILE_SIZE), 1),
+        block_dim: (TILE_SIZE, TILE_SIZE, 1),
         shared_mem_bytes: 0,
     }
 }
 
 /// The number of pixels of `image`, if the kernels can use its size and data.
-fn checked_pixel_count(image: &ImageBuf) -> Result<u32, Box<dyn std::error::Error + Send + Sync>> {
+fn checked_pixel_count(image: &ImageBuf) -> CudaResult<u32> {
     let n_values = image.pixel_count() * 3;
     if image.data.len() != n_values {
         return Err(format!(
@@ -141,11 +70,7 @@ fn checked_pixel_count(image: &ImageBuf) -> Result<u32, Box<dyn std::error::Erro
 }
 
 /// Make sure that a kernel does not read after the end of a table.
-fn check_length(
-    table: &str,
-    length: usize,
-    necessary: usize,
-) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+fn check_length(table: &str, length: usize, necessary: usize) -> CudaResult {
     if length < necessary {
         return Err(
             format!("{table} has {length} values, but the kernel reads {necessary}").into(),
@@ -158,10 +83,7 @@ fn check_length(
 ///
 /// The compiler cannot compare the arguments with the kernel. If you change a
 /// kernel or a launch, make sure that the reasons in this function stay true.
-fn launch_kernel(
-    launch: &mut LaunchArgs<'_>,
-    config: LaunchConfig,
-) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+fn launch_kernel(launch: &mut LaunchArgs<'_>, config: LaunchConfig) -> CudaResult {
     // SAFETY:
     // - Arguments: each launch gives the arguments of its kernel in the same
     //   number, order, and type: `u32` for `unsigned int`, `f32` for `float`,
@@ -1214,16 +1136,12 @@ extern "C" __global__ void gamut_compress_kernel(
 
 "#;
 
-/// What the scan kernel needs, in addition to the density image.
-struct DeviceScan<'a> {
-    medium: SpectralDensity<'a>,
-    illuminant: &'a [f64],
-    normalization: f64,
-    /// XYZ → output RGB, with the adaptation to the output white.
-    xyz_to_rgb: [[f64; 3]; 3],
-    bw_xyz_remap: Option<(f64, f64)>,
-    /// Keep the values outside [0, 1].
-    skip_clamp: bool,
+/// Spectra of a film or a print and of its light, on the device.
+struct LitMedium {
+    n_wavelengths: u32,
+    channel_density: CudaSlice<f32>,
+    base_density: CudaSlice<f32>,
+    illuminant: CudaSlice<f32>,
 }
 
 pub struct CudaBackend {
@@ -1277,33 +1195,7 @@ impl CudaBackend {
         let stream = ctx.default_stream();
         let ptx = compile_ptx(CUDA_SRC).ok()?;
         let module = ctx.load_module(ptx).ok()?;
-        let hanatos_kernel = module.load_function("hanatos_front_kernel").ok()?;
-        let mallett_kernel = module.load_function("mallett_front_kernel").ok()?;
-        let log10_kernel = module.load_function("log10_inplace_kernel").ok()?;
-        let max_reduce_kernel = module.load_function("max_reduce_kernel").ok()?;
-        let highlight_boost_kernel = module.load_function("highlight_boost_kernel").ok()?;
-        let log_to_linear_scaled_kernel =
-            module.load_function("log_to_linear_scaled_kernel").ok()?;
-        let linear_to_log10_outer_kernel =
-            module.load_function("linear_to_log10_outer_kernel").ok()?;
-        let density_kernel = module.load_function("density_curve_interp_kernel").ok()?;
-        let scan_kernel = module.load_function("scan_spectral_kernel").ok()?;
-        let print_kernel = module.load_function("print_spectral_kernel").ok()?;
-        let blur_h_kernel = module.load_function("gaussian_blur_h_kernel").ok()?;
-        let blur_v_kernel = module.load_function("gaussian_blur_v_kernel").ok()?;
-        let downsample_kernel = module.load_function("downsample_area_kernel").ok()?;
-        let upsample_kernel = module.load_function("upsample_bilinear_kernel").ok()?;
-        let scatter_mix_kernel = module.load_function("scatter_mix_kernel").ok()?;
-        let add_scaled_kernel = module.load_function("add_scaled_kernel").ok()?;
-        let add_scaled_pc_kernel = module.load_function("add_scaled_per_channel_kernel").ok()?;
-        let halation_renorm_kernel = module.load_function("halation_renorm_kernel").ok()?;
-        let glare_gen_kernel = module.load_function("glare_gen_kernel").ok()?;
-        let glare_apply_kernel = module.load_function("glare_apply_kernel").ok()?;
-        let unsharp_kernel = module.load_function("unsharp_combine_kernel").ok()?;
-        let grain_kernel = module.load_function("grain_kernel").ok()?;
-        let dir_matmul_kernel = module.load_function("dir_matmul_kernel").ok()?;
-        let gamut_kernel = module.load_function("gamut_compress_kernel").ok()?;
-        let post_scan_kernel = module.load_function("post_scan_kernel").ok()?;
+        let kernel = |name| module.load_function(name).ok();
         let device_name = ctx
             .name()
             .map(|name| format!("CUDA ({name})"))
@@ -1311,44 +1203,83 @@ impl CudaBackend {
 
         Some(Self {
             stream,
+            hanatos_kernel: kernel("hanatos_front_kernel")?,
+            mallett_kernel: kernel("mallett_front_kernel")?,
+            log10_kernel: kernel("log10_inplace_kernel")?,
+            max_reduce_kernel: kernel("max_reduce_kernel")?,
+            highlight_boost_kernel: kernel("highlight_boost_kernel")?,
+            log_to_linear_scaled_kernel: kernel("log_to_linear_scaled_kernel")?,
+            linear_to_log10_outer_kernel: kernel("linear_to_log10_outer_kernel")?,
+            density_kernel: kernel("density_curve_interp_kernel")?,
+            scan_kernel: kernel("scan_spectral_kernel")?,
+            print_kernel: kernel("print_spectral_kernel")?,
+            blur_h_kernel: kernel("gaussian_blur_h_kernel")?,
+            blur_v_kernel: kernel("gaussian_blur_v_kernel")?,
+            downsample_kernel: kernel("downsample_area_kernel")?,
+            upsample_kernel: kernel("upsample_bilinear_kernel")?,
+            scatter_mix_kernel: kernel("scatter_mix_kernel")?,
+            add_scaled_kernel: kernel("add_scaled_kernel")?,
+            add_scaled_pc_kernel: kernel("add_scaled_per_channel_kernel")?,
+            halation_renorm_kernel: kernel("halation_renorm_kernel")?,
+            glare_gen_kernel: kernel("glare_gen_kernel")?,
+            glare_apply_kernel: kernel("glare_apply_kernel")?,
+            unsharp_kernel: kernel("unsharp_combine_kernel")?,
+            grain_kernel: kernel("grain_kernel")?,
+            dir_matmul_kernel: kernel("dir_matmul_kernel")?,
+            gamut_kernel: kernel("gamut_compress_kernel")?,
+            post_scan_kernel: kernel("post_scan_kernel")?,
             _module: module,
-            hanatos_kernel,
-            mallett_kernel,
-            log10_kernel,
-            max_reduce_kernel,
-            highlight_boost_kernel,
-            log_to_linear_scaled_kernel,
-            linear_to_log10_outer_kernel,
-            density_kernel,
-            scan_kernel,
-            print_kernel,
-            blur_h_kernel,
-            blur_v_kernel,
-            downsample_kernel,
-            upsample_kernel,
-            scatter_mix_kernel,
-            add_scaled_kernel,
-            add_scaled_pc_kernel,
-            halation_renorm_kernel,
-            glare_gen_kernel,
-            glare_apply_kernel,
-            unsharp_kernel,
-            grain_kernel,
-            dir_matmul_kernel,
-            gamut_kernel,
-            post_scan_kernel,
             device_name,
         })
     }
 
-    fn alloc_f32(
-        &self,
-        len: usize,
-    ) -> Result<CudaSlice<f32>, Box<dyn std::error::Error + Send + Sync>> {
+    fn alloc_f32(&self, len: usize) -> CudaResult<CudaSlice<f32>> {
         // This avoids a full-device memset for large scratch images.
         // SAFETY: each f32 bit pattern is valid. Each caller gives the buffer
         // to a kernel that writes all its values before another kernel reads it.
         Ok(unsafe { self.stream.alloc::<f32>(len)? })
+    }
+
+    fn alloc_image(&self, n_pixels: u32) -> CudaResult<CudaSlice<f32>> {
+        self.alloc_f32(n_pixels as usize * 3)
+    }
+
+    /// Upload `image`, run `pass` from it to a new image, and read that back.
+    fn run_on_image(
+        &self,
+        image: &ImageBuf,
+        pass: impl FnOnce(&CudaSlice<f32>, u32, &mut CudaSlice<f32>) -> CudaResult,
+    ) -> CudaResult<ImageBuf> {
+        let n_pixels = checked_pixel_count(image)?;
+        let input = self
+            .stream
+            .clone_htod(scalars_to_f32(&image.data).as_ref())?;
+        let mut output = self.alloc_image(n_pixels)?;
+        pass(&input, n_pixels, &mut output)?;
+        self.read_image(image, &output)
+    }
+
+    /// Read back an image that has the size of `image`.
+    fn read_image(&self, image: &ImageBuf, pixels: &CudaSlice<f32>) -> CudaResult<ImageBuf> {
+        let values = f32_to_scalars(self.stream.clone_dtoh(pixels)?);
+        Ok(ImageBuf::from_data(image.width, image.height, values))
+    }
+
+    /// Upload the spectra of `medium` and of the light that goes through it.
+    fn upload_lit_medium(
+        &self,
+        medium: &SpectralDensity<'_>,
+        illuminant: &[f64],
+    ) -> CudaResult<LitMedium> {
+        let n_wavelengths = medium.channels.len();
+        check_length("illuminant", illuminant.len(), n_wavelengths)?;
+        let (channel_density, base_density) = sanitize_spectral_density(medium);
+        Ok(LitMedium {
+            n_wavelengths: n_wavelengths as u32,
+            channel_density: self.stream.clone_htod(&channel_density)?,
+            base_density: self.stream.clone_htod(&base_density)?,
+            illuminant: self.stream.clone_htod(&narrow_to_f32(illuminant))?,
+        })
     }
 
     fn blur_device(
@@ -1359,8 +1290,8 @@ impl CudaBackend {
         width: u32,
         height: u32,
         sigma: f32,
-    ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
-        let (radius, kernel) = gaussian_kernel_f32(sigma);
+    ) -> CudaResult {
+        let (radius, kernel) = blur_kernel(sigma);
         let kernel_dev = self.stream.clone_htod(&kernel)?;
         {
             let mut launch = self.stream.launch_builder(&self.blur_h_kernel);
@@ -1394,8 +1325,8 @@ impl CudaBackend {
         scale: f32,
         clear_first: bool,
         dst: &mut CudaSlice<f32>,
-    ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
-        let clear = if clear_first { 1u32 } else { 0u32 };
+    ) -> CudaResult {
+        let clear = u32::from(clear_first);
         let mut launch = self.stream.launch_builder(&self.add_scaled_kernel);
         launch
             .arg(src)
@@ -1413,7 +1344,7 @@ impl CudaBackend {
         n_pixels: u32,
         scale: [f32; 3],
         dst: &mut CudaSlice<f32>,
-    ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    ) -> CudaResult {
         let mut launch = self.stream.launch_builder(&self.add_scaled_pc_kernel);
         launch
             .arg(src)
@@ -1426,42 +1357,29 @@ impl CudaBackend {
         Ok(())
     }
 
-    fn launch_max_reduce(
-        &self,
-        src: &CudaSlice<f32>,
-        n_values: u32,
-        dst: &mut CudaSlice<f32>,
-    ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
-        let blocks = n_values.div_ceil(256);
+    /// The maximum of each block of `REDUCE_BLOCK_SIZE` values.
+    fn block_maxima(&self, src: &CudaSlice<f32>, n_values: u32) -> CudaResult<CudaSlice<f32>> {
+        let blocks = n_values.div_ceil(REDUCE_BLOCK_SIZE);
+        let mut maxima = self.alloc_f32(blocks as usize)?;
         let mut launch = self.stream.launch_builder(&self.max_reduce_kernel);
-        launch.arg(src).arg(&n_values).arg(dst);
+        launch.arg(src).arg(&n_values).arg(&mut maxima);
         launch_kernel(
             &mut launch,
             LaunchConfig {
                 grid_dim: (blocks, 1, 1),
-                block_dim: (256, 1, 1),
+                block_dim: (REDUCE_BLOCK_SIZE, 1, 1),
                 shared_mem_bytes: 0,
             },
         )?;
-        Ok(())
+        Ok(maxima)
     }
 
-    fn reduce_max_device(
-        &self,
-        src: &CudaSlice<f32>,
-        n_values: u32,
-    ) -> Result<CudaSlice<f32>, Box<dyn std::error::Error + Send + Sync>> {
-        let mut blocks = n_values.div_ceil(256).max(1);
-        let mut current = self.alloc_f32(blocks as usize)?;
-        self.launch_max_reduce(src, n_values, &mut current)?;
-        while blocks > 1 {
-            let next_blocks = blocks.div_ceil(256).max(1);
-            let mut next = self.alloc_f32(next_blocks as usize)?;
-            self.launch_max_reduce(&current, blocks, &mut next)?;
-            current = next;
-            blocks = next_blocks;
+    fn reduce_max_device(&self, src: &CudaSlice<f32>, n_values: u32) -> CudaResult<CudaSlice<f32>> {
+        let mut maxima = self.block_maxima(src, n_values)?;
+        while maxima.len() > 1 {
+            maxima = self.block_maxima(&maxima, maxima.len() as u32)?;
         }
-        Ok(current)
+        Ok(maxima)
     }
 
     fn run_highlight_boost_device(
@@ -1469,7 +1387,7 @@ impl CudaBackend {
         img: &mut CudaSlice<f32>,
         n_pixels: u32,
         hp: &crate::HighlightBoostGpuParams,
-    ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    ) -> CudaResult {
         let n_values = n_pixels * 3;
         let max_raw = self.reduce_max_device(img, n_values)?;
         let mut launch = self.stream.launch_builder(&self.highlight_boost_kernel);
@@ -1489,7 +1407,7 @@ impl CudaBackend {
         img: &mut CudaSlice<f32>,
         n_pixels: u32,
         scale: f32,
-    ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    ) -> CudaResult {
         let mut launch = self
             .stream
             .launch_builder(&self.log_to_linear_scaled_kernel);
@@ -1498,11 +1416,7 @@ impl CudaBackend {
         Ok(())
     }
 
-    fn linear_to_log10_outer_device(
-        &self,
-        img: &mut CudaSlice<f32>,
-        n_pixels: u32,
-    ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    fn linear_to_log10_outer_device(&self, img: &mut CudaSlice<f32>, n_pixels: u32) -> CudaResult {
         let mut launch = self
             .stream
             .launch_builder(&self.linear_to_log10_outer_kernel);
@@ -1517,14 +1431,14 @@ impl CudaBackend {
         width: u32,
         height: u32,
         plan: &crate::DiffusionGpuPlan,
-    ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    ) -> CudaResult {
         let n_full = width * height;
         let n_small = plan.small_w * plan.small_h;
-        let mut small_in = self.alloc_f32(n_small as usize * 3)?;
-        let mut small_mid = self.alloc_f32(n_small as usize * 3)?;
-        let mut small_out = self.alloc_f32(n_small as usize * 3)?;
+        let mut small_in = self.alloc_image(n_small)?;
+        let mut small_mid = self.alloc_image(n_small)?;
+        let mut small_out = self.alloc_image(n_small)?;
         let mut small_acc = self.stream.alloc_zeros::<f32>(n_small as usize * 3)?;
-        let mut upsampled = self.alloc_f32(n_full as usize * 3)?;
+        let mut upsampled = self.alloc_image(n_full)?;
 
         {
             let mut launch = self.stream.launch_builder(&self.downsample_kernel);
@@ -1565,7 +1479,7 @@ impl CudaBackend {
             launch_kernel(&mut launch, launch_2d(width, height))?;
         }
 
-        let mut mixed = self.alloc_f32(n_full as usize * 3)?;
+        let mut mixed = self.alloc_image(n_full)?;
         self.add_scaled(img, n_full, 1.0 - plan.p_s, true, &mut mixed)?;
         self.add_scaled(&upsampled, n_full, plan.p_s, false, &mut mixed)?;
         std::mem::swap(img, &mut mixed);
@@ -1579,11 +1493,11 @@ impl CudaBackend {
         width: u32,
         height: u32,
         hp: &crate::HalationGpuParams,
-    ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    ) -> CudaResult {
         let n_pixels = width * height;
-        let mut core = self.alloc_f32(n_pixels as usize * 3)?;
-        let mut tail = self.alloc_f32(n_pixels as usize * 3)?;
-        let mut acc = self.alloc_f32(n_pixels as usize * 3)?;
+        let mut core = self.alloc_image(n_pixels)?;
+        let mut tail = self.alloc_image(n_pixels)?;
+        let mut acc = self.alloc_image(n_pixels)?;
 
         self.blur_device(
             img,
@@ -1616,47 +1530,26 @@ impl CudaBackend {
             launch_kernel(&mut launch, LaunchConfig::for_num_elems(n_pixels))?;
         }
 
-        let n = hp.halation_n_bounces as usize;
-        if n > 0 {
-            let mut decay: Vec<f32> = (0..n)
-                .map(|k| hp.halation_bounce_decay.powi(k as i32))
-                .collect();
-            let sum: f32 = decay.iter().sum();
-            if sum > 0.0 {
-                for d in &mut decay {
-                    *d /= sum;
-                }
-            }
-            for (k, wk) in decay.into_iter().enumerate() {
-                let sigma = channel_mean(hp.halation_first_sigma_px) * ((k as f32) + 1.0).sqrt();
-                self.blur_device(img, scratch, &mut core, width, height, sigma)?;
-                self.add_scaled(&core, n_pixels, wk, k == 0, &mut acc)?;
-            }
-            {
-                let [sr, sg, sb] = hp.halation_a_tot;
-                let mut launch = self.stream.launch_builder(&self.add_scaled_pc_kernel);
-                launch
-                    .arg(&acc)
-                    .arg(&n_pixels)
-                    .arg(&sr)
-                    .arg(&sg)
-                    .arg(&sb)
-                    .arg(&mut *img);
-                launch_kernel(&mut launch, LaunchConfig::for_num_elems(n_pixels))?;
-            }
-            if hp.halation_renormalize {
-                let inv_r = 1.0f32 / (1.0 + hp.halation_a_tot[0]);
-                let inv_g = 1.0f32 / (1.0 + hp.halation_a_tot[1]);
-                let inv_b = 1.0f32 / (1.0 + hp.halation_a_tot[2]);
-                let mut launch = self.stream.launch_builder(&self.halation_renorm_kernel);
-                launch
-                    .arg(&n_pixels)
-                    .arg(&inv_r)
-                    .arg(&inv_g)
-                    .arg(&inv_b)
-                    .arg(&mut *img);
-                launch_kernel(&mut launch, LaunchConfig::for_num_elems(n_pixels))?;
-            }
+        if hp.halation_n_bounces == 0 {
+            return Ok(());
+        }
+        let first_sigma = channel_mean(hp.halation_first_sigma_px);
+        for (k, weight) in hp.bounce_weights().into_iter().enumerate() {
+            let sigma = first_sigma * ((k as f32) + 1.0).sqrt();
+            self.blur_device(img, scratch, &mut core, width, height, sigma)?;
+            self.add_scaled(&core, n_pixels, weight, k == 0, &mut acc)?;
+        }
+        self.add_scaled_per_channel(&acc, n_pixels, hp.halation_a_tot, img)?;
+        if hp.halation_renormalize {
+            let [inv_r, inv_g, inv_b] = hp.halation_a_tot.map(|strength| 1.0 / (1.0 + strength));
+            let mut launch = self.stream.launch_builder(&self.halation_renorm_kernel);
+            launch
+                .arg(&n_pixels)
+                .arg(&inv_r)
+                .arg(&inv_g)
+                .arg(&inv_b)
+                .arg(img);
+            launch_kernel(&mut launch, LaunchConfig::for_num_elems(n_pixels))?;
         }
         Ok(())
     }
@@ -1668,9 +1561,9 @@ impl CudaBackend {
         width: u32,
         height: u32,
         gp: &crate::GrainGpuParams,
-    ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    ) -> CudaResult {
         let n_pixels = width * height;
-        let mono = if gp.monochrome { 1u32 } else { 0u32 };
+        let mono = u32::from(gp.monochrome);
         {
             let mut launch = self.stream.launch_builder(&self.grain_kernel);
             launch
@@ -1693,8 +1586,8 @@ impl CudaBackend {
                 .arg(&mut *density);
             launch_kernel(&mut launch, LaunchConfig::for_num_elems(n_pixels))?;
         }
-        if gp.grain_blur > 0.4 {
-            let mut out = self.alloc_f32(n_pixels as usize * 3)?;
+        if gp.grain_blur > MIN_GRAIN_BLUR_PX {
+            let mut out = self.alloc_image(n_pixels)?;
             self.blur_device(density, scratch, &mut out, width, height, gp.grain_blur)?;
             std::mem::swap(density, &mut out);
         }
@@ -1708,9 +1601,9 @@ impl CudaBackend {
         width: u32,
         height: u32,
         gp: &crate::GlareGpuParams,
-    ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    ) -> CudaResult {
         let n_pixels = width * height;
-        let mut glare = self.alloc_f32(n_pixels as usize * 3)?;
+        let mut glare = self.alloc_image(n_pixels)?;
         {
             let mut launch = self.stream.launch_builder(&self.glare_gen_kernel);
             launch
@@ -1722,7 +1615,7 @@ impl CudaBackend {
             launch_kernel(&mut launch, LaunchConfig::for_num_elems(n_pixels))?;
         }
         if gp.blur_px > 0.0 {
-            let mut blurred = self.alloc_f32(n_pixels as usize * 3)?;
+            let mut blurred = self.alloc_image(n_pixels)?;
             self.blur_device(&glare, scratch, &mut blurred, width, height, gp.blur_px)?;
             glare = blurred;
         }
@@ -1748,11 +1641,11 @@ impl CudaBackend {
         width: u32,
         height: u32,
         up: &crate::UnsharpGpuParams,
-    ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    ) -> CudaResult {
         let n_pixels = width * height;
-        let mut original = self.alloc_f32(n_pixels as usize * 3)?;
+        let mut original = self.alloc_image(n_pixels)?;
         self.add_scaled(img, n_pixels, 1.0, true, &mut original)?;
-        let mut blurred = self.alloc_f32(n_pixels as usize * 3)?;
+        let mut blurred = self.alloc_image(n_pixels)?;
         self.blur_device(&original, scratch, &mut blurred, width, height, up.sigma_px)?;
         {
             let mut launch = self.stream.launch_builder(&self.unsharp_kernel);
@@ -1772,7 +1665,7 @@ impl CudaBackend {
         img: &mut CudaSlice<f32>,
         n_pixels: u32,
         gp: &crate::GamutGpuParams<'_>,
-    ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    ) -> CudaResult {
         // Mode 0 (aces_rgc) does not read the table.
         if gp.mode != 0 {
             if gp.n_l < 2 || gp.n_h == 0 {
@@ -1783,18 +1676,13 @@ impl CudaBackend {
         let cmax_f32: Vec<f32> = if gp.cmax.is_empty() {
             vec![0.0]
         } else {
-            gp.cmax.iter().map(|&v| v as f32).collect()
+            narrow_to_f32(gp.cmax)
         };
         let cmax_dev = self.stream.clone_htod(&cmax_f32)?;
-        let matrices: Vec<f32> = [gp.rgb_to_xyz, gp.xyz_to_rgb]
-            .into_iter()
-            .flatten()
-            .flatten()
-            .map(|&value| value as f32)
-            .collect();
+        let matrices = [matrix_f32(gp.rgb_to_xyz), matrix_f32(gp.xyz_to_rgb)].concat();
         let matrices_dev = self.stream.clone_htod(&matrices)?;
         let light = gp.lightness.unwrap_or([0.0, 1.0, 1.0]);
-        let light_enable = if gp.lightness.is_some() { 1u32 } else { 0u32 };
+        let light_enable = u32::from(gp.lightness.is_some());
         let mut launch = self.stream.launch_builder(&self.gamut_kernel);
         launch
             .arg(img)
@@ -1823,8 +1711,8 @@ impl CudaBackend {
         img: &mut CudaSlice<f32>,
         n_pixels: u32,
         output_cctf_encoding: bool,
-    ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
-        let encode = if output_cctf_encoding { 1u32 } else { 0u32 };
+    ) -> CudaResult {
+        let encode = u32::from(output_cctf_encoding);
         let mut launch = self.stream.launch_builder(&self.post_scan_kernel);
         launch.arg(img).arg(&n_pixels).arg(&encode);
         launch_kernel(&mut launch, LaunchConfig::for_num_elems(n_pixels))?;
@@ -1838,18 +1726,15 @@ impl CudaBackend {
         width: u32,
         height: u32,
         dp: &crate::DirCouplersGpuParams<'_>,
-    ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    ) -> CudaResult {
         let n_pixels = width * height;
-        let mut scratch = self.alloc_f32(n_pixels as usize * 3)?;
-        let matrix: Vec<f32> = dp
-            .couplers_matrix_scaled
-            .iter()
-            .flat_map(|r| r.iter().copied())
-            .collect();
-        let matrix_dev = self.stream.clone_htod(&matrix)?;
-        let mut correction = self.alloc_f32(n_pixels as usize * 3)?;
+        let mut scratch = self.alloc_image(n_pixels)?;
+        let matrix_dev = self
+            .stream
+            .clone_htod(dp.couplers_matrix_scaled.as_flattened())?;
+        let mut correction = self.alloc_image(n_pixels)?;
         {
-            let positive = if dp.is_positive { 1u32 } else { 0u32 };
+            let positive = u32::from(dp.is_positive);
             let mut launch = self.stream.launch_builder(&self.dir_matmul_kernel);
             launch
                 .arg(&mut *density)
@@ -1863,7 +1748,7 @@ impl CudaBackend {
             launch_kernel(&mut launch, LaunchConfig::for_num_elems(n_pixels))?;
         }
 
-        let mut gaussian = self.alloc_f32(n_pixels as usize * 3)?;
+        let mut gaussian = self.alloc_image(n_pixels)?;
         self.blur_device(
             &correction,
             &mut scratch,
@@ -1872,7 +1757,7 @@ impl CudaBackend {
             height,
             dp.diffusion_size_px,
         )?;
-        let mut tail = self.alloc_f32(n_pixels as usize * 3)?;
+        let mut tail = self.alloc_image(n_pixels)?;
         self.blur_device(
             &correction,
             &mut scratch,
@@ -1881,20 +1766,13 @@ impl CudaBackend {
             height,
             dp.diffusion_tail_px,
         )?;
-        let mut mix = self.alloc_f32(n_pixels as usize * 3)?;
+        let mut mix = self.alloc_image(n_pixels)?;
         let w = dp.diffusion_tail_weight;
         self.add_scaled(&gaussian, n_pixels, 1.0 - w, true, &mut mix)?;
         self.add_scaled(&tail, n_pixels, w, false, &mut mix)?;
         self.add_scaled(&mix, n_pixels, -1.0, false, log_raw)?;
 
-        self.run_density_curves_device(
-            log_raw,
-            density,
-            n_pixels,
-            dp.log_exposure,
-            dp.density_curves_0,
-            dp.gamma_factor,
-        )
+        self.run_density_curves_device(log_raw, density, n_pixels, &dp.curves())
     }
 
     /// Interpolate the characteristic curves: `log_raw` (log exposure) →
@@ -1904,18 +1782,17 @@ impl CudaBackend {
         log_raw: &CudaSlice<f32>,
         density: &mut CudaSlice<f32>,
         n_pixels: u32,
-        log_exposure: &[f64],
-        density_curves: &[[f64; 3]],
-        gamma: f64,
-    ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
-        check_length("density_curves", density_curves.len(), log_exposure.len())?;
-        let log_exp_f32: Vec<f32> = log_exposure.iter().map(|&v| v as f32).collect();
-        let curves_f32 = flatten_curves_f32(density_curves);
-        let log_exp_dev = self.stream.clone_htod(&log_exp_f32)?;
-        let curves_dev = self.stream.clone_htod(&curves_f32)?;
+        curves: &DensityCurves<'_>,
+    ) -> CudaResult {
+        let log_exposure = curves.log_exposure;
+        check_length("density curves", curves.densities.len(), log_exposure.len())?;
+        let log_exp_dev = self.stream.clone_htod(&narrow_to_f32(log_exposure))?;
+        let curves_dev = self
+            .stream
+            .clone_htod(&flatten_without_nan(curves.densities))?;
         let k = log_exposure.len() as u32;
-        let uniform = u32::from(is_uniform_grid(log_exposure));
-        let gamma_inv = (1.0 / gamma) as f32;
+        let uniform = u32::from(is_uniform(log_exposure));
+        let gamma_inv = inverse_gamma(curves.gamma);
         let mut launch = self.stream.launch_builder(&self.density_kernel);
         launch
             .arg(log_raw)
@@ -1935,43 +1812,39 @@ impl CudaBackend {
         &self,
         density_cmy: &CudaSlice<f32>,
         n_pixels: u32,
-        scan: &DeviceScan<'_>,
+        scan: &Scan<'_>,
         output: &mut CudaSlice<f32>,
-    ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
-        let n_wl = scan.medium.channels.len();
-        check_length("viewing illuminant", scan.illuminant.len(), n_wl)?;
-        check_length("color matching functions", N_WAVELENGTHS, n_wl)?;
-        let (channel_density, base_density) =
-            sanitize_spectral_inputs(scan.medium.channels, scan.medium.base, n_wl);
-        let illuminant: Vec<f32> = scan.illuminant.iter().map(|&v| v as f32).collect();
-        let channel_density_dev = self.stream.clone_htod(&channel_density)?;
-        let base_density_dev = self.stream.clone_htod(&base_density)?;
-        let illuminant_dev = self.stream.clone_htod(&illuminant)?;
-        let matrix_dev = self.stream.clone_htod(&matrix_f32(&scan.xyz_to_rgb))?;
+    ) -> CudaResult {
+        let lit = self.upload_lit_medium(&scan.medium, scan.illuminant)?;
+        check_length(
+            "color matching functions",
+            N_WAVELENGTHS,
+            scan.medium.channels.len(),
+        )?;
+        let matrix_dev = self.stream.clone_htod(&matrix_f32(scan.xyz_to_rgb))?;
         let cmf_x_dev = self.stream.clone_htod(&spektrafilm_math::spectral::CMF_X)?;
         let cmf_y_dev = self.stream.clone_htod(&spektrafilm_math::spectral::CMF_Y)?;
         let cmf_z_dev = self.stream.clone_htod(&spektrafilm_math::spectral::CMF_Z)?;
-        let n_wavelengths = n_wl as u32;
         let normalization = scan.normalization as f32;
         let (bw_m, bw_q, bw_enable) = match scan.bw_xyz_remap {
             Some((m, q)) => (m as f32, q as f32, 1u32),
             None => (1.0f32, 0.0f32, 0u32),
         };
-        let skip_clamp = u32::from(scan.skip_clamp);
+        let skip_clamp = u32::from(!scan.clamp);
         let mut launch = self.stream.launch_builder(&self.scan_kernel);
         launch
             .arg(density_cmy)
             .arg(&n_pixels)
-            .arg(&n_wavelengths)
+            .arg(&lit.n_wavelengths)
             .arg(&normalization)
             .arg(&matrix_dev)
             .arg(&bw_m)
             .arg(&bw_q)
             .arg(&bw_enable)
             .arg(&skip_clamp)
-            .arg(&channel_density_dev)
-            .arg(&base_density_dev)
-            .arg(&illuminant_dev)
+            .arg(&lit.channel_density)
+            .arg(&lit.base_density)
+            .arg(&lit.illuminant)
             .arg(&cmf_x_dev)
             .arg(&cmf_y_dev)
             .arg(&cmf_z_dev)
@@ -1987,34 +1860,30 @@ impl CudaBackend {
         n_pixels: u32,
         exposure: &PrintExposure<'_>,
         output: &mut CudaSlice<f32>,
-    ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
-        let n_wl = exposure.film.channels.len();
-        check_length("print illuminant", exposure.illuminant.len(), n_wl)?;
-        check_length("print sensitivity", exposure.sensitivity.len(), n_wl)?;
-        let (channel_density, base_density) =
-            sanitize_spectral_inputs(exposure.film.channels, exposure.film.base, n_wl);
-        let illuminant: Vec<f32> = exposure.illuminant.iter().map(|&v| v as f32).collect();
-        let channel_density_dev = self.stream.clone_htod(&channel_density)?;
-        let base_density_dev = self.stream.clone_htod(&base_density)?;
-        let illuminant_dev = self.stream.clone_htod(&illuminant)?;
+    ) -> CudaResult {
+        let lit = self.upload_lit_medium(&exposure.film, exposure.illuminant)?;
+        check_length(
+            "print sensitivity",
+            exposure.sensitivity.len(),
+            exposure.film.channels.len(),
+        )?;
         let sensitivity_dev = self
             .stream
-            .clone_htod(&flatten_curves_f32(exposure.sensitivity))?;
-        let n_wavelengths = n_wl as u32;
+            .clone_htod(&flatten_without_nan(exposure.sensitivity))?;
         let normalization_factor = exposure.normalization_factor as f32;
         let [preflash_r, preflash_g, preflash_b] = exposure.preflash.map(|v| v as f32);
         let mut launch = self.stream.launch_builder(&self.print_kernel);
         launch
             .arg(density_cmy)
             .arg(&n_pixels)
-            .arg(&n_wavelengths)
+            .arg(&lit.n_wavelengths)
             .arg(&normalization_factor)
             .arg(&preflash_r)
             .arg(&preflash_g)
             .arg(&preflash_b)
-            .arg(&channel_density_dev)
-            .arg(&base_density_dev)
-            .arg(&illuminant_dev)
+            .arg(&lit.channel_density)
+            .arg(&lit.base_density)
+            .arg(&lit.illuminant)
             .arg(&sensitivity_dev)
             .arg(output);
         launch_kernel(&mut launch, LaunchConfig::for_num_elems(n_pixels))
@@ -2024,34 +1893,28 @@ impl CudaBackend {
         &self,
         density_cmy: &ImageBuf,
         scan: &SpectralScan<'_>,
-    ) -> Result<Vec<f32>, Box<dyn std::error::Error + Send + Sync>> {
-        let n_pixels = checked_pixel_count(density_cmy)?;
-        let input_f32 = scalars_to_f32(&density_cmy.data);
-        let input_dev = self.stream.clone_htod(input_f32.as_ref())?;
-        let mut out_dev = self.alloc_f32(n_pixels as usize * 3)?;
-        let device_scan = DeviceScan {
+    ) -> CudaResult<ImageBuf> {
+        let device_scan = Scan {
             medium: scan.medium,
             illuminant: scan.illuminant,
             normalization: scan.normalization,
-            xyz_to_rgb: matrix_product(scan.xyz_to_rgb, scan.cat),
+            xyz_to_rgb: &matrix_product(scan.xyz_to_rgb, scan.cat),
             bw_xyz_remap: None,
-            skip_clamp: true,
+            clamp: false,
         };
-        self.run_scan_device(&input_dev, n_pixels, &device_scan, &mut out_dev)?;
-        Ok(self.stream.clone_dtoh(&out_dev)?)
+        self.run_on_image(density_cmy, |input, n_pixels, output| {
+            self.run_scan_device(input, n_pixels, &device_scan, output)
+        })
     }
 
     fn run_print_spectral(
         &self,
         density_cmy: &ImageBuf,
         exposure: &PrintExposure<'_>,
-    ) -> Result<Vec<f32>, Box<dyn std::error::Error + Send + Sync>> {
-        let n_pixels = checked_pixel_count(density_cmy)?;
-        let input_f32 = scalars_to_f32(&density_cmy.data);
-        let input_dev = self.stream.clone_htod(input_f32.as_ref())?;
-        let mut out_dev = self.alloc_f32(n_pixels as usize * 3)?;
-        self.run_print_exposure_device(&input_dev, n_pixels, exposure, &mut out_dev)?;
-        Ok(self.stream.clone_dtoh(&out_dev)?)
+    ) -> CudaResult<ImageBuf> {
+        self.run_on_image(density_cmy, |input, n_pixels, output| {
+            self.run_print_exposure_device(input, n_pixels, exposure, output)
+        })
     }
 }
 
@@ -2062,11 +1925,7 @@ impl ComputeBackend for CudaBackend {
 
     fn scan_spectral(&self, density_cmy: &ImageBuf, scan: &SpectralScan<'_>) -> ImageBuf {
         match self.run_scan_spectral(density_cmy, scan) {
-            Ok(result) => ImageBuf::from_data(
-                density_cmy.width,
-                density_cmy.height,
-                f32_to_scalars(result),
-            ),
+            Ok(image) => image,
             Err(e) => {
                 tracing::warn!(error = %e, "CUDA scan_spectral failed; falling back to CPU");
                 cpu_backend::scan_spectral_cpu(density_cmy, scan)
@@ -2076,11 +1935,7 @@ impl ComputeBackend for CudaBackend {
 
     fn print_spectral(&self, density_cmy: &ImageBuf, exposure: &PrintExposure<'_>) -> ImageBuf {
         match self.run_print_spectral(density_cmy, exposure) {
-            Ok(result) => ImageBuf::from_data(
-                density_cmy.width,
-                density_cmy.height,
-                f32_to_scalars(result),
-            ),
+            Ok(image) => image,
             Err(e) => {
                 tracing::warn!(error = %e, "CUDA print_spectral failed; falling back to CPU");
                 cpu_backend::print_spectral_cpu(density_cmy, exposure)
@@ -2090,7 +1945,7 @@ impl ComputeBackend for CudaBackend {
 
     fn try_run_film_chain(&self, params: &FilmChainParams<'_>) -> Option<ImageBuf> {
         match self.run_film_chain_resident(params) {
-            Ok(out) => out,
+            Ok(image) => Some(image),
             Err(e) => {
                 tracing::warn!(error = %e, "CUDA resident film chain failed; falling back");
                 None

@@ -110,6 +110,7 @@ version 0.1.2, commit `9dd59b0`.
 - A coupler `diffusion_size_um` of 0 now also disables the tail of the blur on the GPU backends, as on the CPU.
 - `interp_1d` gives NaN for a NaN input. Before, it panicked. A caller does not need a change.
 - The CUDA backend no longer reads after the end of a table. If the length of a table or of the image data is incorrect, the backend logs a warning and the CPU does the work.
+- A density curve gamma of 0 on the CUDA backend now keeps the shape of the curves, as on the wgpu backend.
 
 ## 0.1.2-inverso.1
 

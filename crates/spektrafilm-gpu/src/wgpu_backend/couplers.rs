@@ -4,7 +4,6 @@ use super::WgpuBackend;
 use super::chain_images::ChainImages;
 use super::compute_pass::{ComputePass, vec4};
 use super::gaussian_mixture::{Blend, MixtureBuffers, core_and_tail};
-use super::pixel_passes::DensityCurves;
 
 impl WgpuBackend {
     /// Correct buf_b (log_raw) with the couplers and develop it again to buf_a
@@ -49,11 +48,7 @@ impl WgpuBackend {
             &subtract,
         );
 
-        let curves = DensityCurves {
-            log_exposure: couplers.log_exposure,
-            densities: couplers.density_curves_0,
-            gamma: couplers.gamma_factor,
-        };
+        let curves = couplers.curves();
         self.encode_density_curves(
             encoder,
             images.size(),

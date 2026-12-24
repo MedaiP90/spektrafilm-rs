@@ -50,17 +50,13 @@ impl WgpuBackend {
 
 /// One Gaussian for each bounce. The weights decay and have a sum of 1.
 fn halation_bounces(halation: &crate::HalationGpuParams) -> Vec<GaussianComponent> {
-    let decay: Vec<f32> = (0..halation.halation_n_bounces)
-        .map(|bounce| halation.halation_bounce_decay.powi(bounce as i32))
-        .collect();
-    let decay_sum: f32 = decay.iter().sum();
     (1..)
-        .zip(decay)
+        .zip(halation.bounce_weights())
         .map(|(bounce, weight)| GaussianComponent {
             sigma_px: halation
                 .halation_first_sigma_px
                 .map(|sigma| sigma * (bounce as f32).sqrt()),
-            weight: [weight / decay_sum; 3],
+            weight: [weight; 3],
         })
         .collect()
 }

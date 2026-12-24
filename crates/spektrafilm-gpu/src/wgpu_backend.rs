@@ -51,34 +51,6 @@ pub enum GpuError {
     },
 }
 
-/// Borrow a `&[Scalar]` as `&[f32]` for GPU upload.
-/// Zero-copy in f32 mode; allocates a converted Vec in f64 mode.
-#[cfg(not(feature = "precision-f64"))]
-#[inline]
-fn scalars_to_f32(v: &[spektrafilm_math::precision::Scalar]) -> Cow<'_, [f32]> {
-    Cow::Borrowed(v)
-}
-
-#[cfg(feature = "precision-f64")]
-#[inline]
-fn scalars_to_f32(v: &[spektrafilm_math::precision::Scalar]) -> Cow<'static, [f32]> {
-    Cow::Owned(v.iter().map(|&s| s as f32).collect())
-}
-
-/// Convert a `Vec<f32>` from GPU readback into `Vec<Scalar>`.
-/// Zero-copy (identity) in f32 mode; allocates in f64 mode.
-#[cfg(not(feature = "precision-f64"))]
-#[inline]
-fn f32_to_scalars(v: Vec<f32>) -> Vec<spektrafilm_math::precision::Scalar> {
-    v
-}
-
-#[cfg(feature = "precision-f64")]
-#[inline]
-fn f32_to_scalars(v: Vec<f32>) -> Vec<spektrafilm_math::precision::Scalar> {
-    v.into_iter().map(|x| x as f64).collect()
-}
-
 pub struct WgpuBackend {
     device: wgpu::Device,
     queue: wgpu::Queue,
@@ -294,10 +266,6 @@ fn pixel_count(image: &ImageBuf) -> u64 {
 
 fn image_bytes(image: &ImageBuf) -> u64 {
     pixel_count(image) * BYTES_PER_PIXEL
-}
-
-fn narrow_to_f32(values: &[f64]) -> Vec<f32> {
-    values.iter().map(|&v| v as f32).collect()
 }
 
 #[cfg(test)]

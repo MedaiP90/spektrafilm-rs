@@ -3,31 +3,14 @@
 
 use spektrafilm_math::spectral::{CMF_X, CMF_Y, CMF_Z, TcLut};
 
+use super::WgpuBackend;
 use super::chain_images::ChainImages;
 use super::compute_pass::ComputePass;
-use super::{WgpuBackend, narrow_to_f32};
-use crate::{PrintExposure, SpectralDensity};
-
-/// Density added at a wavelength without data. `pow(10, -density)` is then 0.
-const OPAQUE_DENSITY: f32 = 1000.0;
-
-/// Characteristic curves of a film or a print.
-pub(super) struct DensityCurves<'a> {
-    pub(super) log_exposure: &'a [f64],
-    pub(super) densities: &'a [[f64; 3]],
-    pub(super) gamma: f64,
-}
-
-pub(super) struct Scan<'a> {
-    pub(super) medium: SpectralDensity<'a>,
-    pub(super) illuminant: &'a [f64],
-    pub(super) normalization: f64,
-    pub(super) xyz_to_rgb: &'a [[f64; 3]; 3],
-    /// B&W/slide luminance remap `(m, q)`.
-    pub(super) bw_xyz_remap: Option<(f64, f64)>,
-    /// Clamp the result to 0..1. The gamut compression needs the values outside.
-    pub(super) clamp: bool,
-}
+use crate::PrintExposure;
+use crate::gpu_data::{
+    DensityCurves, Scan, flatten_without_nan, inverse_gamma, is_uniform, narrow_to_f32,
+    sanitize_spectral_density,
+};
 
 /// Uniform buffer of the shaders that convert RGB to film raw. `lut_size` is
 /// padding in the mallett shader.
@@ -241,86 +224,4 @@ impl WgpuBackend {
 /// columns, each padded to a vec4.
 pub(super) fn std140_columns(m: &[[f64; 3]; 3]) -> [[f32; 4]; 3] {
     [0, 1, 2].map(|c| [m[0][c] as f32, m[1][c] as f32, m[2][c] as f32, 0.0])
-}
-
-/// A gamma of 0 has no inverse. The curves then keep their shape.
-fn inverse_gamma(gamma: f64) -> f32 {
-    if gamma.abs() > 1e-12 {
-        (1.0 / gamma) as f32
-    } else {
-        1.0
-    }
-}
-
-/// Flatten per-channel rows to f32. NaN becomes 0, because Metal compiles
-/// shaders without NaN support.
-fn flatten_without_nan(rows: &[[f64; 3]]) -> Vec<f32> {
-    rows.iter()
-        .flatten()
-        .map(|&v| if v.is_nan() { 0.0 } else { v as f32 })
-        .collect()
-}
-
-/// Replace the NaN values of a profile before the GPU upload.
-///
-/// The profiles have NaN at UV/IR wavelengths where the density was not
-/// measured. Python's `density_to_light` removes those wavelengths from the sum.
-/// WGSL on Metal compiles with fast-math semantics and removes `x != x` checks,
-/// so the shader cannot do this. An opaque base density gives the same result: a
-/// NaN in any value of a wavelength sets its contribution to 0.
-fn sanitize_spectral_density(density: &SpectralDensity<'_>) -> (Vec<f32>, Vec<f32>) {
-    let base = density.base.iter().chain(std::iter::repeat(&f64::NAN));
-    let base = density
-        .channels
-        .iter()
-        .zip(base)
-        .map(|(channels, base)| {
-            if base.is_nan() || channels.iter().any(|v| v.is_nan()) {
-                OPAQUE_DENSITY
-            } else {
-                *base as f32
-            }
-        })
-        .collect();
-    (flatten_without_nan(density.channels), base)
-}
-
-/// Detects whether a 1D sequence is uniformly spaced (within tight tolerance).
-fn is_uniform(xs: &[f64]) -> bool {
-    if xs.len() < 3 {
-        return true;
-    }
-    let step = (xs[xs.len() - 1] - xs[0]) / (xs.len() as f64 - 1.0);
-    let tolerance = step.abs() * 1e-9 + 1e-12;
-    xs.iter()
-        .enumerate()
-        .all(|(i, x)| (x - (xs[0] + i as f64 * step)).abs() <= tolerance)
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn a_wavelength_with_a_missing_value_is_opaque() {
-        let channels = [
-            [0.1, 0.2, 0.3],
-            [0.1, f64::NAN, 0.3],
-            [0.1, 0.2, 0.3],
-            [0.1, 0.2, 0.3],
-        ];
-        // The last wavelength has no base density at all.
-        let base = [0.5, 0.5, f64::NAN];
-
-        let (flat, sanitized) = sanitize_spectral_density(&SpectralDensity {
-            channels: &channels,
-            base: &base,
-        });
-
-        assert_eq!(
-            sanitized,
-            [0.5, OPAQUE_DENSITY, OPAQUE_DENSITY, OPAQUE_DENSITY]
-        );
-        assert_eq!(flat[3..6], [0.1, 0.0, 0.3]);
-    }
 }

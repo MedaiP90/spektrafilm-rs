@@ -4,9 +4,7 @@ use super::WgpuBackend;
 use super::chain_images::ChainImages;
 use super::compute_pass::{ComputePass, vec4};
 use super::gaussian_blur::SeparableBlur;
-
-/// A narrower grain blur has no visible effect.
-const MIN_GRAIN_BLUR_PX: f32 = 0.4;
+use crate::gpu_data::MIN_GRAIN_BLUR_PX;
 
 impl WgpuBackend {
     /// Grain in place on buf_a (density_cmy), with an optional blur. buf_b is

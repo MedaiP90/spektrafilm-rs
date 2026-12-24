@@ -1,6 +1,8 @@
 pub mod cpu_backend;
 #[cfg(feature = "cuda-backend")]
 pub mod cuda_backend;
+#[cfg(any(feature = "cuda-backend", feature = "wgpu-backend"))]
+mod gpu_data;
 #[cfg(feature = "wgpu-backend")]
 pub mod wgpu_backend;
 
