@@ -98,10 +98,10 @@ fn integrate_spectra(
         for j in 0..size {
             let spectrum = lut.spectrum(i, j);
             let mut raw = [0.0f64; 3];
-            for wl in 0..n_wl {
+            for (wl, channels) in sensitivity.iter().enumerate().take(n_wl) {
                 let light = light(spectrum, wl);
                 for c in 0..3 {
-                    raw[c] += light * sensitivity[wl][c];
+                    raw[c] += light * channels[c];
                 }
             }
             let base = (i * size + j) * channels;
@@ -276,12 +276,12 @@ fn eval_erf4_bandpass(params: &[f64]) -> Vec<[f64; 3]> {
     let sigma_ir = params[3];
 
     let mut window = vec![[0.0f64; 3]; N_WAVELENGTHS];
-    for i in 0..N_WAVELENGTHS {
+    for (i, channels) in window.iter_mut().enumerate() {
         let wl = spectral::WAVELENGTH_MIN as f64 + (i as f64) * spectral::WAVELENGTH_STEP as f64;
         let edge_uv = 0.5 * (1.0 + libm::erf((wl - c_uv) / (sigma_uv * sqrt2)));
         let edge_ir = 0.5 * (1.0 - libm::erf((wl - c_ir) / (sigma_ir * sqrt2)));
         let w = edge_uv * edge_ir;
-        window[i] = [w, w, w];
+        *channels = [w, w, w];
     }
     window
 }

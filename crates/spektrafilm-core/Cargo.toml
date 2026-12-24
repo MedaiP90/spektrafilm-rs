@@ -32,3 +32,6 @@ image.workspace = true
 pollster = "0.4"
 tracing-subscriber.workspace = true
 wgpu.workspace = true
+
+[lints]
+workspace = true

@@ -45,11 +45,10 @@ mod integration_tests {
         assert_eq!(result.width, 8);
         assert_eq!(result.height, 8);
         let px = result.get(4, 4);
-        for c in 0..3 {
+        for (c, &value) in px.iter().enumerate() {
             assert!(
-                px[c] >= from_f64(0.0) && px[c] <= from_f64(1.0),
-                "channel {c} out of range: {}",
-                px[c]
+                value >= from_f64(0.0) && value <= from_f64(1.0),
+                "channel {c} out of range: {value}"
             );
         }
         let mean: Scalar =
@@ -139,13 +138,12 @@ mod integration_tests {
             0.17883059767931708,
             0.18934288118407094,
         ];
-        for c in 0..3 {
+        for (c, want) in want.into_iter().enumerate() {
             let got = out.get(0, 0)[c] as f64;
             assert!(
-                (got - want[c]).abs() < TOL,
-                "midgray ch {c}: {got} vs {} (diff {:.3e})",
-                want[c],
-                (got - want[c]).abs()
+                (got - want).abs() < TOL,
+                "midgray ch {c}: {got} vs {want} (diff {:.3e})",
+                (got - want).abs()
             );
         }
 

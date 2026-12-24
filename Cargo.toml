@@ -41,6 +41,10 @@ byteorder = "1"
 libm = "0.2"
 rustfft = "6"
 
+[workspace.lints.clippy]
+# The constant tables keep the digits of their source.
+excessive_precision = "allow"
+
 [profile.release]
 lto = "thin"
 codegen-units = 1

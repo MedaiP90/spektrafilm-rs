@@ -42,11 +42,11 @@ pub fn bicubic_2d_f64(
     ];
     let mut result = [0.0f64; 3];
     let mut weight_sum = 0.0f64;
-    for i in 0..4usize {
+    for (i, weight_x) in wx.iter().enumerate() {
         let xi_idx = reflect_index(xi as isize + i as isize - 1, first_dim);
-        for j in 0..4usize {
+        for (j, weight_y) in wy.iter().enumerate() {
             let yj_idx = reflect_index(yi as isize + j as isize - 1, second_dim);
-            let weight = wx[i] * wy[j];
+            let weight = weight_x * weight_y;
             weight_sum += weight;
             let base = (xi_idx * second_dim + yj_idx) * 3;
             for c in 0..3 {
@@ -55,8 +55,8 @@ pub fn bicubic_2d_f64(
         }
     }
     if weight_sum != 0.0 {
-        for c in 0..3 {
-            result[c] /= weight_sum;
+        for value in &mut result {
+            *value /= weight_sum;
         }
     }
     result

@@ -212,7 +212,10 @@ fn assert_gpu_matches_cpu(test: &str, input: &ImageBuf, adjust: impl Fn(&mut Run
             env::var_os(REQUIRE_GPU_VARIABLE).is_none(),
             "no GPU is available, but {REQUIRE_GPU_VARIABLE} is set"
         );
-        // Cargo hides the output of `eprintln!` when a test passes.
+        #[expect(
+            clippy::explicit_write,
+            reason = "Cargo hides the output of `eprintln!` when a test passes"
+        )]
         writeln!(io::stderr(), "SKIPPED {test}: no GPU is available").unwrap();
         return;
     };

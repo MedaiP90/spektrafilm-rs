@@ -305,10 +305,10 @@ fn halation_params(halation: &HalationParams, pixel_size_um: f32) -> Option<Hala
 
 /// The boost is independent of `halation.active`.
 fn highlight_boost_params(halation: &HalationParams) -> Option<HighlightBoostGpuParams> {
-    (halation.boost_ev != 0.0).then(|| HighlightBoostGpuParams {
-        boost_ev: halation.boost_ev as f32,
-        boost_range: halation.boost_range as f32,
-        protect_ev: halation.protect_ev as f32,
+    (halation.boost_ev != 0.0).then_some(HighlightBoostGpuParams {
+        boost_ev: halation.boost_ev,
+        boost_range: halation.boost_range,
+        protect_ev: halation.protect_ev,
     })
 }
 

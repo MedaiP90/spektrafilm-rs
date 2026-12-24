@@ -11,3 +11,6 @@ image.workspace = true
 rayon.workspace = true
 rawler = "0.7"
 thiserror.workspace = true
+
+[lints]
+workspace = true

@@ -233,8 +233,8 @@ pub fn scan_spectral_cpu(density_cmy: &ImageBuf, scan: &SpectralScan<'_>) -> Ima
 /// All inputs are f64 for Python parity. Uses BLAS GEMM for the two
 /// reductions, matching numpy's einsum bit-for-bit on macOS Accelerate.
 ///
-/// Algorithm (mirrors `spektrafilm/model/emulsion.py:compute_density_spectral`
-/// + `spektrafilm/utils/conversions.py:density_to_light` + the
+/// Algorithm (mirrors `spektrafilm/model/emulsion.py:compute_density_spectral`,
+/// `spektrafilm/utils/conversions.py:density_to_light`, and the
 /// `einsum("ijk,kl->ijl", light, sensitivity)` in `printing.py`):
 ///   1. density_spectral = density_cmy @ channel_density.T + base_density
 ///   2. light             = 10^(-density_spectral) * illuminant   (NaN → 0)

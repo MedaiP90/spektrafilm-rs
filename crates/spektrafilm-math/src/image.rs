@@ -57,11 +57,13 @@ impl ImageBuf {
     }
 
     pub fn pixels(&self) -> impl Iterator<Item = &[Scalar]> {
-        self.data.chunks_exact(3)
+        let (pixels, _) = self.data.as_chunks::<3>();
+        pixels.iter().map(|pixel| pixel.as_slice())
     }
 
     pub fn pixels_mut(&mut self) -> impl Iterator<Item = &mut [Scalar]> {
-        self.data.chunks_exact_mut(3)
+        let (pixels, _) = self.data.as_chunks_mut::<3>();
+        pixels.iter_mut().map(|pixel| pixel.as_mut_slice())
     }
 
     pub fn par_pixels_mut(&mut self) -> rayon::slice::ChunksExactMut<'_, Scalar> {

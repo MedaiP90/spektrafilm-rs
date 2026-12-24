@@ -36,13 +36,12 @@ impl App {
 
     fn file_section(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
         ui.horizontal(|ui| {
-            if ui.button("Open…").clicked() {
-                if let Some(path) = rfd::FileDialog::new()
+            if ui.button("Open…").clicked()
+                && let Some(path) = rfd::FileDialog::new()
                     .add_filter("Image", &spektrafilm_image_io::input_extensions())
                     .pick_file()
-                {
-                    self.load_image_from_path(&path);
-                }
+            {
+                self.load_image_from_path(&path);
             }
             let save_enabled = self.output_image.is_some();
             if ui

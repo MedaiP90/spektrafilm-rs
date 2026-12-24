@@ -13,6 +13,10 @@ use std::time::Instant;
 ///
 /// Port of Python `layer_particle_model`. Density values flow through in `Scalar`
 /// (full f64 precision in `precision-f64` mode); RNG sampling uses f64 directly.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "the parameters are the same as in the Python function"
+)]
 pub fn layer_particle_model(
     density: &[Scalar],
     width: u32,

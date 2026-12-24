@@ -23,3 +23,6 @@ pollster = "0.4"
 
 [dev-dependencies]
 tracing-subscriber = { workspace = true }
+
+[lints]
+workspace = true

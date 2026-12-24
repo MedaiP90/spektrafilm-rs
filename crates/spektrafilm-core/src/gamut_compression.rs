@@ -177,7 +177,7 @@ enum Space {
 impl Space {
     /// linear RGB of `cube` → perceptual reconstruction coords `[L, a, b]`.
     #[inline]
-    fn from_rgb(self, cube: Cube, rgb: [f64; 3]) -> [f64; 3] {
+    fn rgb_to_lab(self, cube: Cube, rgb: [f64; 3]) -> [f64; 3] {
         let xyz = matrix_vector_product(cube.rgb_to_xyz(), rgb);
         match self {
             // oklrab shares OkLab coords; only the C_max lookup index differs.
@@ -187,7 +187,7 @@ impl Space {
     }
     /// perceptual reconstruction coords `[L, a, b]` → linear RGB of `cube`.
     #[inline]
-    fn to_rgb(self, cube: Cube, lab: [f64; 3]) -> [f64; 3] {
+    fn lab_to_rgb(self, cube: Cube, lab: [f64; 3]) -> [f64; 3] {
         let xyz = match self {
             Space::Oklch | Space::Oklrab => oklab_to_xyz(lab),
             Space::Cam16ucs => cam16ucs_to_xyz(lab),
@@ -392,7 +392,7 @@ impl OutputGamutCompress {
             Kind::AcesRgc => return self.compress_aces_rgc(rgb),
             Kind::Perceptual(s, c) => (s, c),
         };
-        let lab = space.from_rgb(cube, rgb);
+        let lab = space.rgb_to_lab(cube, rgb);
         // One-sided lightness compression first (so C_max is looked up at the
         // corrected L), normalized by the perceptual white.
         let mut l = lab[0];
@@ -409,7 +409,7 @@ impl OutputGamutCompress {
         let safe = c_max.max(1e-9);
         let d_comp = reinhard_knee(c / safe, self.knee.0, self.knee.1, self.knee.2);
         let c_new = d_comp * safe;
-        space.to_rgb(cube, [l, c_new * h.cos(), c_new * h.sin()])
+        space.lab_to_rgb(cube, [l, c_new * h.cos(), c_new * h.sin()])
     }
 
     /// ACES Reference Gamut Compression v1.3: per-channel Reinhard knee on the
@@ -569,12 +569,14 @@ fn cam16_opponent_inverse(p1: f64, p2: f64, p3: f64, h: f64) -> (f64, f64) {
     }
 }
 
+type CmaxTables = HashMap<(Space, Cube), Arc<Vec<f64>>>;
+
 /// Process-wide `C_max` table cache, keyed by perceptual space and output
 /// cube. The bake's other inputs come from `Space::table_geometry`, so these
 /// two identify the table. The build runs outside the lock — a racing
 /// double-build is harmless and cheaper than serializing on it.
 fn cmax_table_cached(space: Space, cube: Cube) -> Arc<Vec<f64>> {
-    static CACHE: OnceLock<Mutex<HashMap<(Space, Cube), Arc<Vec<f64>>>>> = OnceLock::new();
+    static CACHE: OnceLock<Mutex<CmaxTables>> = OnceLock::new();
     let key = (space, cube);
     let lock_cache = || {
         CACHE
@@ -612,8 +614,8 @@ fn build_cmax_table(space: Space, cube: Cube) -> Vec<f64> {
                 let mut hi = chroma_upper;
                 for _ in 0..N_BISECT {
                     let mid = (lo + hi) * 0.5;
-                    let rgb = space.to_rgb(cube, [l, mid * cos_h, mid * sin_h]);
-                    let in_gamut = rgb.iter().all(|&v| v >= -1e-6 && v <= 1.0 + 1e-6);
+                    let rgb = space.lab_to_rgb(cube, [l, mid * cos_h, mid * sin_h]);
+                    let in_gamut = rgb.iter().all(|&v| (-1e-6..=1.0 + 1e-6).contains(&v));
                     if in_gamut {
                         lo = mid;
                     } else {

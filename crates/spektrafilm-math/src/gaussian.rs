@@ -110,8 +110,8 @@ pub fn gaussian_blur(img: &ImageBuf, sigma: f32) -> ImageBuf {
         .for_each(|channel| blur_in_place(channel, w, h, sigma_s));
 
     let mut out = ImageBuf::new(img.width, img.height);
-    for c in 0..3 {
-        out.write_channel(c, &channels[c]);
+    for (c, channel) in channels.iter().enumerate() {
+        out.write_channel(c, channel);
     }
     out
 }

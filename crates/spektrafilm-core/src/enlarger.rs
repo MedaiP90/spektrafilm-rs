@@ -301,15 +301,15 @@ fn dichroic_filters_f64() -> [[f64; 3]; N_WAVELENGTHS] {
     let transitions = [12.0f64, 8.0, 8.0, 8.0];
 
     let mut filters = [[0.0f64; 3]; N_WAVELENGTHS];
-    for i in 0..N_WAVELENGTHS {
+    for (i, filter) in filters.iter_mut().enumerate() {
         let wl = spectral::WAVELENGTH_MIN as f64 + (i as f64) * spectral::WAVELENGTH_STEP as f64;
-        filters[i][2] = libm::erf((wl - edges[0]) / transitions[0]) / 2.0 + 0.5;
+        filter[2] = libm::erf((wl - edges[0]) / transitions[0]) / 2.0 + 0.5;
         if wl <= 550.0 {
-            filters[i][1] = -libm::erf((wl - edges[1]) / transitions[1]) / 2.0 + 0.5;
+            filter[1] = -libm::erf((wl - edges[1]) / transitions[1]) / 2.0 + 0.5;
         } else {
-            filters[i][1] = libm::erf((wl - edges[2]) / transitions[2]) / 2.0 + 0.5;
+            filter[1] = libm::erf((wl - edges[2]) / transitions[2]) / 2.0 + 0.5;
         }
-        filters[i][0] = -libm::erf((wl - edges[3]) / transitions[3]) / 2.0 + 0.5;
+        filter[0] = -libm::erf((wl - edges[3]) / transitions[3]) / 2.0 + 0.5;
     }
     filters
 }

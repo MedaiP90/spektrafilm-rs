@@ -356,13 +356,12 @@ mod tests {
         for name in COLOR_SPACE_NAMES {
             let space = find_color_space(name).unwrap();
             let product = matrix_product(&space.xyz_to_rgb(), &space.rgb_to_xyz());
-            for i in 0..3 {
-                for j in 0..3 {
+            for (i, row) in product.iter().enumerate() {
+                for (j, value) in row.iter().enumerate() {
                     let expected = if i == j { 1.0 } else { 0.0 };
                     assert!(
-                        (product[i][j] - expected).abs() < ROUNDED_MATRIX_TOLERANCE,
-                        "{name} [{i}][{j}]: {}",
-                        product[i][j]
+                        (value - expected).abs() < ROUNDED_MATRIX_TOLERANCE,
+                        "{name} [{i}][{j}]: {value}"
                     );
                 }
             }
@@ -437,13 +436,12 @@ mod tests {
     #[test]
     fn test_identity_adaptation() {
         let m = chromatic_adaptation_matrix_f64(D65_XYZ.map(f64::from), D65_XYZ.map(f64::from));
-        for i in 0..3 {
-            for j in 0..3 {
+        for (i, row) in m.iter().enumerate() {
+            for (j, value) in row.iter().enumerate() {
                 let expected = if i == j { 1.0 } else { 0.0 };
                 assert!(
-                    (m[i][j] - expected).abs() < 1e-4,
-                    "identity adaptation [{i}][{j}]: expected {expected}, got {}",
-                    m[i][j]
+                    (value - expected).abs() < 1e-4,
+                    "identity adaptation [{i}][{j}]: expected {expected}, got {value}"
                 );
             }
         }

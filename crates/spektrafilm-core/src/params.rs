@@ -814,7 +814,7 @@ impl Default for SettingsParams {
 }
 
 /// Top-level runtime parameters. Combines all sub-parameter groups.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct RuntimeParams {
     #[serde(default)]
     pub camera: CameraParams,
@@ -830,20 +830,6 @@ pub struct RuntimeParams {
     pub io: IoParams,
     #[serde(default)]
     pub settings: SettingsParams,
-}
-
-impl Default for RuntimeParams {
-    fn default() -> Self {
-        Self {
-            camera: CameraParams::default(),
-            enlarger: EnlargerParams::default(),
-            scanner: ScannerParams::default(),
-            film_render: FilmRenderingParams::default(),
-            print_render: PrintRenderingParams::default(),
-            io: IoParams::default(),
-            settings: SettingsParams::default(),
-        }
-    }
 }
 
 impl RuntimeParams {

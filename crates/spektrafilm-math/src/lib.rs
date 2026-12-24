@@ -25,12 +25,16 @@ pub enum Error {
     #[error("unknown light source: {name:?}")]
     UnknownIlluminant { name: String },
     #[error("cannot read the .npy data")]
-    ReadNpy {
-        #[from]
-        source: std::io::Error,
-    },
+    ReadNpy { source: std::io::Error },
     #[error("not a .npy file")]
     NotNpy,
     #[error("invalid .npy file: {reason}")]
     InvalidNpy { reason: String },
+}
+
+// `#[from]` of thiserror gives code that Clippy rejects (`redundant_field_names`).
+impl From<std::io::Error> for Error {
+    fn from(source: std::io::Error) -> Self {
+        Self::ReadNpy { source }
+    }
 }

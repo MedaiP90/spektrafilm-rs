@@ -31,6 +31,10 @@ pub fn from_f32(v: f32) -> Scalar {
 
 /// Convert Scalar to f32.
 #[inline(always)]
+#[cfg_attr(
+    not(feature = "precision-f64"),
+    expect(clippy::unnecessary_cast, reason = "Scalar is f64 with precision-f64")
+)]
 pub fn to_f32(v: Scalar) -> f32 {
     v as f32
 }
