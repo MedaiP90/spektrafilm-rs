@@ -122,7 +122,8 @@ mod embedded_bundle {
             write_file(&marker, BUNDLE_ID.as_bytes())?;
         }
 
-        // This runs before any worker threads are spawned.
+        // SAFETY: `main` calls this function before it starts another thread, so
+        // no other thread reads or writes the environment.
         unsafe {
             std::env::set_var("SPEKTRAFILM_DATA_DIR", &data_dir);
             std::env::set_var("SPEKTRAFILM_F64_CLI", &f64_cli);

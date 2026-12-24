@@ -2,7 +2,7 @@
 
 use std::borrow::Cow;
 use std::collections::HashMap;
-use std::sync::Mutex;
+use std::sync::{Mutex, MutexGuard, PoisonError};
 
 use spektrafilm_math::image::ImageBuf;
 
@@ -201,7 +201,7 @@ impl WgpuBackend {
                     "GPU operation failed, continuing on the CPU"
                 );
                 // The cache can hold a pipeline that wgpu failed to compile.
-                self.pipeline_cache.lock().unwrap().clear();
+                self.lock_pipeline_cache().clear();
                 None
             }
         }
@@ -217,6 +217,14 @@ impl WgpuBackend {
         }
     }
 
+    /// A panic in wgpu during a compilation poisons the lock. The map has no
+    /// entry for that shader then, so it is safe to use.
+    fn lock_pipeline_cache(&self) -> MutexGuard<'_, HashMap<usize, CachedPipeline>> {
+        self.pipeline_cache
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+    }
+
     /// Compile the shader on the first use. The key is the source pointer, which
     /// is stable because all sources come from `include_str!`.
     fn cached_pipeline(
@@ -224,9 +232,7 @@ impl WgpuBackend {
         shader_source: &'static str,
         binding_types: &[wgpu::BufferBindingType],
     ) -> CachedPipeline {
-        self.pipeline_cache
-            .lock()
-            .unwrap()
+        self.lock_pipeline_cache()
             .entry(shader_source.as_ptr() as usize)
             .or_insert_with(|| self.compile_pipeline(shader_source, binding_types))
             .clone()

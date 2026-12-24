@@ -29,8 +29,8 @@ pub(super) fn tag_metal_layer_srgb<H: raw_window_handle::HasWindowHandle>(
         bail!("ns_view is null");
     }
 
-    // `kCGColorSpaceSRGB` is an extern static CFStringRef, accessing it
-    // is unsafe in the 2024 edition's stricter model.
+    // SAFETY: `kCGColorSpaceSRGB` is a constant CFStringRef that CoreGraphics
+    // sets when it loads. Nothing changes or releases it.
     let srgb_cs = unsafe { CGColorSpace::create_with_name(kCGColorSpaceSRGB) }
         .context("CGColorSpaceCreateWithName(sRGB) returned null")?;
     // `foreign_types::ForeignType::as_ptr` returns the opaque
@@ -48,6 +48,8 @@ pub(super) fn tag_metal_layer_srgb<H: raw_window_handle::HasWindowHandle>(
     // A pointer to this type encodes as `^{CGColorSpace=}` — what
     // `setColorspace:` expects. `RefEncode` (not `Encode`) is the trait
     // objc2 consults for a `*const T` argument.
+    // SAFETY: `CGColorSpaceRef` is a pointer to the opaque C struct
+    // `CGColorSpace`, and this encoding describes that pointer.
     unsafe impl objc2::RefEncode for CGColorSpaceOpaque {
         const ENCODING_REF: objc2::Encoding =
             objc2::Encoding::Pointer(&objc2::Encoding::Struct("CGColorSpace", &[]));
@@ -58,6 +60,11 @@ pub(super) fn tag_metal_layer_srgb<H: raw_window_handle::HasWindowHandle>(
     // `setColorspace:` on a plain `CALayer` is an unrecognized selector
     // (crash), so we always gate on `respondsToSelector:`.
     let selector = objc2::sel!(setColorspace:);
+    // SAFETY: `ns_view` is not null, and it is the live NSView of the window
+    // handle. eframe calls this code on the main thread. The code tests each object for null before it sends a message.
+    // The argument and return types agree with the Objective-C declarations,
+    // and only an object that has `setColorspace:` gets that message. `srgb_cs`
+    // lives until the end of the function, so `cs_ref` stays valid.
     unsafe {
         let root_layer: *mut AnyObject = msg_send![ns_view, layer];
         if root_layer.is_null() {

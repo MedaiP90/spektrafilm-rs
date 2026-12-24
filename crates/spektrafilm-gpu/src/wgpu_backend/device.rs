@@ -31,17 +31,23 @@ pub struct GpuErrorReporter {
 impl GpuErrorReporter {
     /// Call this from the handler of `wgpu::Device::on_uncaptured_error`.
     pub fn report_error(&self, error: &wgpu::Error) {
-        self.errors.lock().unwrap().messages.push(error.to_string());
+        self.lock_errors().messages.push(error.to_string());
     }
 
     /// Call this from the callback of `wgpu::Device::set_device_lost_callback`.
     /// The backend then does all work on the CPU.
     pub fn report_device_lost(&self, reason: wgpu::DeviceLostReason, message: &str) {
-        let mut errors = self.errors.lock().unwrap();
+        let mut errors = self.lock_errors();
         errors.is_lost = true;
         errors
             .messages
             .push(format!("device lost ({reason:?}): {message}"));
+    }
+
+    fn lock_errors(&self) -> std::sync::MutexGuard<'_, DeviceErrors> {
+        self.errors
+            .lock()
+            .expect("no thread panics while it holds the lock")
     }
 }
 
@@ -249,7 +255,7 @@ impl WgpuBackend {
     /// Start a GPU operation. Give the returned error count to `check_errors`
     /// and `read_back`.
     pub(super) fn begin_operation(&self) -> Result<usize, GpuError> {
-        let errors = self.error_reporter.errors.lock().unwrap();
+        let errors = self.error_reporter.lock_errors();
         if errors.is_lost {
             return Err(GpuError::Device("the device is lost".into()));
         }
@@ -262,9 +268,7 @@ impl WgpuBackend {
     pub(super) fn check_errors(&self, errors_before: usize) -> Result<(), GpuError> {
         match self
             .error_reporter
-            .errors
-            .lock()
-            .unwrap()
+            .lock_errors()
             .messages
             .get(errors_before)
         {

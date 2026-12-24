@@ -594,12 +594,17 @@ fn cam16_opponent_inverse(p1: f64, p2: f64, p3: f64, h: f64) -> (f64, f64) {
 fn cmax_table_cached(space: Space, cube: Cube) -> Arc<Vec<f64>> {
     static CACHE: OnceLock<Mutex<HashMap<(Space, Cube), Arc<Vec<f64>>>>> = OnceLock::new();
     let key = (space, cube);
-    let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
-    if let Some(table) = cache.lock().unwrap().get(&key) {
+    let lock_cache = || {
+        CACHE
+            .get_or_init(|| Mutex::new(HashMap::new()))
+            .lock()
+            .expect("no thread panics while it holds the lock")
+    };
+    if let Some(table) = lock_cache().get(&key) {
         return table.clone();
     }
     let table = Arc::new(build_cmax_table(space, cube));
-    cache.lock().unwrap().insert(key, table.clone());
+    lock_cache().insert(key, table.clone());
     table
 }
 

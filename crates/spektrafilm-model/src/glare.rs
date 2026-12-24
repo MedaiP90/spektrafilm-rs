@@ -39,7 +39,9 @@ pub fn compute_random_glare_amount(
         return vec![Scalar::default(); n_pixels];
     }
     let (mu, sigma) = glare_distribution(percent, roughness);
-    let dist = LogNormal::new(mu, sigma).unwrap_or_else(|_| LogNormal::new(0.0, 1.0).unwrap());
+    let dist = LogNormal::new(mu, sigma).unwrap_or_else(|_| {
+        LogNormal::new(0.0, 1.0).expect("a standard deviation of 1 is always valid")
+    });
     let mut rng = StdRng::seed_from_u64(seed);
 
     let mut glare: Vec<Scalar> = (0..n_pixels)

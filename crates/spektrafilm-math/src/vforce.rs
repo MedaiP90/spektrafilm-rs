@@ -9,6 +9,7 @@
 //! last bits can differ from `powf` and thus from Python. For normal values,
 //! the relative difference is less than 1e-13.
 
+// SAFETY: the declaration has the parameters of `vvpow` in `vForce.h`.
 #[cfg(target_vendor = "apple")]
 unsafe extern "C" {
     /// `y[i] = base[i] ^ exp[i]`. Note the order: exponent first, base
@@ -41,6 +42,9 @@ pub fn exp10_inplace(buf: &mut [f64]) {
         let base = vec![10.0f64; CHUNK.min(buf.len()).max(1)];
         for slice in buf.chunks_mut(CHUNK) {
             let n = slice.len() as i32;
+            // SAFETY: `slice` holds `n` values, and `base` holds at least `n`
+            // values, because a chunk is not longer than `CHUNK` or `buf`. The
+            // call works in place: `y` and `exp` are the same memory.
             unsafe { vvpow(slice.as_mut_ptr(), slice.as_ptr(), base.as_ptr(), &n) };
         }
     }

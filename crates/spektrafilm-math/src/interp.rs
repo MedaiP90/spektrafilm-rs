@@ -7,6 +7,8 @@ use crate::precision::{Scalar, from_f64};
 use rayon::prelude::*;
 
 /// Interpolate a single value from sorted arrays.
+///
+/// The result is NaN if `xq` is NaN, or if a table value that it uses is NaN.
 #[inline]
 pub fn interp_1d(x: &[f32], y: &[f32], xq: f32) -> f32 {
     debug_assert_eq!(x.len(), y.len());
@@ -23,9 +25,10 @@ pub fn interp_1d(x: &[f32], y: &[f32], xq: f32) -> f32 {
         return y[n - 1];
     }
 
-    let i = match x.binary_search_by(|v| v.partial_cmp(&xq).unwrap()) {
+    let i = match x.binary_search_by(|v| v.total_cmp(&xq)) {
         Ok(i) => return y[i],
-        Err(i) => i - 1,
+        // Only a NaN can give the position 0 or n.
+        Err(i) => i.clamp(1, n - 1) - 1,
     };
 
     let t = (xq - x[i]) / (x[i + 1] - x[i]);
@@ -180,6 +183,16 @@ mod tests {
         let y = vec![5.0, 15.0];
         assert_eq!(interp_1d(&x, &y, -1.0), 5.0);
         assert_eq!(interp_1d(&x, &y, 2.0), 15.0);
+    }
+
+    #[test]
+    fn interp_1d_gives_nan_for_a_nan_input() {
+        let y = [5.0, 15.0, 25.0];
+        for nan in [f32::NAN, -f32::NAN] {
+            assert!(interp_1d(&[0.0, 1.0, 2.0], &y, nan).is_nan());
+            assert!(interp_1d(&[nan, 1.0, 2.0], &y, 0.5).is_nan());
+            assert!(interp_1d(&[0.0, 1.0, nan], &y, 1.5).is_nan());
+        }
     }
 
     #[test]

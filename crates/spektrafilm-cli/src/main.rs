@@ -258,21 +258,21 @@ fn save_process_result(result: &ImageBuf, args: &ProcessArgs) -> Result<()> {
     Ok(())
 }
 
-/// Write the pixel values as raw f64, for a bit-exact parity comparison.
+/// Write the pixel values as raw little-endian f64, for a bit-exact parity comparison.
 fn write_raw_f64(image: &ImageBuf, path: &Path) -> Result<()> {
-    let values: Vec<f64> = image.data.iter().map(|&v| v as f64).collect();
-    std::fs::write(path, bytemuck_cast_f64_to_bytes(&values))
+    let bytes: Vec<u8> = image
+        .data
+        .iter()
+        .flat_map(|&v| (v as f64).to_le_bytes())
+        .collect();
+    std::fs::write(path, bytes)
         .with_context(|| format!("creating raw_out file: {}", path.display()))?;
     eprintln!(
         "raw f64 buffer: {} ({} values)",
         path.display(),
-        values.len()
+        image.data.len()
     );
     Ok(())
-}
-
-fn bytemuck_cast_f64_to_bytes(v: &[f64]) -> &[u8] {
-    unsafe { std::slice::from_raw_parts(v.as_ptr() as *const u8, std::mem::size_of_val(v)) }
 }
 
 fn cmd_list_profiles(data_dir: &Path) {

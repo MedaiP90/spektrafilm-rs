@@ -4,7 +4,7 @@ use cudarc::driver::{CudaSlice, LaunchConfig, PushKernelArg};
 use spektrafilm_math::image::ImageBuf;
 
 use super::{
-    CudaBackend, f32_to_scalars, flatten_curves_f32, is_uniform_grid, matrix_f32,
+    CudaBackend, f32_to_scalars, flatten_curves_f32, is_uniform_grid, launch_kernel, matrix_f32,
     sanitize_spectral_inputs, scalars_to_f32,
 };
 use crate::{FilmChainParams, FrontPass, SpectralDensity};
@@ -75,7 +75,7 @@ impl CudaBackend {
 
         let mut launch = self.stream.launch_builder(&self.log10_kernel);
         launch.arg(&mut buffers.buf_b).arg(&n_pixels);
-        unsafe { launch.launch(LaunchConfig::for_num_elems(n_pixels)) }?;
+        launch_kernel(&mut launch, LaunchConfig::for_num_elems(n_pixels))?;
         Ok(())
     }
 
@@ -104,7 +104,7 @@ impl CudaBackend {
                     .arg(&matrix_dev)
                     .arg(&tc_lut_dev)
                     .arg(&mut buffers.buf_b);
-                unsafe { launch.launch(LaunchConfig::for_num_elems(n_pixels)) }?;
+                launch_kernel(&mut launch, LaunchConfig::for_num_elems(n_pixels))?;
             }
             FrontPass::Mallett2019 { matrix } => {
                 let matrix = matrix_f32(matrix);
@@ -115,7 +115,7 @@ impl CudaBackend {
                     .arg(&n_pixels)
                     .arg(&matrix_dev)
                     .arg(&mut buffers.buf_b);
-                unsafe { launch.launch(LaunchConfig::for_num_elems(n_pixels)) }?;
+                launch_kernel(&mut launch, LaunchConfig::for_num_elems(n_pixels))?;
             }
         }
         Ok(())
@@ -213,7 +213,7 @@ impl CudaBackend {
             .arg(&print_illu_dev)
             .arg(&print_sens_dev)
             .arg(&mut buffers.buf_b);
-        unsafe { launch.launch(LaunchConfig::for_num_elems(n_pixels)) }?;
+        launch_kernel(&mut launch, LaunchConfig::for_num_elems(n_pixels))?;
         Ok(())
     }
 
@@ -298,7 +298,7 @@ impl CudaBackend {
             .arg(&cmf_y_dev)
             .arg(&cmf_z_dev)
             .arg(&mut buffers.buf_b);
-        unsafe { launch.launch(LaunchConfig::for_num_elems(n_pixels)) }?;
+        launch_kernel(&mut launch, LaunchConfig::for_num_elems(n_pixels))?;
         Ok(())
     }
 
@@ -328,7 +328,7 @@ impl CudaBackend {
             .arg(&log_exp_dev)
             .arg(&curves_dev)
             .arg(&mut buffers.buf_a);
-        unsafe { launch.launch(LaunchConfig::for_num_elems(n_pixels)) }?;
+        launch_kernel(&mut launch, LaunchConfig::for_num_elems(n_pixels))?;
         Ok(())
     }
 

@@ -9,7 +9,8 @@
 use std::sync::Arc;
 
 use cudarc::driver::{
-    CudaContext, CudaFunction, CudaModule, CudaSlice, CudaStream, LaunchConfig, PushKernelArg,
+    CudaContext, CudaFunction, CudaModule, CudaSlice, CudaStream, LaunchArgs, LaunchConfig,
+    PushKernelArg,
 };
 use cudarc::nvrtc::compile_ptx;
 use spektrafilm_math::image::ImageBuf;
@@ -118,6 +119,36 @@ fn launch_2d(width: u32, height: u32) -> LaunchConfig {
         block_dim: (16, 16, 1),
         shared_mem_bytes: 0,
     }
+}
+
+/// Launch a kernel of `CUDA_SRC`. All launches of this backend use this function.
+///
+/// The compiler cannot compare the arguments with the kernel. If you change a
+/// kernel or a launch, make sure that the reasons in this function stay true.
+fn launch_kernel(
+    launch: &mut LaunchArgs<'_>,
+    config: LaunchConfig,
+) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    // SAFETY:
+    // - Arguments: each launch gives the arguments of its kernel in the same
+    //   number, order, and type: `u32` for `unsigned int`, `f32` for `float`,
+    //   and `CudaSlice<f32>` for `float*`. A kernel writes only to a slice that
+    //   the launch borrows as `&mut`, so the `__restrict__` pointers are
+    //   different buffers.
+    // - Image buffers: they hold `n_pixels * 3` values, and the kernels return
+    //   for a thread index outside the image. This needs an `ImageBuf` with
+    //   `width * height * 3` values and a pixel count that fits in `u32`.
+    // - Fixed tables: the matrices hold 9 or 18 values, a blur kernel holds
+    //   `2 * radius + 1`, and `max_reduce_kernel` gets one output for each block.
+    //   The LUT and gamut kernels clamp their table indices.
+    // - Profile tables: the kernels use the wavelength count or the length of
+    //   `log_exposure` for all the tables of a launch. The caller must give
+    //   tables of the same length. This backend does not check the lengths.
+    // - Known gap: for a uniform grid, rounding in `interp_density_channel` can
+    //   select the last point. The kernel then reads one row after the table,
+    //   with the weight 0.
+    unsafe { launch.launch(config) }?;
+    Ok(())
 }
 
 const CUDA_SRC: &str = r#"
@@ -1269,8 +1300,9 @@ impl CudaBackend {
         &self,
         len: usize,
     ) -> Result<CudaSlice<f32>, Box<dyn std::error::Error + Send + Sync>> {
-        // The caller must only use this for buffers fully overwritten before
-        // read. This avoids a full-device memset for large scratch images.
+        // This avoids a full-device memset for large scratch images.
+        // SAFETY: each f32 bit pattern is valid. Each caller gives the buffer
+        // to a kernel that writes all its values before another kernel reads it.
         Ok(unsafe { self.stream.alloc::<f32>(len)? })
     }
 
@@ -1294,7 +1326,7 @@ impl CudaBackend {
                 .arg(&radius)
                 .arg(&kernel_dev)
                 .arg(&mut *mid);
-            unsafe { launch.launch(launch_2d(width, height)) }?;
+            launch_kernel(&mut launch, launch_2d(width, height))?;
         }
         {
             let mut launch = self.stream.launch_builder(&self.blur_v_kernel);
@@ -1305,7 +1337,7 @@ impl CudaBackend {
                 .arg(&radius)
                 .arg(&kernel_dev)
                 .arg(dst);
-            unsafe { launch.launch(launch_2d(width, height)) }?;
+            launch_kernel(&mut launch, launch_2d(width, height))?;
         }
         Ok(())
     }
@@ -1326,7 +1358,7 @@ impl CudaBackend {
             .arg(&scale)
             .arg(&clear)
             .arg(dst);
-        unsafe { launch.launch(LaunchConfig::for_num_elems(n_pixels)) }?;
+        launch_kernel(&mut launch, LaunchConfig::for_num_elems(n_pixels))?;
         Ok(())
     }
 
@@ -1345,7 +1377,7 @@ impl CudaBackend {
             .arg(&scale[1])
             .arg(&scale[2])
             .arg(dst);
-        unsafe { launch.launch(LaunchConfig::for_num_elems(n_pixels)) }?;
+        launch_kernel(&mut launch, LaunchConfig::for_num_elems(n_pixels))?;
         Ok(())
     }
 
@@ -1358,13 +1390,14 @@ impl CudaBackend {
         let blocks = n_values.div_ceil(256);
         let mut launch = self.stream.launch_builder(&self.max_reduce_kernel);
         launch.arg(src).arg(&n_values).arg(dst);
-        unsafe {
-            launch.launch(LaunchConfig {
+        launch_kernel(
+            &mut launch,
+            LaunchConfig {
                 grid_dim: (blocks, 1, 1),
                 block_dim: (256, 1, 1),
                 shared_mem_bytes: 0,
-            })
-        }?;
+            },
+        )?;
         Ok(())
     }
 
@@ -1402,7 +1435,7 @@ impl CudaBackend {
             .arg(&hp.boost_ev)
             .arg(&hp.boost_range)
             .arg(&hp.protect_ev);
-        unsafe { launch.launch(LaunchConfig::for_num_elems(n_values)) }?;
+        launch_kernel(&mut launch, LaunchConfig::for_num_elems(n_values))?;
         Ok(())
     }
 
@@ -1416,7 +1449,7 @@ impl CudaBackend {
             .stream
             .launch_builder(&self.log_to_linear_scaled_kernel);
         launch.arg(img).arg(&n_pixels).arg(&scale);
-        unsafe { launch.launch(LaunchConfig::for_num_elems(n_pixels)) }?;
+        launch_kernel(&mut launch, LaunchConfig::for_num_elems(n_pixels))?;
         Ok(())
     }
 
@@ -1429,7 +1462,7 @@ impl CudaBackend {
             .stream
             .launch_builder(&self.linear_to_log10_outer_kernel);
         launch.arg(img).arg(&n_pixels);
-        unsafe { launch.launch(LaunchConfig::for_num_elems(n_pixels)) }?;
+        launch_kernel(&mut launch, LaunchConfig::for_num_elems(n_pixels))?;
         Ok(())
     }
 
@@ -1458,7 +1491,7 @@ impl CudaBackend {
                 .arg(&plan.small_h)
                 .arg(&plan.d)
                 .arg(&mut small_in);
-            unsafe { launch.launch(launch_2d(plan.small_w, plan.small_h)) }?;
+            launch_kernel(&mut launch, launch_2d(plan.small_w, plan.small_h))?;
         }
 
         for (&sigma, &coeff) in plan.sigmas.iter().zip(plan.coeffs.iter()) {
@@ -1484,7 +1517,7 @@ impl CudaBackend {
                 .arg(&height)
                 .arg(&inv_factor)
                 .arg(&mut upsampled);
-            unsafe { launch.launch(launch_2d(width, height)) }?;
+            launch_kernel(&mut launch, launch_2d(width, height))?;
         }
 
         let mut mixed = self.alloc_f32(n_full as usize * 3)?;
@@ -1535,7 +1568,7 @@ impl CudaBackend {
                 .arg(&tg)
                 .arg(&tb)
                 .arg(&mut *img);
-            unsafe { launch.launch(LaunchConfig::for_num_elems(n_pixels)) }?;
+            launch_kernel(&mut launch, LaunchConfig::for_num_elems(n_pixels))?;
         }
 
         let n = hp.halation_n_bounces as usize;
@@ -1564,7 +1597,7 @@ impl CudaBackend {
                     .arg(&sg)
                     .arg(&sb)
                     .arg(&mut *img);
-                unsafe { launch.launch(LaunchConfig::for_num_elems(n_pixels)) }?;
+                launch_kernel(&mut launch, LaunchConfig::for_num_elems(n_pixels))?;
             }
             if hp.halation_renormalize {
                 let inv_r = 1.0f32 / (1.0 + hp.halation_a_tot[0]);
@@ -1577,7 +1610,7 @@ impl CudaBackend {
                     .arg(&inv_g)
                     .arg(&inv_b)
                     .arg(&mut *img);
-                unsafe { launch.launch(LaunchConfig::for_num_elems(n_pixels)) }?;
+                launch_kernel(&mut launch, LaunchConfig::for_num_elems(n_pixels))?;
             }
         }
         Ok(())
@@ -1613,7 +1646,7 @@ impl CudaBackend {
                 .arg(&gp.grain_uniformity[1])
                 .arg(&gp.grain_uniformity[2])
                 .arg(&mut *density);
-            unsafe { launch.launch(LaunchConfig::for_num_elems(n_pixels)) }?;
+            launch_kernel(&mut launch, LaunchConfig::for_num_elems(n_pixels))?;
         }
         if gp.grain_blur > 0.4 {
             let mut out = self.alloc_f32(n_pixels as usize * 3)?;
@@ -1641,7 +1674,7 @@ impl CudaBackend {
                 .arg(&gp.mu)
                 .arg(&gp.sigma)
                 .arg(&mut glare);
-            unsafe { launch.launch(LaunchConfig::for_num_elems(n_pixels)) }?;
+            launch_kernel(&mut launch, LaunchConfig::for_num_elems(n_pixels))?;
         }
         if gp.blur_px > 0.0 {
             let mut blurred = self.alloc_f32(n_pixels as usize * 3)?;
@@ -1658,7 +1691,7 @@ impl CudaBackend {
                 .arg(&og)
                 .arg(&ob)
                 .arg(img);
-            unsafe { launch.launch(LaunchConfig::for_num_elems(n_pixels)) }?;
+            launch_kernel(&mut launch, LaunchConfig::for_num_elems(n_pixels))?;
         }
         Ok(())
     }
@@ -1684,7 +1717,7 @@ impl CudaBackend {
                 .arg(&n_pixels)
                 .arg(&up.amount)
                 .arg(img);
-            unsafe { launch.launch(LaunchConfig::for_num_elems(n_pixels)) }?;
+            launch_kernel(&mut launch, LaunchConfig::for_num_elems(n_pixels))?;
         }
         Ok(())
     }
@@ -1729,7 +1762,7 @@ impl CudaBackend {
             .arg(&gp.l_max)
             .arg(&cmax_dev)
             .arg(&matrices_dev);
-        unsafe { launch.launch(LaunchConfig::for_num_elems(n_pixels)) }?;
+        launch_kernel(&mut launch, LaunchConfig::for_num_elems(n_pixels))?;
         Ok(())
     }
 
@@ -1742,7 +1775,7 @@ impl CudaBackend {
         let encode = if output_cctf_encoding { 1u32 } else { 0u32 };
         let mut launch = self.stream.launch_builder(&self.post_scan_kernel);
         launch.arg(img).arg(&n_pixels).arg(&encode);
-        unsafe { launch.launch(LaunchConfig::for_num_elems(n_pixels)) }?;
+        launch_kernel(&mut launch, LaunchConfig::for_num_elems(n_pixels))?;
         Ok(())
     }
 
@@ -1775,7 +1808,7 @@ impl CudaBackend {
                 .arg(&dp.density_max[2])
                 .arg(&matrix_dev)
                 .arg(&mut correction);
-            unsafe { launch.launch(LaunchConfig::for_num_elems(n_pixels)) }?;
+            launch_kernel(&mut launch, LaunchConfig::for_num_elems(n_pixels))?;
         }
 
         let mut gaussian = self.alloc_f32(n_pixels as usize * 3)?;
@@ -1823,7 +1856,7 @@ impl CudaBackend {
             .arg(&log_exp_dev)
             .arg(&curves_dev)
             .arg(density);
-        unsafe { launch.launch(LaunchConfig::for_num_elems(n_pixels)) }?;
+        launch_kernel(&mut launch, LaunchConfig::for_num_elems(n_pixels))?;
         Ok(())
     }
 
@@ -1878,7 +1911,7 @@ impl CudaBackend {
             .arg(&cmf_y_dev)
             .arg(&cmf_z_dev)
             .arg(&mut out_dev);
-        unsafe { launch.launch(LaunchConfig::for_num_elems(n_pixels)) }?;
+        launch_kernel(&mut launch, LaunchConfig::for_num_elems(n_pixels))?;
 
         Ok(self.stream.clone_dtoh(&out_dev)?)
     }
@@ -1929,7 +1962,7 @@ impl CudaBackend {
             .arg(&illu_dev)
             .arg(&sens_dev)
             .arg(&mut out_dev);
-        unsafe { launch.launch(LaunchConfig::for_num_elems(n_pixels)) }?;
+        launch_kernel(&mut launch, LaunchConfig::for_num_elems(n_pixels))?;
 
         Ok(self.stream.clone_dtoh(&out_dev)?)
     }
