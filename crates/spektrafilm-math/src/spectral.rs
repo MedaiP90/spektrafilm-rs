@@ -605,89 +605,7 @@ pub const ILLUMINANT_D65_F64: [f64; N_WAVELENGTHS] = [
 ];
 
 /// Tungsten light source: the values of `standard_illuminant('T')` in Python.
-pub const ILLUMINANT_T: [f32; N_WAVELENGTHS] = [
-    0.04429086048707871,
-    0.051585750595832355,
-    0.06069536577621067,
-    0.08052635711823716,
-    0.10060221565179168,
-    0.11943272418540037,
-    0.13728858562967097,
-    0.15467112077302433,
-    0.16866507309404713,
-    0.1829082842522153,
-    0.19976734369038093,
-    0.2173077944063887,
-    0.2326798663933696,
-    0.2510444390730186,
-    0.2697795471874511,
-    0.2905205523565897,
-    0.31179466156241625,
-    0.3337220581980729,
-    0.35451979503226494,
-    0.37858377973780444,
-    0.39958340688637045,
-    0.422120260822385,
-    0.44670745384066046,
-    0.47049908200856416,
-    0.49632114404384897,
-    0.522977799611895,
-    0.5479190721125559,
-    0.5755373919150063,
-    0.6023864883284424,
-    0.6305289345911937,
-    0.6582191651370278,
-    0.686881056389086,
-    0.7173724325758171,
-    0.747604209548834,
-    0.7778256884073104,
-    0.809161816636445,
-    0.8419707046347984,
-    0.8743153620820648,
-    0.9059410302689376,
-    0.937950444880361,
-    0.9697294044529698,
-    1.0022160761344994,
-    1.0343503119459732,
-    1.0666486964784918,
-    1.0992623234923373,
-    1.1310901666113176,
-    1.1632143989406825,
-    1.1951538308384908,
-    1.2256472448160873,
-    1.2570867339479983,
-    1.2868689599150938,
-    1.3175466878101896,
-    1.3486075872861383,
-    1.3785499410728028,
-    1.4081914316826425,
-    1.4385009133027542,
-    1.4684603699913443,
-    1.4978645194556324,
-    1.5304444840631708,
-    1.5643993702428256,
-    1.5988494848691726,
-    1.6278929583694202,
-    1.6581353118655981,
-    1.6838037962950616,
-    1.7081754309383532,
-    1.732923209247628,
-    1.7641983427548216,
-    1.7869933057174028,
-    1.8125966948064482,
-    1.8416205709436502,
-    1.8635213785546003,
-    1.8791814272048726,
-    1.9067867621494494,
-    1.9368180338409047,
-    1.9561762040234099,
-    1.973705424857322,
-    2.0029397142179697,
-    1.9368180338409047,
-    1.9561762040234099,
-    1.973705424857322,
-    2.0029397142179697,
-];
+pub const ILLUMINANT_T: [f32; N_WAVELENGTHS] = narrow(&ILLUMINANT_T_F64);
 
 /// `ILLUMINANT_T` at full f64 precision.
 pub const ILLUMINANT_T_F64: [f64; N_WAVELENGTHS] = [
@@ -775,89 +693,7 @@ pub const ILLUMINANT_T_F64: [f64; N_WAVELENGTHS] = [
 ];
 
 /// Cinema projector light source: the values of `standard_illuminant('K75P')` in Python.
-pub const ILLUMINANT_K75P: [f32; N_WAVELENGTHS] = [
-    0.2003553567372573,
-    0.3026585381824508,
-    0.41255329657700374,
-    0.5589481864082568,
-    0.6999985273583207,
-    0.8502194502648629,
-    0.996796445387135,
-    1.1030169402986139,
-    1.1483838412127785,
-    1.1664516194437204,
-    1.217982861892341,
-    1.3062873481650925,
-    1.4153622228081846,
-    1.4761248097090862,
-    1.5818290511517283,
-    1.6374597123576529,
-    1.7417974808811936,
-    1.9191353300817453,
-    1.9968724257801131,
-    1.8180163340682451,
-    1.7032933713595342,
-    1.7146197920913813,
-    1.6657609151815502,
-    1.6792130211863516,
-    1.5991377081270122,
-    1.568923443216373,
-    1.550551943604612,
-    1.5371605089974187,
-    1.531421322737193,
-    1.520914694658612,
-    1.5209147857568066,
-    1.510681361163851,
-    1.5102865415884255,
-    1.5016929755965862,
-    1.4861759468146336,
-    1.4739991244361321,
-    1.4651626906574713,
-    1.4620045895450389,
-    1.478948762643701,
-    1.4839592544452673,
-    1.4791309590329145,
-    1.4717217606691577,
-    1.4357682184000984,
-    1.3853605810837575,
-    1.3387790679409006,
-    1.322563589300898,
-    1.322927982079325,
-    1.3416637833713183,
-    1.3486783443560384,
-    1.326784441951613,
-    1.2759819850598466,
-    1.2031641918702434,
-    1.1247589820126298,
-    1.0824591751144852,
-    1.0677315121888,
-    1.0412827000540363,
-    1.049633398259054,
-    1.0495423000644473,
-    0.9857431370427188,
-    0.8214324207691277,
-    0.6165525810985313,
-    0.4288598734116133,
-    0.26509574630566285,
-    0.15523132360991393,
-    0.08982281988226239,
-    0.062493361500235295,
-    0.04571307405367065,
-    0.03847076758243348,
-    0.02714726199281358,
-    0.025762569434790876,
-    0.0235033342085433,
-    0.021385301183936205,
-    0.020952584759554107,
-    0.02241015587326222,
-    0.021790688149936274,
-    0.018028332712677207,
-    0.01590574477833977,
-    0.02681019867276858,
-    0.0273294583820271,
-    0.03086406833276927,
-    0.02568969087910547,
-];
+pub const ILLUMINANT_K75P: [f32; N_WAVELENGTHS] = narrow(&ILLUMINANT_K75P_F64);
 
 /// `ILLUMINANT_K75P` at full f64 precision.
 pub const ILLUMINANT_K75P_F64: [f64; N_WAVELENGTHS] = [
@@ -943,6 +779,18 @@ pub const ILLUMINANT_K75P_F64: [f64; N_WAVELENGTHS] = [
     0.03086406833276927,
     0.02568969087910547,
 ];
+
+/// The f32 copy of a spectrum. The other f32 tables of this file are not made with
+/// it, because some of their values are not the rounded f64 values.
+const fn narrow(spectrum: &[f64; N_WAVELENGTHS]) -> [f32; N_WAVELENGTHS] {
+    let mut narrowed = [0.0; N_WAVELENGTHS];
+    let mut i = 0;
+    while i < N_WAVELENGTHS {
+        narrowed[i] = spectrum[i] as f32;
+        i += 1;
+    }
+    narrowed
+}
 
 /// The spectrum of a standard light source, in the two precisions that the pipeline uses.
 #[derive(Clone, Copy, Debug)]
@@ -1069,13 +917,7 @@ pub fn illuminant_xyz_f64(illuminant: &[f32]) -> [f64; 3] {
     }
 
     // Fallback: live computation in f64 — sum(illu * CMF), then xy → XYZ.
-    let n = illuminant.len().min(N_WAVELENGTHS);
-    let mut xyz_unnorm = [0.0f64; 3];
-    for i in 0..n {
-        xyz_unnorm[0] += illuminant[i] as f64 * CMF_X[i] as f64;
-        xyz_unnorm[1] += illuminant[i] as f64 * CMF_Y[i] as f64;
-        xyz_unnorm[2] += illuminant[i] as f64 * CMF_Z[i] as f64;
-    }
+    let xyz_unnorm = integrate_xyz(illuminant, [&CMF_X, &CMF_Y, &CMF_Z]);
     let sum = xyz_unnorm[0] + xyz_unnorm[1] + xyz_unnorm[2];
     if sum <= 0.0 {
         return [1.0, 1.0, 1.0];
@@ -1088,6 +930,19 @@ pub fn illuminant_xyz_f64(illuminant: &[f32]) -> [f64; 3] {
     [x / y, 1.0, (1.0 - x - y) / y]
 }
 
+/// Sum of `light * color matching function` over the wavelengths, for X, Y, and Z.
+/// The precision of `cmfs` changes the last digits of the result.
+pub fn integrate_xyz<L, C>(light: &[L], cmfs: [&[C; N_WAVELENGTHS]; 3]) -> [f64; 3]
+where
+    L: Copy + Into<f64>,
+    C: Copy + Into<f64>,
+{
+    cmfs.map(|cmf| {
+        let products = light.iter().zip(cmf).map(|(&l, &c)| l.into() * c.into());
+        products.fold(0.0, |sum, product| sum + product)
+    })
+}
+
 /// f64 variant of XYZ → CIE xy.
 #[inline]
 pub fn xyz_to_xy_f64(xyz: [f64; 3]) -> (f64, f64) {
@@ -1096,6 +951,17 @@ pub fn xyz_to_xy_f64(xyz: [f64; 3]) -> (f64, f64) {
         return (0.3127, 0.3290);
     }
     (xyz[0] / sum, xyz[1] / sum)
+}
+
+/// Chromatic adaptation from the white of `color_space` to the reference light source.
+fn input_adaptation(color_space: ColorSpace, ref_illuminant: &[f32], cat16: bool) -> [[f64; 3]; 3] {
+    let src_white = color_space.white_xyz();
+    let dst_white = illuminant_xyz_f64(ref_illuminant);
+    if cat16 {
+        colorspace::chromatic_adaptation_matrix_cat16_f64(src_white, dst_white)
+    } else {
+        colorspace::chromatic_adaptation_matrix_f64(src_white, dst_white)
+    }
 }
 
 /// Build the combined `RGB → adapted-XYZ` matrix of the GPU front pass.
@@ -1110,16 +976,8 @@ pub fn build_rgb_to_adapted_xyz(
     ref_illuminant: &[f32],
     cat16: bool,
 ) -> [[f64; 3]; 3] {
-    let rgb_to_xyz = color_space.rgb_to_xyz();
-    let src_white = color_space.white_xyz();
-    let dst_white = illuminant_xyz_f64(ref_illuminant);
-    let adapt = if cat16 {
-        colorspace::chromatic_adaptation_matrix_cat16_f64(src_white, dst_white)
-    } else {
-        colorspace::chromatic_adaptation_matrix_f64(src_white, dst_white)
-    };
-
-    matrix_product(&adapt, &rgb_to_xyz)
+    let adapt = input_adaptation(color_space, ref_illuminant, cat16);
+    matrix_product(&adapt, &color_space.rgb_to_xyz())
 }
 
 /// Apply a 2D TC LUT to an image using bicubic interpolation.
@@ -1134,13 +992,7 @@ pub fn hanatos2025_rgb_to_raw(
     cat16: bool,
 ) -> ImageBuf {
     let rgb_to_xyz = color_space.rgb_to_xyz();
-    let src_white = color_space.white_xyz();
-    let dst_white = illuminant_xyz_f64(ref_illuminant);
-    let adapt = if cat16 {
-        colorspace::chromatic_adaptation_matrix_cat16_f64(src_white, dst_white)
-    } else {
-        colorspace::chromatic_adaptation_matrix_f64(src_white, dst_white)
-    };
+    let adapt = input_adaptation(color_space, ref_illuminant, cat16);
     hanatos2025_rgb_to_raw_prepared(image, tc_lut, &rgb_to_xyz, &adapt)
 }
 
@@ -1155,39 +1007,24 @@ pub fn hanatos2025_rgb_to_raw_prepared(
     rgb_to_xyz: &[[f64; 3]; 3],
     adapt: &[[f64; 3]; 3],
 ) -> ImageBuf {
-    use rayon::prelude::*;
     let size = tc_lut.size;
     assert_eq!(tc_lut.channels, 3);
 
-    let mut output = ImageBuf::new(image.width, image.height);
+    image.mapped_pixels(|rgb| {
+        let xyz = matrix_vector_product(adapt, matrix_vector_product(rgb_to_xyz, rgb));
+        let brightness = xyz[0] + xyz[1] + xyz[2];
+        if brightness <= 1e-10 {
+            return [0.0; 3];
+        }
+        let tc = xy_to_tc(xyz[0] / brightness, xyz[1] / brightness);
 
-    output
-        .data
-        .par_chunks_exact_mut(3)
-        .zip(image.data.par_chunks_exact(3))
-        .for_each(|(out, px)| {
-            let rgb = [px[0] as f64, px[1] as f64, px[2] as f64];
-            let xyz = matrix_vector_product(adapt, matrix_vector_product(rgb_to_xyz, rgb));
-            let brightness = xyz[0] + xyz[1] + xyz[2];
-            if brightness <= 1e-10 {
-                out[0] = crate::precision::from_f64(0.0);
-                out[1] = crate::precision::from_f64(0.0);
-                out[2] = crate::precision::from_f64(0.0);
-                return;
-            }
-            let tc = xy_to_tc(xyz[0] / brightness, xyz[1] / brightness);
+        let lut_x = tc.0 * (size - 1) as f64;
+        let lut_y = tc.1 * (size - 1) as f64;
 
-            let lut_x = tc.0 * (size - 1) as f64;
-            let lut_y = tc.1 * (size - 1) as f64;
+        let interp = lut::bicubic_2d_f64(&tc_lut.data, size, size, lut_x, lut_y);
 
-            let interp = lut::bicubic_2d_f64(&tc_lut.data, size, size, lut_x, lut_y);
-
-            out[0] = crate::precision::from_f64(interp[0] * brightness);
-            out[1] = crate::precision::from_f64(interp[1] * brightness);
-            out[2] = crate::precision::from_f64(interp[2] * brightness);
-        });
-
-    output
+        [0, 1, 2].map(|c| interp[c] * brightness)
+    })
 }
 
 #[cfg(test)]

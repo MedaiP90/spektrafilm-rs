@@ -54,7 +54,7 @@ impl WgpuBackend {
         };
         ComputePass {
             label: "gamut_compress",
-            shader: include_str!("../../../spektrafilm-shaders/wgsl/gamut_compress.wgsl"),
+            shader: wgsl!("workgroup_size", "gamut_compress"),
             params: &self.uniform_buffer("gamut_params", &params),
             inputs: &[&self.storage_buffer("gamut_cmax", &cmax)],
             outputs: &[&images.buf_b],

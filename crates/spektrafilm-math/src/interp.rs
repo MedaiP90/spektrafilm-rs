@@ -65,40 +65,8 @@ pub fn interp_clamped(x: &[f64], y: &[f64], xq: f64) -> f64 {
 /// `x_axis`: sorted 1D array of length K.
 /// `y_vals`: [K][3] array of y-values per channel.
 pub fn fast_interp_image_f64(img: &ImageBuf, x_axis: &[f64], y_vals: &[[f64; 3]]) -> ImageBuf {
-    let k = x_axis.len();
-    assert_eq!(y_vals.len(), k);
-
-    // Promote to Scalar once (no-op in f64 mode, narrowing in f32 mode).
-    let xa: Vec<Scalar> = x_axis.iter().map(|&v| from_f64(v)).collect();
-    let ya: Vec<[Scalar; 3]> = y_vals
-        .iter()
-        .map(|r| [from_f64(r[0]), from_f64(r[1]), from_f64(r[2])])
-        .collect();
-    let inv_dx: Vec<Scalar> = (0..k - 1)
-        .map(|i| {
-            let dx = xa[i + 1] - xa[i];
-            if dx != 0.0 { 1.0 / dx } else { 0.0 }
-        })
-        .collect();
-
-    let mut out = img.clone();
-    out.par_pixels_mut().for_each(|px| {
-        for c in 0..3 {
-            let x = px[c];
-            if x <= xa[0] {
-                px[c] = ya[0][c];
-            } else if x >= xa[k - 1] {
-                px[c] = ya[k - 1][c];
-            } else {
-                // Match numpy's searchsorted(side='right') - 1: include equal values on the left side.
-                let idx = xa.partition_point(|&v| v <= x);
-                let low = if idx > 0 { idx - 1 } else { 0 };
-                let t = (x - xa[low]) * inv_dx[low];
-                px[c] = ya[low][c] + t * (ya[low + 1][c] - ya[low][c]);
-            }
-        }
-    });
-    out
+    let x_axes: Vec<[f64; 3]> = x_axis.iter().map(|&x| [x; 3]).collect();
+    fast_interp_image_perchannel_f64(img, &x_axes, y_vals)
 }
 
 /// Same as `fast_interp_image_f64`, with one x-axis for each channel
@@ -147,6 +115,7 @@ pub fn fast_interp_image_perchannel_f64(
                 px[c] = ya[k - 1][c];
             } else {
                 let xa = &per_chan_axes[c];
+                // Match numpy's searchsorted(side='right') - 1: include equal values on the left side.
                 let idx = xa.partition_point(|&v| v <= x);
                 let low = if idx > 0 { idx - 1 } else { 0 };
                 let t = (x - xax[low][c]) * inv_dx[low][c];

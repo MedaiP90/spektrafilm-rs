@@ -31,6 +31,7 @@ use spektrafilm_math::image::ImageBuf;
 use spektrafilm_math::interp::{fast_interp_image_f64, interp_clamped};
 use spektrafilm_math::precision::from_f64;
 use spektrafilm_math::spectral::{self, CMF_Y_F64};
+use spektrafilm_model::density_curves::max_density;
 
 use crate::params::RuntimeParams;
 use crate::profile::Profile;
@@ -131,24 +132,12 @@ impl ColorReference {
             viewing_illuminant,
             ..
         } = *inputs;
-        // Scan spectral inputs come from the film (scan_film scans the film).
-        let channel_density = film.channel_density_f64();
-        let base_density = film.data.base_density.clone();
-        let normalization = scan_normalization(viewing_illuminant, &channel_density);
-
-        let scan_y = |cmy: [f64; 3]| -> f64 {
-            scan_reference_y(
-                cmy,
-                &channel_density,
-                &base_density,
-                viewing_illuminant,
-                normalization,
-            )
-        };
+        // The scanner reads the film itself.
+        let scan_y = scan_luminance(film, viewing_illuminant);
 
         // References: white = zero dye density, black = max dye density.
         let curves = film.density_curves_f64();
-        let cmy_black = nanmax_per_channel(&curves);
+        let cmy_black = max_density(&curves);
         let y_white = scan_y([0.0, 0.0, 0.0]);
         let y_black = scan_y(cmy_black);
 
@@ -157,25 +146,8 @@ impl ColorReference {
         // Filming exposure correction: find the log-exposure that yields the
         // corrected vs uncorrected midgray density, shift by the ratio.
         // Mirrors `black_white_filming_exposure_correction`.
-        let density_midgray = -(spectral::MID_GRAY.log10());
-        let density_midgray_corrected = -(midgray_corrected.log10());
-        let density_curve_av = nanmean_per_step(&curves);
-        let density_min_av = nanmean(&base_density);
-        let log_exposure = film.log_exposure_f64();
-        // Positive film: density falls with exposure, so Python negates both
-        // axes to feed np.interp an ascending x.
-        let neg_curve: Vec<f64> = density_curve_av.iter().map(|d| -d).collect();
-        let le_corrected = -interp_clamped(
-            &neg_curve,
-            &log_exposure,
-            -(density_midgray_corrected - density_min_av),
-        );
-        let le_midgray = -interp_clamped(
-            &neg_curve,
-            &log_exposure,
-            -(density_midgray - density_min_av),
-        );
-        let exposure_correction = 10f64.powf(le_corrected - le_midgray);
+        // Positive film: density falls with exposure.
+        let exposure_correction = midgray_exposure_shift(film, midgray_corrected, -1.0);
 
         Self {
             xyz_remap: Some((m, q)),
@@ -203,7 +175,7 @@ impl ColorReference {
         let gmin = params.film_render.grain.density_min;
         let cmy_film_black = [-gmin[0], -gmin[1], -gmin[2]];
         let film_curves = film.density_curves_f64();
-        let cmy_film_white = nanmax_per_channel(&film_curves);
+        let cmy_film_white = max_density(&film_curves);
 
         // Enlarger spectral exposure of those references
         // (`_film_cmy_to_print_log_raw`, sans the unported preflash term).
@@ -246,18 +218,7 @@ impl ColorReference {
         let cmy_white = develop_single(log_raw_white, &log_exposure, &print_curves, 1.0);
 
         // Scan those densities through the print profile → reference luminances.
-        let print_channel_density = print.channel_density_f64();
-        let print_base_density = print.data.base_density.clone();
-        let normalization = scan_normalization(viewing_illuminant, &print_channel_density);
-        let scan_y = |cmy: [f64; 3]| -> f64 {
-            scan_reference_y(
-                cmy,
-                &print_channel_density,
-                &print_base_density,
-                viewing_illuminant,
-                normalization,
-            )
-        };
+        let scan_y = scan_luminance(print, viewing_illuminant);
         let y_black = scan_y(cmy_black);
         let y_white = scan_y(cmy_white);
 
@@ -265,23 +226,9 @@ impl ColorReference {
 
         // Printing exposure correction: interp the corrected vs uncorrected
         // midgray density against the *print* curve, which rises with
-        // exposure (paper is negative-working) — so np.interp sees an
-        // ascending x directly, and the factor is applied (not inverted).
-        let density_midgray = -(spectral::MID_GRAY.log10());
-        let density_midgray_corrected = -(midgray_corrected.log10());
-        let density_curve_av = nanmean_per_step(&print_curves);
-        let density_min_av = nanmean(&print_base_density);
-        let le_corrected = interp_clamped(
-            &density_curve_av,
-            &log_exposure,
-            density_midgray_corrected - density_min_av,
-        );
-        let le_midgray = interp_clamped(
-            &density_curve_av,
-            &log_exposure,
-            density_midgray - density_min_av,
-        );
-        let exposure_correction = 10f64.powf(le_corrected - le_midgray);
+        // exposure (paper is negative-working). The factor is applied, not
+        // inverted.
+        let exposure_correction = midgray_exposure_shift(print, midgray_corrected, 1.0);
 
         Self {
             xyz_remap: Some((m, q)),
@@ -293,12 +240,51 @@ impl ColorReference {
 
 /// XYZ-luminance normalization (`sum illuminant·CMF_Y`) over the shared
 /// wavelength range — the denominator `scan_log_xyz_cpu` divides by.
-fn scan_normalization(illuminant: &[f64], channel_density: &[[f64; 3]]) -> f64 {
-    let n_wl = illuminant
+pub(crate) fn scan_normalization(illuminant: &[f64], channel_density: &[[f64; 3]]) -> f64 {
+    let n_wl = shared_wavelengths(illuminant, channel_density);
+    (0..n_wl).map(|i| illuminant[i] * CMF_Y_F64[i]).sum()
+}
+
+/// Number of wavelengths that the light source, the density, and the color matching
+/// functions all have.
+pub(crate) fn shared_wavelengths(illuminant: &[f64], channel_density: &[[f64; 3]]) -> usize {
+    illuminant
         .len()
         .min(channel_density.len())
-        .min(spectral::N_WAVELENGTHS);
-    (0..n_wl).map(|i| illuminant[i] * CMF_Y_F64[i]).sum()
+        .min(spectral::N_WAVELENGTHS)
+}
+
+/// The function that gives the luminance of a CMY density on `medium` in the scanner.
+fn scan_luminance(medium: &Profile, illuminant: &[f64]) -> impl Fn([f64; 3]) -> f64 {
+    let channel_density = medium.channel_density_f64();
+    let normalization = scan_normalization(illuminant, &channel_density);
+    move |cmy| {
+        scan_reference_y(
+            cmy,
+            &channel_density,
+            &medium.data.base_density,
+            illuminant,
+            normalization,
+        )
+    }
+}
+
+/// Exposure ratio between the corrected midgray and the usual midgray on `medium`.
+///
+/// `slope_sign` is -1 if the density falls with the exposure. Python then negates both
+/// axes, because `np.interp` needs an ascending x.
+fn midgray_exposure_shift(medium: &Profile, midgray_corrected: f64, slope_sign: f64) -> f64 {
+    let curve: Vec<f64> = nanmean_per_step(&medium.density_curves_f64())
+        .into_iter()
+        .map(|density| slope_sign * density)
+        .collect();
+    let log_exposure = medium.log_exposure_f64();
+    let density_min = nanmean(&medium.data.base_density).unwrap_or(0.0);
+    let log_exposure_of = |level: f64| {
+        let density = -(level.log10()) - density_min;
+        slope_sign * interp_clamped(&curve, &log_exposure, slope_sign * density)
+    };
+    10f64.powf(log_exposure_of(midgray_corrected) - log_exposure_of(spectral::MID_GRAY))
 }
 
 /// Scan a single CMY density to its reference luminance `Y` (the `[1]`
@@ -374,37 +360,16 @@ fn develop_single(
     [p[0] as f64, p[1] as f64, p[2] as f64]
 }
 
-/// numpy.nanmax over rows, per channel (`nanmax(curves, axis=0)`).
-pub(crate) fn nanmax_per_channel(curves: &[[f64; 3]]) -> [f64; 3] {
-    let mut m = [f64::NEG_INFINITY; 3];
-    for row in curves {
-        for c in 0..3 {
-            if !row[c].is_nan() && row[c] > m[c] {
-                m[c] = row[c];
-            }
-        }
-    }
-    m
-}
-
 /// numpy.nanmean over channels, per exposure step (`nanmean(curves, axis=1)`).
 fn nanmean_per_step(curves: &[[f64; 3]]) -> Vec<f64> {
     curves
         .iter()
-        .map(|row| {
-            let (mut s, mut n) = (0.0, 0.0);
-            for &v in row {
-                if !v.is_nan() {
-                    s += v;
-                    n += 1.0;
-                }
-            }
-            if n > 0.0 { s / n } else { f64::NAN }
-        })
+        .map(|row| nanmean(row).unwrap_or(f64::NAN))
         .collect()
 }
 
-fn nanmean(xs: &[f64]) -> f64 {
+/// numpy.nanmean, or `None` if there is no number.
+fn nanmean(xs: &[f64]) -> Option<f64> {
     let (mut s, mut n) = (0.0, 0.0);
     for &v in xs {
         if !v.is_nan() {
@@ -412,7 +377,7 @@ fn nanmean(xs: &[f64]) -> f64 {
             n += 1.0;
         }
     }
-    if n > 0.0 { s / n } else { 0.0 }
+    (n > 0.0).then(|| s / n)
 }
 
 /// Decode a scalar sRGB level the way Python's `_remove_sRGB_cctf` does.

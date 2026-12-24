@@ -51,7 +51,7 @@ impl WgpuBackend {
         };
         ComputePass {
             label: "diffusion_downsample",
-            shader: include_str!("../../../spektrafilm-shaders/wgsl/downsample_area.wgsl"),
+            shader: wgsl!("downsample_area"),
             params: &self.uniform_buffer("diffusion_downsample_params", &params),
             inputs: &[&images.buf_b],
             outputs: &[small_image],
@@ -68,13 +68,6 @@ impl WgpuBackend {
         small_image: &wgpu::Buffer,
         small_scatter: &wgpu::Buffer,
     ) {
-        #[repr(C)]
-        #[derive(Copy, Clone, bytemuck::Pod, bytemuck::Zeroable)]
-        struct AccumulateParams {
-            n_pixels: u32,
-            _pad: [u32; 3],
-            scale: [f32; 4],
-        }
         let n_pixels = small_pixels(plan);
         let scratch = self.scratch_buffer("diffusion_blur_scratch", small_image.size());
         let blurred = self.scratch_buffer("diffusion_blurred", small_image.size());
@@ -89,22 +82,7 @@ impl WgpuBackend {
                 output: &blurred,
             }
             .encode(self, encoder);
-            let params = AccumulateParams {
-                n_pixels,
-                _pad: [0; 3],
-                scale: vec4(weight),
-            };
-            ComputePass {
-                label: "diffusion_accumulate",
-                shader: include_str!(
-                    "../../../spektrafilm-shaders/wgsl/add_scaled_per_channel.wgsl"
-                ),
-                params: &self.uniform_buffer("diffusion_accumulate_params", &params),
-                inputs: &[&blurred],
-                outputs: &[small_scatter],
-                workgroups: self.item_workgroups(n_pixels),
-            }
-            .encode(self, encoder);
+            self.encode_add_scaled(encoder, n_pixels, &blurred, small_scatter, weight);
         }
     }
 
@@ -132,7 +110,7 @@ impl WgpuBackend {
         };
         ComputePass {
             label: "diffusion_upsample",
-            shader: include_str!("../../../spektrafilm-shaders/wgsl/upsample_bilinear.wgsl"),
+            shader: wgsl!("upsample_bilinear"),
             params: &self.uniform_buffer("diffusion_upsample_params", &params),
             inputs: &[small_scatter],
             outputs: &[scatter],
@@ -149,36 +127,47 @@ impl WgpuBackend {
         images: &ChainImages,
         scatter: &wgpu::Buffer,
     ) {
+        let mixed = self.scratch_buffer("diffusion_mixed", images.size_bytes());
+        encoder.clear_buffer(&mixed, 0, None);
+        for (source, scale) in [
+            (&images.buf_b, 1.0 - scatter_fraction),
+            (scatter, scatter_fraction),
+        ] {
+            self.encode_add_scaled(encoder, images.n_pixels(), source, &mixed, [scale; 3]);
+        }
+        encoder.copy_buffer_to_buffer(&mixed, 0, &images.buf_b, 0, images.size_bytes());
+    }
+
+    /// `sum += scale * source`, with a scale for each channel.
+    fn encode_add_scaled(
+        &self,
+        encoder: &mut wgpu::CommandEncoder,
+        n_pixels: u32,
+        source: &wgpu::Buffer,
+        sum: &wgpu::Buffer,
+        scale: [f32; 3],
+    ) {
         #[repr(C)]
         #[derive(Copy, Clone, bytemuck::Pod, bytemuck::Zeroable)]
         struct AddParams {
             n_pixels: u32,
-            scale: f32,
-            clear_first: u32,
-            _pad: u32,
+            _pad: [u32; 3],
+            scale: [f32; 4],
         }
-        let mixed = self.scratch_buffer("diffusion_mixed", images.size_bytes());
-        for (source, scale, clear_first) in [
-            (&images.buf_b, 1.0 - scatter_fraction, 1),
-            (scatter, scatter_fraction, 0),
-        ] {
-            let params = AddParams {
-                n_pixels: images.n_pixels(),
-                scale,
-                clear_first,
-                _pad: 0,
-            };
-            ComputePass {
-                label: "diffusion_mix",
-                shader: include_str!("../../../spektrafilm-shaders/wgsl/add_scaled.wgsl"),
-                params: &self.uniform_buffer("diffusion_mix_params", &params),
-                inputs: &[source],
-                outputs: &[&mixed],
-                workgroups: self.item_workgroups(images.n_pixels()),
-            }
-            .encode(self, encoder);
+        let params = AddParams {
+            n_pixels,
+            _pad: [0; 3],
+            scale: vec4(scale),
+        };
+        ComputePass {
+            label: "diffusion_add_scaled",
+            shader: wgsl!("workgroup_size", "add_scaled"),
+            params: &self.uniform_buffer("diffusion_add_params", &params),
+            inputs: &[source],
+            outputs: &[sum],
+            workgroups: self.item_workgroups(n_pixels),
         }
-        encoder.copy_buffer_to_buffer(&mixed, 0, &images.buf_b, 0, images.size_bytes());
+        .encode(self, encoder);
     }
 }
 

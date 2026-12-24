@@ -6,6 +6,16 @@ use std::sync::{Mutex, MutexGuard, PoisonError};
 
 use spektrafilm_math::image::ImageBuf;
 
+/// The source of a shader: the WGSL files with these names, one after the other. WGSL
+/// has no include, so a shader gets the code that it shares with others in this way.
+macro_rules! wgsl {
+    ($($name:literal),+) => {
+        concat!($(include_str!(concat!(
+            env!("CARGO_MANIFEST_DIR"), "/../spektrafilm-shaders/wgsl/", $name, ".wgsl"
+        ))),+)
+    };
+}
+
 mod chain_images;
 mod compute_pass;
 mod couplers;
@@ -198,7 +208,7 @@ impl WgpuBackend {
     }
 
     /// Compile the shader on the first use. The key is the source pointer, which
-    /// is stable because all sources come from `include_str!`.
+    /// is stable because all sources come from `wgsl!`.
     fn cached_pipeline(
         &self,
         shader_source: &'static str,

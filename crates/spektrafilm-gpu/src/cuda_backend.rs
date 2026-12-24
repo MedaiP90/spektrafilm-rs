@@ -18,11 +18,12 @@ use spektrafilm_math::matrix::matrix_product;
 use spektrafilm_math::spectral::N_WAVELENGTHS;
 
 use crate::gpu_data::{
-    DensityCurves, MIN_GRAIN_BLUR_PX, Scan, blur_kernel, f32_to_scalars, flatten_without_nan,
-    inverse_gamma, is_uniform, narrow_to_f32, sanitize_spectral_density, scalars_to_f32,
+    DensityCurves, Scan, blur_weights, f32_to_scalars, flatten_without_nan, inverse_gamma,
+    is_uniform, narrow_to_f32, sanitize_spectral_density, scalars_to_f32,
 };
 use crate::{
-    ComputeBackend, FilmChainParams, PrintExposure, SpectralDensity, SpectralScan, cpu_backend,
+    ComputeBackend, FilmChainParams, MIN_GRAIN_BLUR_PX, PrintExposure, SpectralDensity,
+    SpectralScan, cpu_backend,
 };
 
 mod film_chain;
@@ -107,6 +108,31 @@ fn launch_kernel(launch: &mut LaunchArgs<'_>, config: LaunchConfig) -> CudaResul
 const CUDA_SRC: &str = r#"
 __device__ __forceinline__ float exp10_fast(float x) {
     return exp2f(x * 3.32192809488736234787f);
+}
+
+__device__ float dot3_g(float3 a, float3 b) { return a.x*b.x + a.y*b.y + a.z*b.z; }
+__device__ float3 mv3_g(float3 r0, float3 r1, float3 r2, float3 v) {
+    return make_float3(dot3_g(r0, v), dot3_g(r1, v), dot3_g(r2, v));
+}
+// `m` is a row-major 3x3 matrix.
+__device__ float3 mat3_mul(const float* m, float3 v) {
+    return mv3_g(make_float3(m[0], m[1], m[2]), make_float3(m[3], m[4], m[5]), make_float3(m[6], m[7], m[8]), v);
+}
+
+// Light at one wavelength after a film or a print with the density `cmy`.
+__device__ float transmitted_light(
+    const float* cmy,
+    unsigned int wl,
+    const float* channel_density,
+    const float* base_density,
+    const float* illuminant
+) {
+    unsigned int base = wl * 3u;
+    float d = cmy[0] * channel_density[base]
+            + cmy[1] * channel_density[base + 1u]
+            + cmy[2] * channel_density[base + 2u]
+            + base_density[wl];
+    return exp10_fast(-d) * illuminant[wl];
 }
 
 __device__ __forceinline__ float srgb_encode_fast(float x) {
@@ -208,21 +234,17 @@ extern "C" __global__ void hanatos_front_kernel(
     unsigned int gid = blockIdx.x * blockDim.x + threadIdx.x;
     if (gid >= n_pixels) return;
     unsigned int base = gid * 3u;
-    float r = rgb_in[base];
-    float g = rgb_in[base + 1u];
-    float b = rgb_in[base + 2u];
-    float x = matrix[0] * r + matrix[1] * g + matrix[2] * b;
-    float y = matrix[3] * r + matrix[4] * g + matrix[5] * b;
-    float z = matrix[6] * r + matrix[7] * g + matrix[8] * b;
-    float brightness = x + y + z;
+    float3 rgb = make_float3(rgb_in[base], rgb_in[base + 1u], rgb_in[base + 2u]);
+    float3 xyz = mat3_mul(matrix, rgb);
+    float brightness = xyz.x + xyz.y + xyz.z;
     if (brightness <= 1e-10f) {
         raw_out[base] = 0.0f;
         raw_out[base + 1u] = 0.0f;
         raw_out[base + 2u] = 0.0f;
         return;
     }
-    float xc = x / brightness;
-    float yc = y / brightness;
+    float xc = xyz.x / brightness;
+    float yc = xyz.y / brightness;
     float omx = fmaxf(1.0f - xc, 1e-10f);
     float tx = fminf(fmaxf((1.0f - xc) * (1.0f - xc), 0.0f), 1.0f);
     float ty = fminf(fmaxf(yc / omx, 0.0f), 1.0f);
@@ -243,12 +265,11 @@ extern "C" __global__ void mallett_front_kernel(
     unsigned int gid = blockIdx.x * blockDim.x + threadIdx.x;
     if (gid >= n_pixels) return;
     unsigned int base = gid * 3u;
-    float r = rgb_in[base];
-    float g = rgb_in[base + 1u];
-    float b = rgb_in[base + 2u];
-    raw_out[base] = matrix[0] * r + matrix[1] * g + matrix[2] * b;
-    raw_out[base + 1u] = matrix[3] * r + matrix[4] * g + matrix[5] * b;
-    raw_out[base + 2u] = matrix[6] * r + matrix[7] * g + matrix[8] * b;
+    float3 rgb = make_float3(rgb_in[base], rgb_in[base + 1u], rgb_in[base + 2u]);
+    float3 raw = mat3_mul(matrix, rgb);
+    raw_out[base] = raw.x;
+    raw_out[base + 1u] = raw.y;
+    raw_out[base + 2u] = raw.z;
 }
 
 extern "C" __global__ void log10_inplace_kernel(
@@ -424,21 +445,12 @@ extern "C" __global__ void scan_spectral_kernel(
     if (gid >= n_pixels) return;
 
     unsigned int base = gid * 3u;
-    float cmy_r = density_cmy[base];
-    float cmy_g = density_cmy[base + 1u];
-    float cmy_b = density_cmy[base + 2u];
-
     float xyz_x = 0.0f;
     float xyz_y = 0.0f;
     float xyz_z = 0.0f;
 
     for (unsigned int wl = 0u; wl < n_wavelengths; wl++) {
-        unsigned int cd_base = wl * 3u;
-        float d = cmy_r * channel_density[cd_base]
-                + cmy_g * channel_density[cd_base + 1u]
-                + cmy_b * channel_density[cd_base + 2u]
-                + base_density[wl];
-        float light = exp10_fast(-d) * illuminant[wl];
+        float light = transmitted_light(density_cmy + base, wl, channel_density, base_density, illuminant);
         xyz_x += light * cmf_x[wl];
         xyz_y += light * cmf_y[wl];
         xyz_z += light * cmf_z[wl];
@@ -455,12 +467,10 @@ extern "C" __global__ void scan_spectral_kernel(
         xyz_z *= scale;
     }
 
-    output_rgb[base] =
-        xyz_to_rgb[0] * xyz_x + xyz_to_rgb[1] * xyz_y + xyz_to_rgb[2] * xyz_z;
-    output_rgb[base + 1u] =
-        xyz_to_rgb[3] * xyz_x + xyz_to_rgb[4] * xyz_y + xyz_to_rgb[5] * xyz_z;
-    output_rgb[base + 2u] =
-        xyz_to_rgb[6] * xyz_x + xyz_to_rgb[7] * xyz_y + xyz_to_rgb[8] * xyz_z;
+    float3 rgb = mat3_mul(xyz_to_rgb, make_float3(xyz_x, xyz_y, xyz_z));
+    output_rgb[base] = rgb.x;
+    output_rgb[base + 1u] = rgb.y;
+    output_rgb[base + 2u] = rgb.z;
 
     if (skip_clamp == 0u) {
         output_rgb[base] = fminf(fmaxf(output_rgb[base], 0.0f), 1.0f);
@@ -506,21 +516,13 @@ extern "C" __global__ void print_spectral_kernel(
     if (gid >= n_pixels) return;
 
     unsigned int base = gid * 3u;
-    float cmy_r = density_cmy[base];
-    float cmy_g = density_cmy[base + 1u];
-    float cmy_b = density_cmy[base + 2u];
-
     float raw_r = 0.0f;
     float raw_g = 0.0f;
     float raw_b = 0.0f;
 
     for (unsigned int wl = 0u; wl < n_wavelengths; wl++) {
         unsigned int cd_base = wl * 3u;
-        float d = cmy_r * channel_density[cd_base]
-                + cmy_g * channel_density[cd_base + 1u]
-                + cmy_b * channel_density[cd_base + 2u]
-                + base_density[wl];
-        float light = exp10_fast(-d) * illuminant[wl];
+        float light = transmitted_light(density_cmy + base, wl, channel_density, base_density, illuminant);
         raw_r += light * sensitivity[cd_base];
         raw_g += light * sensitivity[cd_base + 1u];
         raw_b += light * sensitivity[cd_base + 2u];
@@ -535,6 +537,33 @@ extern "C" __global__ void print_spectral_kernel(
     output[base + 2u] = log10f(fmaxf(raw_b, 0.0f) + 1e-10f);
 }
 
+// Blurred pixel at `position` of a line of `length` pixels: a row or a column. `stride`
+// is the distance between two pixels of the line in `input`.
+__device__ void blur_line(
+    const float* input,
+    unsigned int line_start,
+    unsigned int stride,
+    unsigned int position,
+    unsigned int length,
+    unsigned int radius,
+    const float* kernel,
+    float* pixel
+) {
+    float sr = 0.0f, sg = 0.0f, sb = 0.0f;
+    unsigned int ksize = radius * 2u + 1u;
+    for (unsigned int k = 0u; k < ksize; k++) {
+        int sample = min(max((int)position + (int)k - (int)radius, 0), (int)length - 1);
+        unsigned int base = line_start + (unsigned int)sample * stride;
+        float kw = kernel[k];
+        sr += kw * input[base];
+        sg += kw * input[base + 1u];
+        sb += kw * input[base + 2u];
+    }
+    pixel[0] = sr;
+    pixel[1] = sg;
+    pixel[2] = sb;
+}
+
 extern "C" __global__ void gaussian_blur_h_kernel(
     const float* __restrict__ input,
     unsigned int width,
@@ -546,23 +575,7 @@ extern "C" __global__ void gaussian_blur_h_kernel(
     unsigned int x = blockIdx.x * blockDim.x + threadIdx.x;
     unsigned int y = blockIdx.y * blockDim.y + threadIdx.y;
     if (x >= width || y >= height) return;
-    float sr = 0.0f, sg = 0.0f, sb = 0.0f;
-    int w_i = (int)width;
-    unsigned int ksize = radius * 2u + 1u;
-    for (unsigned int k = 0u; k < ksize; k++) {
-        int sx_i = (int)x + (int)k - (int)radius;
-        if (sx_i < 0) sx_i = 0;
-        if (sx_i >= w_i) sx_i = w_i - 1;
-        unsigned int base = (y * width + (unsigned int)sx_i) * 3u;
-        float kw = kernel[k];
-        sr += kw * input[base];
-        sg += kw * input[base + 1u];
-        sb += kw * input[base + 2u];
-    }
-    unsigned int out = (y * width + x) * 3u;
-    output[out] = sr;
-    output[out + 1u] = sg;
-    output[out + 2u] = sb;
+    blur_line(input, y * width * 3u, 3u, x, width, radius, kernel, output + (y * width + x) * 3u);
 }
 
 extern "C" __global__ void gaussian_blur_v_kernel(
@@ -576,23 +589,7 @@ extern "C" __global__ void gaussian_blur_v_kernel(
     unsigned int x = blockIdx.x * blockDim.x + threadIdx.x;
     unsigned int y = blockIdx.y * blockDim.y + threadIdx.y;
     if (x >= width || y >= height) return;
-    float sr = 0.0f, sg = 0.0f, sb = 0.0f;
-    int h_i = (int)height;
-    unsigned int ksize = radius * 2u + 1u;
-    for (unsigned int k = 0u; k < ksize; k++) {
-        int sy_i = (int)y + (int)k - (int)radius;
-        if (sy_i < 0) sy_i = 0;
-        if (sy_i >= h_i) sy_i = h_i - 1;
-        unsigned int base = ((unsigned int)sy_i * width + x) * 3u;
-        float kw = kernel[k];
-        sr += kw * input[base];
-        sg += kw * input[base + 1u];
-        sb += kw * input[base + 2u];
-    }
-    unsigned int out = (y * width + x) * 3u;
-    output[out] = sr;
-    output[out + 1u] = sg;
-    output[out + 2u] = sb;
+    blur_line(input, x * 3u, width * 3u, y, height, radius, kernel, output + (y * width + x) * 3u);
 }
 
 extern "C" __global__ void downsample_area_kernel(
@@ -680,27 +677,6 @@ extern "C" __global__ void scatter_mix_kernel(
     }
 }
 
-extern "C" __global__ void add_scaled_kernel(
-    const float* __restrict__ src,
-    unsigned int n_pixels,
-    float scale,
-    unsigned int clear_first,
-    float* __restrict__ dst
-) {
-    unsigned int idx = blockIdx.x * blockDim.x + threadIdx.x;
-    if (idx >= n_pixels) return;
-    unsigned int base = idx * 3u;
-    if (clear_first != 0u) {
-        dst[base] = scale * src[base];
-        dst[base + 1u] = scale * src[base + 1u];
-        dst[base + 2u] = scale * src[base + 2u];
-    } else {
-        dst[base] += scale * src[base];
-        dst[base + 1u] += scale * src[base + 1u];
-        dst[base + 2u] += scale * src[base + 2u];
-    }
-}
-
 extern "C" __global__ void add_scaled_per_channel_kernel(
     const float* __restrict__ src,
     unsigned int n_pixels,
@@ -772,12 +748,7 @@ extern "C" __global__ void glare_gen_kernel(
     unsigned int idx = blockIdx.x * blockDim.x + threadIdx.x;
     if (idx >= n_pixels) return;
     unsigned int rng = splitmix32_hash(base_seed) ^ splitmix32_hash(idx);
-    rng = pcg_hash(rng);
-    float u1 = unit_f32(rng);
-    rng = pcg_hash(rng);
-    float u2 = unit_f32(rng);
-    float z = sqrtf(-2.0f * logf(fmaxf(u1, 1e-7f))) * cosf(6.28318530717958647f * u2);
-    float value = expf(mu + sigma * z) * 0.01f;
+    float value = expf(mu + sigma * standard_normal(&rng)) * 0.01f;
     unsigned int base = idx * 3u;
     glare[base] = value;
     glare[base + 1u] = value;
@@ -896,10 +867,6 @@ extern "C" __global__ void dir_matmul_kernel(
 }
 
 __device__ float clampf_g(float x, float lo, float hi) { return fminf(fmaxf(x, lo), hi); }
-__device__ float dot3_g(float3 a, float3 b) { return a.x*b.x + a.y*b.y + a.z*b.z; }
-__device__ float3 mv3_g(float3 r0, float3 r1, float3 r2, float3 v) {
-    return make_float3(dot3_g(r0, v), dot3_g(r1, v), dot3_g(r2, v));
-}
 __device__ float sign_g(float x) { return (x > 0.0f) - (x < 0.0f); }
 __device__ float cbrt_signed_g(float x) { return sign_g(x) * powf(fabsf(x), 1.0f / 3.0f); }
 __device__ float len2_g(float x, float y) { return sqrtf(x*x + y*y); }
@@ -956,12 +923,21 @@ __device__ float atan2_deg_g(float y, float x) {
     return d < 0.0f ? d + 360.0f : d;
 }
 
+// CIECAM16 with fixed viewing conditions, as in `gamut_compress.wgsl`.
+#define CAM16_F_L 0.6839903846f
+#define CAM16_N_BB 1.0003040046f
+#define CAM16_A_W 37.1690753022f
+#define CAM16_CZ (0.69f * 1.9272135955f)
+#define CAM16_ECC (3846.1538461538f * 1.0003040046f)
+#define CAM16_CC_F powf(1.64f - powf(0.29f, 0.2f), 0.73f)
+#define UCS_C1 0.007f
+#define UCS_C2 0.0228f
+
 __device__ float3 cam16_padc_forward_g(float3 rgb) {
-    const float fl = 0.6839903846f;
     float3 flr = make_float3(
-        powf(fl * fabsf(rgb.x) / 100.0f, 0.42f),
-        powf(fl * fabsf(rgb.y) / 100.0f, 0.42f),
-        powf(fl * fabsf(rgb.z) / 100.0f, 0.42f));
+        powf(CAM16_F_L * fabsf(rgb.x) / 100.0f, 0.42f),
+        powf(CAM16_F_L * fabsf(rgb.y) / 100.0f, 0.42f),
+        powf(CAM16_F_L * fabsf(rgb.z) / 100.0f, 0.42f));
     return make_float3(
         400.0f * sign_g(rgb.x) * flr.x / (27.13f + flr.x) + 0.1f,
         400.0f * sign_g(rgb.y) * flr.y / (27.13f + flr.y) + 0.1f,
@@ -969,15 +945,14 @@ __device__ float3 cam16_padc_forward_g(float3 rgb) {
 }
 
 __device__ float3 cam16_padc_inverse_g(float3 rgb) {
-    const float fl = 0.6839903846f;
     float3 d = make_float3(rgb.x - 0.1f, rgb.y - 0.1f, rgb.z - 0.1f);
     float bx = (27.13f * fabsf(d.x)) / (400.0f - fabsf(d.x));
     float by = (27.13f * fabsf(d.y)) / (400.0f - fabsf(d.y));
     float bz = (27.13f * fabsf(d.z)) / (400.0f - fabsf(d.z));
     return make_float3(
-        sign_g(d.x) * 100.0f / fl * powf(bx, 1.0f / 0.42f),
-        sign_g(d.y) * 100.0f / fl * powf(by, 1.0f / 0.42f),
-        sign_g(d.z) * 100.0f / fl * powf(bz, 1.0f / 0.42f));
+        sign_g(d.x) * 100.0f / CAM16_F_L * powf(bx, 1.0f / 0.42f),
+        sign_g(d.y) * 100.0f / CAM16_F_L * powf(by, 1.0f / 0.42f),
+        sign_g(d.z) * 100.0f / CAM16_F_L * powf(bz, 1.0f / 0.42f));
 }
 
 __device__ float3 xyz_to_cam16ucs_g(float3 xyz) {
@@ -992,14 +967,14 @@ __device__ float3 xyz_to_cam16ucs_g(float3 xyz) {
     float b = (p.x + p.y - 2.0f * p.z) / 9.0f;
     float h = atan2_deg_g(b, a);
     float e_t = 0.25f * (cosf(2.0f + radians_g(h)) + 3.8f);
-    float a_resp = (2.0f * p.x + p.y + p.z / 20.0f - 0.305f) * 1.0003040046f;
-    float jj = 100.0f * powf(a_resp / 37.1690753022f, 0.69f * 1.9272135955f);
+    float a_resp = (2.0f * p.x + p.y + p.z / 20.0f - 0.305f) * CAM16_N_BB;
+    float jj = 100.0f * powf(a_resp / CAM16_A_W, CAM16_CZ);
     float denom = p.x + p.y + 21.0f * p.z / 20.0f;
-    float t = denom != 0.0f ? 3846.1538461538f * 1.0003040046f * (e_t * sqrtf(a*a + b*b)) / denom : 0.0f;
-    float cc = powf(t, 0.9f) * sqrtf(jj / 100.0f) * powf(1.64f - powf(0.29f, 0.2f), 0.73f);
-    float m = cc * powf(0.6839903846f, 0.25f);
-    float jp = (1.0f + 100.0f * 0.007f) * jj / (1.0f + 0.007f * jj);
-    float mp = (1.0f / 0.0228f) * logf(1.0f + 0.0228f * m);
+    float t = denom != 0.0f ? CAM16_ECC * (e_t * sqrtf(a*a + b*b)) / denom : 0.0f;
+    float cc = powf(t, 0.9f) * sqrtf(jj / 100.0f) * CAM16_CC_F;
+    float m = cc * powf(CAM16_F_L, 0.25f);
+    float jp = (1.0f + 100.0f * UCS_C1) * jj / (1.0f + UCS_C1 * jj);
+    float mp = (1.0f / UCS_C2) * logf(1.0f + UCS_C2 * m);
     float hr = radians_g(h);
     return make_float3(jp, mp * cosf(hr), mp * sinf(hr));
 }
@@ -1008,15 +983,15 @@ __device__ float3 cam16ucs_to_xyz_g(float3 jab) {
     float jp = jab.x;
     float mp = len2_g(jab.y, jab.z);
     float h = atan2_deg_g(jab.z, jab.y);
-    float jj = jp / ((1.0f + 100.0f * 0.007f) - 0.007f * jp);
-    float m = (expf(0.0228f * mp) - 1.0f) / 0.0228f;
-    float cc = m / powf(0.6839903846f, 0.25f);
+    float jj = jp / ((1.0f + 100.0f * UCS_C1) - UCS_C1 * jp);
+    float m = (expf(UCS_C2 * mp) - 1.0f) / UCS_C2;
+    float cc = m / powf(CAM16_F_L, 0.25f);
     float j_prime = fmaxf(jj, 1.1920929e-7f);
-    float t = powf(cc / (sqrtf(j_prime / 100.0f) * powf(1.64f - powf(0.29f, 0.2f), 0.73f)), 1.0f / 0.9f);
+    float t = powf(cc / (sqrtf(j_prime / 100.0f) * CAM16_CC_F), 1.0f / 0.9f);
     float e_t = 0.25f * (cosf(2.0f + radians_g(h)) + 3.8f);
-    float a_resp = 37.1690753022f * powf(jj / 100.0f, 1.0f / (0.69f * 1.9272135955f));
-    float p1 = t != 0.0f ? 3846.1538461538f * 1.0003040046f * e_t / t : 0.0f;
-    float p2 = a_resp / 1.0003040046f + 0.305f;
+    float a_resp = CAM16_A_W * powf(jj / 100.0f, 1.0f / CAM16_CZ);
+    float p1 = t != 0.0f ? CAM16_ECC * e_t / t : 0.0f;
+    float p2 = a_resp / CAM16_N_BB + 0.305f;
     float hr = radians_g(h);
     float sh = sinf(hr);
     float ch = cosf(hr);
@@ -1105,11 +1080,7 @@ extern "C" __global__ void gamut_compress_kernel(
             out = make_float3(ach * (1.0f - dc.x), ach * (1.0f - dc.y), ach * (1.0f - dc.z));
         }
     } else {
-        float3 xyz = mv3_g(
-            make_float3(matrices[0], matrices[1], matrices[2]),
-            make_float3(matrices[3], matrices[4], matrices[5]),
-            make_float3(matrices[6], matrices[7], matrices[8]),
-            rgb);
+        float3 xyz = mat3_mul(matrices, rgb);
         float3 lab = mode == 3u ? xyz_to_cam16ucs_g(xyz) : xyz_to_oklab_g(xyz);
         float l = lab.x;
         if (light_enable != 0u) {
@@ -1123,11 +1094,7 @@ extern "C" __global__ void gamut_compress_kernel(
         float c_new = d_comp * safe;
         float3 lab_new = make_float3(l, c_new * cosf(h), c_new * sinf(h));
         float3 xyz_new = mode == 3u ? cam16ucs_to_xyz_g(lab_new) : oklab_to_xyz_g(lab_new);
-        out = mv3_g(
-            make_float3(matrices[9], matrices[10], matrices[11]),
-            make_float3(matrices[12], matrices[13], matrices[14]),
-            make_float3(matrices[15], matrices[16], matrices[17]),
-            xyz_new);
+        out = mat3_mul(matrices + 9, xyz_new);
     }
     img[base] = out.x;
     img[base + 1u] = out.y;
@@ -1163,7 +1130,6 @@ pub struct CudaBackend {
     upsample_kernel: CudaFunction,
     scatter_mix_kernel: CudaFunction,
     add_scaled_kernel: CudaFunction,
-    add_scaled_pc_kernel: CudaFunction,
     halation_renorm_kernel: CudaFunction,
     glare_gen_kernel: CudaFunction,
     glare_apply_kernel: CudaFunction,
@@ -1218,8 +1184,7 @@ impl CudaBackend {
             downsample_kernel: kernel("downsample_area_kernel")?,
             upsample_kernel: kernel("upsample_bilinear_kernel")?,
             scatter_mix_kernel: kernel("scatter_mix_kernel")?,
-            add_scaled_kernel: kernel("add_scaled_kernel")?,
-            add_scaled_pc_kernel: kernel("add_scaled_per_channel_kernel")?,
+            add_scaled_kernel: kernel("add_scaled_per_channel_kernel")?,
             halation_renorm_kernel: kernel("halation_renorm_kernel")?,
             glare_gen_kernel: kernel("glare_gen_kernel")?,
             glare_apply_kernel: kernel("glare_apply_kernel")?,
@@ -1242,6 +1207,11 @@ impl CudaBackend {
 
     fn alloc_image(&self, n_pixels: u32) -> CudaResult<CudaSlice<f32>> {
         self.alloc_f32(n_pixels as usize * 3)
+    }
+
+    /// An image for a sum: `add_scaled` needs a defined start value.
+    fn alloc_black_image(&self, n_pixels: u32) -> CudaResult<CudaSlice<f32>> {
+        Ok(self.stream.alloc_zeros::<f32>(n_pixels as usize * 3)?)
     }
 
     /// Upload `image`, run `pass` from it to a new image, and read that back.
@@ -1291,61 +1261,33 @@ impl CudaBackend {
         height: u32,
         sigma: f32,
     ) -> CudaResult {
-        let (radius, kernel) = blur_kernel(sigma);
-        let kernel_dev = self.stream.clone_htod(&kernel)?;
-        {
-            let mut launch = self.stream.launch_builder(&self.blur_h_kernel);
+        let weights = blur_weights(sigma);
+        let radius = (weights.len() / 2) as u32;
+        let weights_dev = self.stream.clone_htod(&weights)?;
+        let run_pass = |kernel, input: &CudaSlice<f32>, output: &mut CudaSlice<f32>| {
+            let mut launch = self.stream.launch_builder(kernel);
             launch
-                .arg(src)
+                .arg(input)
                 .arg(&width)
                 .arg(&height)
                 .arg(&radius)
-                .arg(&kernel_dev)
-                .arg(&mut *mid);
-            launch_kernel(&mut launch, launch_2d(width, height))?;
-        }
-        {
-            let mut launch = self.stream.launch_builder(&self.blur_v_kernel);
-            launch
-                .arg(mid)
-                .arg(&width)
-                .arg(&height)
-                .arg(&radius)
-                .arg(&kernel_dev)
-                .arg(dst);
-            launch_kernel(&mut launch, launch_2d(width, height))?;
-        }
-        Ok(())
+                .arg(&weights_dev)
+                .arg(output);
+            launch_kernel(&mut launch, launch_2d(width, height))
+        };
+        run_pass(&self.blur_h_kernel, src, mid)?;
+        run_pass(&self.blur_v_kernel, mid, dst)
     }
 
+    /// `dst += scale * src`, with a scale for each channel.
     fn add_scaled(
-        &self,
-        src: &CudaSlice<f32>,
-        n_pixels: u32,
-        scale: f32,
-        clear_first: bool,
-        dst: &mut CudaSlice<f32>,
-    ) -> CudaResult {
-        let clear = u32::from(clear_first);
-        let mut launch = self.stream.launch_builder(&self.add_scaled_kernel);
-        launch
-            .arg(src)
-            .arg(&n_pixels)
-            .arg(&scale)
-            .arg(&clear)
-            .arg(dst);
-        launch_kernel(&mut launch, LaunchConfig::for_num_elems(n_pixels))?;
-        Ok(())
-    }
-
-    fn add_scaled_per_channel(
         &self,
         src: &CudaSlice<f32>,
         n_pixels: u32,
         scale: [f32; 3],
         dst: &mut CudaSlice<f32>,
     ) -> CudaResult {
-        let mut launch = self.stream.launch_builder(&self.add_scaled_pc_kernel);
+        let mut launch = self.stream.launch_builder(&self.add_scaled_kernel);
         launch
             .arg(src)
             .arg(&n_pixels)
@@ -1437,7 +1379,7 @@ impl CudaBackend {
         let mut small_in = self.alloc_image(n_small)?;
         let mut small_mid = self.alloc_image(n_small)?;
         let mut small_out = self.alloc_image(n_small)?;
-        let mut small_acc = self.stream.alloc_zeros::<f32>(n_small as usize * 3)?;
+        let mut small_acc = self.alloc_black_image(n_small)?;
         let mut upsampled = self.alloc_image(n_full)?;
 
         {
@@ -1462,7 +1404,7 @@ impl CudaBackend {
                 plan.small_h,
                 sigma,
             )?;
-            self.add_scaled_per_channel(&small_out, n_small, coeff, &mut small_acc)?;
+            self.add_scaled(&small_out, n_small, coeff, &mut small_acc)?;
         }
 
         {
@@ -1479,9 +1421,9 @@ impl CudaBackend {
             launch_kernel(&mut launch, launch_2d(width, height))?;
         }
 
-        let mut mixed = self.alloc_image(n_full)?;
-        self.add_scaled(img, n_full, 1.0 - plan.p_s, true, &mut mixed)?;
-        self.add_scaled(&upsampled, n_full, plan.p_s, false, &mut mixed)?;
+        let mut mixed = self.alloc_black_image(n_full)?;
+        self.add_scaled(img, n_full, [1.0 - plan.p_s; 3], &mut mixed)?;
+        self.add_scaled(&upsampled, n_full, [plan.p_s; 3], &mut mixed)?;
         std::mem::swap(img, &mut mixed);
         Ok(())
     }
@@ -1497,7 +1439,7 @@ impl CudaBackend {
         let n_pixels = width * height;
         let mut core = self.alloc_image(n_pixels)?;
         let mut tail = self.alloc_image(n_pixels)?;
-        let mut acc = self.alloc_image(n_pixels)?;
+        let mut acc = self.alloc_black_image(n_pixels)?;
 
         self.blur_device(
             img,
@@ -1537,9 +1479,9 @@ impl CudaBackend {
         for (k, weight) in hp.bounce_weights().into_iter().enumerate() {
             let sigma = first_sigma * ((k as f32) + 1.0).sqrt();
             self.blur_device(img, scratch, &mut core, width, height, sigma)?;
-            self.add_scaled(&core, n_pixels, weight, k == 0, &mut acc)?;
+            self.add_scaled(&core, n_pixels, [weight; 3], &mut acc)?;
         }
-        self.add_scaled_per_channel(&acc, n_pixels, hp.halation_a_tot, img)?;
+        self.add_scaled(&acc, n_pixels, hp.halation_a_tot, img)?;
         if hp.halation_renormalize {
             let [inv_r, inv_g, inv_b] = hp.halation_a_tot.map(|strength| 1.0 / (1.0 + strength));
             let mut launch = self.stream.launch_builder(&self.halation_renorm_kernel);
@@ -1643,8 +1585,8 @@ impl CudaBackend {
         up: &crate::UnsharpGpuParams,
     ) -> CudaResult {
         let n_pixels = width * height;
-        let mut original = self.alloc_image(n_pixels)?;
-        self.add_scaled(img, n_pixels, 1.0, true, &mut original)?;
+        let mut original = self.alloc_black_image(n_pixels)?;
+        self.add_scaled(img, n_pixels, [1.0; 3], &mut original)?;
         let mut blurred = self.alloc_image(n_pixels)?;
         self.blur_device(&original, scratch, &mut blurred, width, height, up.sigma_px)?;
         {
@@ -1766,11 +1708,11 @@ impl CudaBackend {
             height,
             dp.diffusion_tail_px,
         )?;
-        let mut mix = self.alloc_image(n_pixels)?;
+        let mut mix = self.alloc_black_image(n_pixels)?;
         let w = dp.diffusion_tail_weight;
-        self.add_scaled(&gaussian, n_pixels, 1.0 - w, true, &mut mix)?;
-        self.add_scaled(&tail, n_pixels, w, false, &mut mix)?;
-        self.add_scaled(&mix, n_pixels, -1.0, false, log_raw)?;
+        self.add_scaled(&gaussian, n_pixels, [1.0 - w; 3], &mut mix)?;
+        self.add_scaled(&tail, n_pixels, [w; 3], &mut mix)?;
+        self.add_scaled(&mix, n_pixels, [-1.0; 3], log_raw)?;
 
         self.run_density_curves_device(log_raw, density, n_pixels, &dp.curves())
     }

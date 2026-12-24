@@ -1,7 +1,6 @@
 //! The 3D table that the printing and scanning stages can use in place of the
 //! spectral integration of each pixel.
 
-use rayon::prelude::*;
 use spektrafilm_math::image::ImageBuf;
 use spektrafilm_math::pchip3d::{PreparedPchip3d, pchip_interp};
 use spektrafilm_math::precision::from_f64;
@@ -64,15 +63,8 @@ pub(super) fn apply_pchip_lut(
         scale / (max[1] - min[1]),
         scale / (max[2] - min[2]),
     ];
-    let mut out = ImageBuf::new(image.width, image.height);
-    out.data
-        .par_chunks_exact_mut(3)
-        .zip(image.data.par_chunks_exact(3))
-        .for_each(|(dst, src)| {
-            let r = (src[0] as f64 - min[0]) * inv[0];
-            let g = (src[1] as f64 - min[1]) * inv[1];
-            let b = (src[2] as f64 - min[2]) * inv[2];
-            dst.copy_from_slice(&convert(pchip_interp(prepared, r, g, b)).map(from_f64));
-        });
-    out
+    image.mapped_pixels(|cmy| {
+        let [r, g, b] = [0, 1, 2].map(|c| (cmy[c] - min[c]) * inv[c]);
+        convert(pchip_interp(prepared, r, g, b))
+    })
 }

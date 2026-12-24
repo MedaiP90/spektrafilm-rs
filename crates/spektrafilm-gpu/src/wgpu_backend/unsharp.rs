@@ -43,7 +43,7 @@ impl WgpuBackend {
         };
         ComputePass {
             label: "unsharp_combine",
-            shader: include_str!("../../../spektrafilm-shaders/wgsl/unsharp_combine.wgsl"),
+            shader: wgsl!("workgroup_size", "unsharp_combine"),
             params: &self.uniform_buffer("unsharp_combine_params", &params),
             inputs: &[&images.buf_b, &blurred],
             outputs: &[&sharpened],

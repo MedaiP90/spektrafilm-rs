@@ -1,18 +1,16 @@
 //! The preview render: runs the pipeline on a worker thread and keeps the last
 //! built pipeline, because the build is slow.
 
-use std::sync::{Arc, mpsc};
+use std::sync::mpsc;
 use std::thread::JoinHandle;
 use std::time::Instant;
 
 use anyhow::{Context, Result};
 use eframe::egui;
-use rayon::prelude::*;
 use spektrafilm_core::params::RuntimeParams;
-use spektrafilm_core::pipeline::Pipeline;
+use spektrafilm_core::pipeline::{Pipeline, resized};
 use spektrafilm_core::profile;
 use spektrafilm_math::image::ImageBuf;
-use spektrafilm_math::precision::{Scalar, from_f32, to_f32};
 
 use crate::App;
 use crate::preview::{PreviewTextureData, make_preview_texture_data, make_texture};
@@ -108,14 +106,8 @@ impl App {
                 // and the user gets a uselessly vague status line.
                 let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                     let t_total = Instant::now();
-                    let working_factor = params.io.upscale_factor;
                     let t_scale = Instant::now();
-                    let scaled_image =
-                        if working_factor <= 0.0 || (working_factor - 1.0).abs() < 1e-6 {
-                            None
-                        } else {
-                            Some(rescale_preview_input_fast(image.clone(), working_factor))
-                        };
+                    let scaled_image = resized(&image, params.io.upscale_factor);
                     let scale_ms = t_scale.elapsed().as_secs_f32() * 1000.0;
                     params.io.upscale_factor = 1.0;
                     let pipeline = pipeline_template.with_params(params)?;
@@ -246,24 +238,6 @@ fn preview_pipeline_cache_key(film_name: &str, print_name: &str, params: &Runtim
         },
     })
     .to_string()
-}
-
-fn rescale_preview_input_fast(image: Arc<ImageBuf>, factor: f32) -> ImageBuf {
-    if factor <= 0.0 || (factor - 1.0).abs() < 1e-6 {
-        return (*image).clone();
-    }
-    let new_w = (((image.width as f32) * factor).round() as u32).max(1);
-    let new_h = (((image.height as f32) * factor).round() as u32).max(1);
-    if new_w == image.width && new_h == image.height {
-        return (*image).clone();
-    }
-
-    let f32buf: Vec<f32> = image.data.par_iter().map(|&v| to_f32(v)).collect();
-    let src = image::ImageBuffer::<image::Rgb<f32>, _>::from_raw(image.width, image.height, f32buf)
-        .expect("ImageBuf dims match its data length");
-    let dst = image::imageops::resize(&src, new_w, new_h, image::imageops::FilterType::CatmullRom);
-    let data: Vec<Scalar> = dst.into_raw().into_par_iter().map(from_f32).collect();
-    ImageBuf::from_data(new_w, new_h, data)
 }
 
 /// Extract the human-readable payload from a caught panic. Panics carry

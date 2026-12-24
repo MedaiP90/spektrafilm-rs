@@ -165,68 +165,76 @@ impl DensityCurvesModel {
     }
 }
 
-/// Deserialize with null → 0.0 (for data that must be finite: sensitivity, density curves).
-/// Whole-field `null` (B&W profiles null out unused fields) reads as empty.
+/// Read numbers that can be null. Each null becomes `null_value`. A null in place of
+/// the whole field (B&W profiles have this) gives an empty list.
+fn read_vec<'de, D>(deserializer: D, null_value: f64) -> Result<Vec<f64>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let values: Option<Vec<Option<f64>>> = Deserialize::deserialize(deserializer)?;
+    Ok(replace_nulls(values.unwrap_or_default(), null_value))
+}
+
+/// The same as [`read_vec`], for rows of numbers.
+fn read_matrix<'de, D>(deserializer: D, null_value: f64) -> Result<Vec<Vec<f64>>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let rows: Option<Vec<Vec<Option<f64>>>> = Deserialize::deserialize(deserializer)?;
+    Ok(replace_nulls_in_rows(rows.unwrap_or_default(), null_value))
+}
+
+fn replace_nulls(values: Vec<Option<f64>>, null_value: f64) -> Vec<f64> {
+    values
+        .into_iter()
+        .map(|value| value.unwrap_or(null_value))
+        .collect()
+}
+
+fn replace_nulls_in_rows(rows: Vec<Vec<Option<f64>>>, null_value: f64) -> Vec<Vec<f64>> {
+    rows.into_iter()
+        .map(|row| replace_nulls(row, null_value))
+        .collect()
+}
+
+/// Null → 0.0, for data that must be finite: sensitivity and density curves.
 fn deser_zero_vec<'de, D>(deserializer: D) -> Result<Vec<f64>, D::Error>
 where
     D: serde::Deserializer<'de>,
 {
-    let v: Option<Vec<Option<f64>>> = Deserialize::deserialize(deserializer)?;
-    Ok(v.unwrap_or_default()
-        .into_iter()
-        .map(|x| x.unwrap_or(0.0))
-        .collect())
+    read_vec(deserializer, 0.0)
 }
 fn deser_zero_matrix<'de, D>(deserializer: D) -> Result<Vec<Vec<f64>>, D::Error>
 where
     D: serde::Deserializer<'de>,
 {
-    let v: Option<Vec<Vec<Option<f64>>>> = Deserialize::deserialize(deserializer)?;
-    Ok(v.unwrap_or_default()
-        .into_iter()
-        .map(|row| row.into_iter().map(|x| x.unwrap_or(0.0)).collect())
-        .collect())
+    read_matrix(deserializer, 0.0)
 }
 fn deser_zero_tensor<'de, D>(deserializer: D) -> Result<Vec<Vec<Vec<f64>>>, D::Error>
 where
     D: serde::Deserializer<'de>,
 {
-    let v: Option<Vec<Vec<Vec<Option<f64>>>>> = Deserialize::deserialize(deserializer)?;
-    Ok(v.unwrap_or_default()
+    let matrices: Option<Vec<Vec<Vec<Option<f64>>>>> = Deserialize::deserialize(deserializer)?;
+    Ok(matrices
+        .unwrap_or_default()
         .into_iter()
-        .map(|m| {
-            m.into_iter()
-                .map(|r| r.into_iter().map(|x| x.unwrap_or(0.0)).collect())
-                .collect()
-        })
+        .map(|rows| replace_nulls_in_rows(rows, 0.0))
         .collect())
 }
 
-/// Deserialize with null → NaN (for spectral data where null means "no measurement").
-/// Whole-field `null` reads as empty.
+/// Null → NaN, for spectral data where null means "no measurement". The spectral
+/// calculations carry the NaN, as Python does.
 fn deser_nullable_vec<'de, D>(deserializer: D) -> Result<Vec<f64>, D::Error>
 where
     D: serde::Deserializer<'de>,
 {
-    let v: Option<Vec<Option<f64>>> = Deserialize::deserialize(deserializer)?;
-    Ok(v.unwrap_or_default()
-        .into_iter()
-        .map(|x| x.unwrap_or(f64::NAN))
-        .collect())
+    read_vec(deserializer, f64::NAN)
 }
-
-/// Deserialize a Vec<Vec<f64>> where elements may be null.
-/// For channel_density, null means "no data at this wavelength" — we use NaN
-/// to propagate this correctly through spectral calculations (matching Python).
 fn deser_nullable_matrix<'de, D>(deserializer: D) -> Result<Vec<Vec<f64>>, D::Error>
 where
     D: serde::Deserializer<'de>,
 {
-    let v: Option<Vec<Vec<Option<f64>>>> = Deserialize::deserialize(deserializer)?;
-    Ok(v.unwrap_or_default()
-        .into_iter()
-        .map(|row| row.into_iter().map(|x| x.unwrap_or(f64::NAN)).collect())
-        .collect())
+    read_matrix(deserializer, f64::NAN)
 }
 
 /// Base+fog density: accepts both the colour shape (1-D, one value per

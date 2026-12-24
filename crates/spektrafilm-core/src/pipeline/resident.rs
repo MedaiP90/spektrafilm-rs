@@ -8,9 +8,7 @@ use spektrafilm_gpu::{
 use spektrafilm_math::image::ImageBuf;
 use spektrafilm_math::matrix::{matrix_product, matrix_vector_product};
 use spektrafilm_model::couplers::{PreparedDirCouplers, prepare_dir_couplers};
-use spektrafilm_model::density_curves::{
-    max_density, normalize_density_curves, normalize_density_curves_f64,
-};
+use spektrafilm_model::density_curves::{max_density, normalize_density_curves};
 
 use super::Pipeline;
 use crate::color_reference::ColorReference;
@@ -41,7 +39,7 @@ impl Pipeline {
 
         let film_log_exposure = self.film.log_exposure_f64();
         // Filming subtracts the minimum of each curve.
-        let film_curves = normalize_density_curves_f64(&self.film.density_curves_f64());
+        let film_curves = normalize_density_curves(&self.film.density_curves_f64());
         let film_channel_density = self.film.channel_density_f64();
         let print_log_exposure = self.print.log_exposure_f64();
         // Computed once on the CPU, so the resident print density pass needs no

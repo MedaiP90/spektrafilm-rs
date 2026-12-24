@@ -7,9 +7,6 @@ struct Params {
     _pad: vec2<u32>,
 }
 
-@group(0) @binding(0) var<uniform> params: Params;
-@group(0) @binding(1) var<storage, read_write> rgb: array<f32>;
-
 fn srgb_encode(x_in: f32) -> f32 {
     let x = clamp(x_in, 0.0, 1.0);
     if x <= 0.0031308 {
@@ -18,23 +15,9 @@ fn srgb_encode(x_in: f32) -> f32 {
     return 1.055 * pow(x, 1.0 / 2.4) - 0.055;
 }
 
-// The backend lowers this value when the device allows fewer invocations.
-override WORKGROUP_SIZE: u32 = 1024u;
-
-@compute @workgroup_size(WORKGROUP_SIZE)
-fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
-    let idx = gid.x;
-    if idx >= params.n_pixels {
-        return;
-    }
-    let base = idx * 3u;
+fn convert(pixel: vec3<f32>) -> vec3<f32> {
     if params.output_cctf_encoding != 0u {
-        rgb[base] = srgb_encode(rgb[base]);
-        rgb[base + 1u] = srgb_encode(rgb[base + 1u]);
-        rgb[base + 2u] = srgb_encode(rgb[base + 2u]);
-    } else {
-        rgb[base] = clamp(rgb[base], 0.0, 1.0);
-        rgb[base + 1u] = clamp(rgb[base + 1u], 0.0, 1.0);
-        rgb[base + 2u] = clamp(rgb[base + 2u], 0.0, 1.0);
+        return vec3<f32>(srgb_encode(pixel.x), srgb_encode(pixel.y), srgb_encode(pixel.z));
     }
+    return clamp(pixel, vec3<f32>(0.0), vec3<f32>(1.0));
 }

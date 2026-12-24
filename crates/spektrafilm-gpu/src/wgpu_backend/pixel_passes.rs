@@ -6,11 +6,11 @@ use spektrafilm_math::spectral::{CMF_X, CMF_Y, CMF_Z, TcLut};
 use super::WgpuBackend;
 use super::chain_images::ChainImages;
 use super::compute_pass::ComputePass;
-use crate::PrintExposure;
 use crate::gpu_data::{
     DensityCurves, Scan, flatten_without_nan, inverse_gamma, is_uniform, narrow_to_f32,
     sanitize_spectral_density,
 };
+use crate::{PrintExposure, SpectralDensity};
 
 /// Uniform buffer of the shaders that convert RGB to film raw. `lut_size` is
 /// padding in the mallett shader.
@@ -35,7 +35,7 @@ impl WgpuBackend {
     ) {
         ComputePass {
             label: "hanatos",
-            shader: include_str!("../../../spektrafilm-shaders/wgsl/hanatos2025_rgb_to_raw.wgsl"),
+            shader: wgsl!("workgroup_size", "hanatos2025_rgb_to_raw"),
             params: &self.rgb_to_raw_params(images, rgb_to_adapted_xyz, tc_lut.size as u32),
             inputs: &[
                 &images.buf_a,
@@ -56,7 +56,7 @@ impl WgpuBackend {
     ) {
         ComputePass {
             label: "mallett",
-            shader: include_str!("../../../spektrafilm-shaders/wgsl/mallett_rgb_to_raw.wgsl"),
+            shader: wgsl!("workgroup_size", "mallett_rgb_to_raw"),
             params: &self.rgb_to_raw_params(images, matrix, 0),
             inputs: &[&images.buf_a],
             outputs: &[&images.buf_b],
@@ -112,7 +112,7 @@ impl WgpuBackend {
         };
         ComputePass {
             label: "density_curves",
-            shader: include_str!("../../../spektrafilm-shaders/wgsl/density_curve_interp.wgsl"),
+            shader: wgsl!("workgroup_size", "density_curve_interp"),
             params: &self.uniform_buffer("density_params", &params),
             inputs: &[
                 log_raw,
@@ -123,6 +123,20 @@ impl WgpuBackend {
             workgroups: self.item_workgroups(width * height),
         }
         .encode(self, encoder);
+    }
+
+    /// The spectra that `spectral_light.wgsl` binds after the image.
+    fn lit_medium_buffers(
+        &self,
+        medium: &SpectralDensity<'_>,
+        illuminant: &[f64],
+    ) -> [wgpu::Buffer; 3] {
+        let (channel_density, base_density) = sanitize_spectral_density(medium);
+        [
+            self.storage_buffer("channel_density", &channel_density),
+            self.storage_buffer("base_density", &base_density),
+            self.storage_buffer("illuminant", &narrow_to_f32(illuminant)),
+        ]
     }
 
     /// Print exposure: buf_a (film density) → buf_b (log_raw_print).
@@ -150,16 +164,17 @@ impl WgpuBackend {
             preflash: print.preflash.map(|v| v as f32),
             _pad: 0.0,
         };
-        let (channel_density, base_density) = sanitize_spectral_density(&print.film);
+        let [channel_density, base_density, illuminant] =
+            self.lit_medium_buffers(&print.film, print.illuminant);
         ComputePass {
             label: "print",
-            shader: include_str!("../../../spektrafilm-shaders/wgsl/print_spectral.wgsl"),
+            shader: wgsl!("workgroup_size", "spectral_light", "print_spectral"),
             params: &self.uniform_buffer("print_params", &params),
             inputs: &[
                 &images.buf_a,
-                &self.storage_buffer("film_cd", &channel_density),
-                &self.storage_buffer("film_bd", &base_density),
-                &self.storage_buffer("print_illu", &narrow_to_f32(print.illuminant)),
+                &channel_density,
+                &base_density,
+                &illuminant,
                 &self.storage_buffer("print_sens", &flatten_without_nan(print.sensitivity)),
             ],
             outputs: &[&images.buf_b],
@@ -199,16 +214,17 @@ impl WgpuBackend {
             columns: std140_columns(scan.xyz_to_rgb),
             bw,
         };
-        let (channel_density, base_density) = sanitize_spectral_density(&scan.medium);
+        let [channel_density, base_density, illuminant] =
+            self.lit_medium_buffers(&scan.medium, scan.illuminant);
         ComputePass {
             label: "scan",
-            shader: include_str!("../../../spektrafilm-shaders/wgsl/scan_spectral.wgsl"),
+            shader: wgsl!("workgroup_size", "spectral_light", "scan_spectral"),
             params: &self.uniform_buffer("scan_params", &params),
             inputs: &[
                 &images.buf_a,
-                &self.storage_buffer("scan_cd", &channel_density),
-                &self.storage_buffer("scan_bd", &base_density),
-                &self.storage_buffer("view_illu", &narrow_to_f32(scan.illuminant)),
+                &channel_density,
+                &base_density,
+                &illuminant,
                 &self.storage_buffer("cmf_x", &CMF_X),
                 &self.storage_buffer("cmf_y", &CMF_Y),
                 &self.storage_buffer("cmf_z", &CMF_Z),

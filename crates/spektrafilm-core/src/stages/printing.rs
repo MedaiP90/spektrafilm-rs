@@ -7,8 +7,8 @@ use spektrafilm_math::image::ImageBuf;
 use spektrafilm_math::pchip3d::prepare_pchip_3d;
 use spektrafilm_math::precision::from_f64;
 use spektrafilm_math::vforce::exp10_inplace;
+use spektrafilm_model::density_curves::max_density;
 
-use crate::color_reference::nanmax_per_channel;
 use crate::params::RuntimeParams;
 use crate::profile::Profile;
 use crate::stages::cmy_lut::{LutRange, apply_pchip_lut, build_lut_grid};
@@ -55,7 +55,7 @@ fn print_spectral_via_lut(
 fn enlarger_lut_range(film: &Profile, params: &RuntimeParams) -> LutRange {
     let gmin = params.film_render.grain.density_min;
     let data_min = [-gmin[0], -gmin[1], -gmin[2]];
-    let mut data_max = nanmax_per_channel(&film.density_curves_f64());
+    let mut data_max = max_density(&film.density_curves_f64());
     // Guard against an all-NaN column (shouldn't happen with real profiles).
     for c in 0..3 {
         if !data_max[c].is_finite() {

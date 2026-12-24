@@ -84,7 +84,7 @@ impl WgpuBackend {
         };
         ComputePass {
             label: "dir_matmul",
-            shader: include_str!("../../../spektrafilm-shaders/wgsl/dir_matmul.wgsl"),
+            shader: wgsl!("workgroup_size", "dir_matmul"),
             params: &self.uniform_buffer("dir_matmul_params", &params),
             inputs: &[&images.buf_a],
             outputs: &[correction],

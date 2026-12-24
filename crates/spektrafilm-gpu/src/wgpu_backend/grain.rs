@@ -4,7 +4,7 @@ use super::WgpuBackend;
 use super::chain_images::ChainImages;
 use super::compute_pass::{ComputePass, vec4};
 use super::gaussian_blur::SeparableBlur;
-use crate::gpu_data::MIN_GRAIN_BLUR_PX;
+use crate::MIN_GRAIN_BLUR_PX;
 
 impl WgpuBackend {
     /// Grain in place on buf_a (density_cmy), with an optional blur. buf_b is
@@ -41,7 +41,7 @@ impl WgpuBackend {
         };
         ComputePass {
             label: "grain",
-            shader: include_str!("../../../spektrafilm-shaders/wgsl/grain.wgsl"),
+            shader: wgsl!("workgroup_size", "random", "grain"),
             params: &self.uniform_buffer("grain_params", &params),
             inputs: &[],
             outputs: &[&images.buf_a],

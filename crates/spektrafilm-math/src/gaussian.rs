@@ -36,11 +36,6 @@ pub struct RecursiveCoefficients {
     pub b3: Scalar,
 }
 
-/// Separable Gaussian blur on an ImageBuf.
-///
-/// Uses FIR convolution for small sigma (<= 3.0) and recursive IIR
-/// (Young-van Vliet) for larger sigma. Each channel is processed independently.
-/// Processes rows in parallel via rayon.
 /// Single-channel 2D Gaussian blur. Same separable FIR (σ ≤ 3) +
 /// Young-van Vliet IIR (σ > 3) dispatch as `gaussian_blur`, just on a
 /// `Vec<Scalar>` of length `w * h`. Used by callers that need
@@ -48,18 +43,19 @@ pub struct RecursiveCoefficients {
 /// independently avoids the 3x-redundant work of blurring a 3-channel
 /// ImageBuf where all channels are identical.
 pub fn gaussian_blur_channel(data: &[Scalar], w: u32, h: u32, sigma: f32) -> Vec<Scalar> {
-    let wu = w as usize;
-    let hu = h as usize;
-    assert_eq!(data.len(), wu * hu);
-    if sigma <= 0.0 {
-        return data.to_vec();
+    assert_eq!(data.len(), w as usize * h as usize);
+    let mut channel = data.to_vec();
+    if sigma > 0.0 {
+        blur_in_place(&mut channel, w as usize, h as usize, from_f32(sigma));
     }
-    let sigma_s = from_f32(sigma);
-    let mut chan = data.to_vec();
-    let mut tmp = vec![ZERO; wu * hu];
-    blur_1d_parallel(&chan, &mut tmp, wu, hu, sigma_s, true);
-    blur_1d_parallel(&tmp, &mut chan, wu, hu, sigma_s, false);
-    chan
+    channel
+}
+
+/// Blur one channel, first along the rows and then along the columns.
+fn blur_in_place(channel: &mut [Scalar], w: usize, h: usize, sigma: Scalar) {
+    let mut rows_blurred = vec![ZERO; w * h];
+    blur_1d_parallel(channel, &mut rows_blurred, w, h, sigma, true);
+    blur_1d_parallel(&rows_blurred, channel, w, h, sigma, false);
 }
 
 /// Gaussians that approximate an exponential: amplitude, and sigma / decay length.
@@ -93,6 +89,10 @@ pub fn exponential_filter_channel(
     result
 }
 
+/// Separable Gaussian blur on an ImageBuf.
+///
+/// Uses FIR convolution for a sigma below 3.0 and recursive IIR
+/// (Young-van Vliet) from there. Each channel is processed independently.
 pub fn gaussian_blur(img: &ImageBuf, sigma: f32) -> ImageBuf {
     if sigma <= 0.0 {
         return img.clone();
@@ -105,13 +105,9 @@ pub fn gaussian_blur(img: &ImageBuf, sigma: f32) -> ImageBuf {
     // Process each channel separately for cache-friendly access
     let mut channels: Vec<Vec<Scalar>> = (0..3).map(|c| img.extract_channel(c)).collect();
 
-    channels.par_iter_mut().for_each(|chan| {
-        // Horizontal pass
-        let mut tmp = vec![ZERO; w * h];
-        blur_1d_parallel(chan, &mut tmp, w, h, sigma_s, true);
-        // Vertical pass
-        blur_1d_parallel(&tmp, chan, w, h, sigma_s, false);
-    });
+    channels
+        .par_iter_mut()
+        .for_each(|channel| blur_in_place(channel, w, h, sigma_s));
 
     let mut out = ImageBuf::new(img.width, img.height);
     for c in 0..3 {
@@ -164,38 +160,22 @@ fn fir_blur_1d(
     let radius = fir_radius(sigma);
     let kernel = make_gaussian_kernel(sigma, radius);
 
-    if horizontal {
-        dst.par_chunks_exact_mut(w)
-            .enumerate()
-            .for_each(|(y, row_dst)| {
-                let row_src = &src[y * w..(y + 1) * w];
-                for x in 0..w {
-                    let mut sum = ZERO;
-                    for (ki, &kv) in kernel.iter().enumerate() {
-                        let sx = (x as isize + ki as isize - radius as isize)
-                            .max(0)
-                            .min(w as isize - 1) as usize;
-                        sum += row_src[sx] * kv;
-                    }
-                    row_dst[x] = sum;
+    // One line of samples: a row, or a column with a stride of one row.
+    let (stride, length) = if horizontal { (1, w) } else { (w, h) };
+    let last = length.saturating_sub(1);
+    dst.par_chunks_exact_mut(w)
+        .enumerate()
+        .for_each(|(y, row_dst)| {
+            for (x, blurred) in row_dst.iter_mut().enumerate() {
+                let (line_start, position) = if horizontal { (y * w, x) } else { (x, y) };
+                let mut sum = ZERO;
+                for (ki, &kv) in kernel.iter().enumerate() {
+                    let sample = (position + ki).saturating_sub(radius).min(last);
+                    sum += src[line_start + sample * stride] * kv;
                 }
-            });
-    } else {
-        dst.par_chunks_exact_mut(w)
-            .enumerate()
-            .for_each(|(y, row_dst)| {
-                for x in 0..w {
-                    let mut sum = ZERO;
-                    for (ki, &kv) in kernel.iter().enumerate() {
-                        let sy = (y as isize + ki as isize - radius as isize)
-                            .max(0)
-                            .min(h as isize - 1) as usize;
-                        sum += src[sy * w + x] * kv;
-                    }
-                    row_dst[x] = sum;
-                }
-            });
-    }
+                *blurred = sum;
+            }
+        });
 }
 
 impl RecursiveCoefficients {

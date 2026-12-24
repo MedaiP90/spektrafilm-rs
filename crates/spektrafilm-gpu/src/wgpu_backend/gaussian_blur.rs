@@ -2,9 +2,9 @@
 
 use spektrafilm_math::image::ImageBuf;
 
-use super::compute_pass::{ComputePass, tile_workgroups};
+use super::compute_pass::{ComputePass, tile_workgroups, vec4};
 use super::{GpuError, WgpuBackend, image_bytes};
-use crate::gpu_data::{blur_kernel, f32_to_scalars, scalars_to_f32};
+use crate::gpu_data::{blur_weights, f32_to_scalars, scalars_to_f32};
 
 /// A blur with a horizontal pass and a vertical pass. `output` can be the same
 /// buffer as `source`, because each pass uses only two of the three buffers.
@@ -21,41 +21,74 @@ pub(super) struct SeparableBlur<'a> {
 
 impl SeparableBlur<'_> {
     pub(super) fn encode(&self, backend: &WgpuBackend, encoder: &mut wgpu::CommandEncoder) {
-        #[repr(C)]
-        #[derive(Copy, Clone, bytemuck::Pod, bytemuck::Zeroable)]
-        struct BlurParams {
-            width: u32,
-            height: u32,
-            radius: u32,
-            _pad: u32,
-        }
-        let (radius, weights) = blur_kernel(self.sigma);
-        let (width, height) = self.size;
-        let params = BlurParams {
-            width,
-            height,
-            radius,
-            _pad: 0,
-        };
-        let params = backend.uniform_buffer("blur_params", &params);
-        let kernel = backend.storage_buffer("blur_kernel", &weights);
-
-        let horizontal = include_str!("../../../spektrafilm-shaders/wgsl/gaussian_blur_h.wgsl");
-        let vertical = include_str!("../../../spektrafilm-shaders/wgsl/gaussian_blur_v.wgsl");
-        for (shader, input, output) in [
-            (horizontal, self.source, self.scratch),
-            (vertical, self.scratch, self.output),
+        let kernel: Vec<_> = blur_weights(self.sigma)
+            .into_iter()
+            .map(|weight| vec4([weight; 3]))
+            .collect();
+        for (vertical, input, output) in [
+            (false, self.source, self.scratch),
+            (true, self.scratch, self.output),
         ] {
-            ComputePass {
+            KernelBlurPass {
                 label: self.label,
-                shader,
-                params: &params,
-                inputs: &[input, &kernel],
-                outputs: &[output],
-                workgroups: tile_workgroups(self.size),
+                size: self.size,
+                kernel: &kernel,
+                vertical,
+                accumulate: false,
+                input,
+                output,
             }
             .encode(backend, encoder);
         }
+    }
+}
+
+/// One axis of a blur with a kernel.
+pub(super) struct KernelBlurPass<'a> {
+    pub(super) label: &'a str,
+    pub(super) size: (u32, u32),
+    /// The weights of the three channels. The length is odd.
+    pub(super) kernel: &'a [[f32; 4]],
+    pub(super) vertical: bool,
+    /// Add to `output`, and do not overwrite it.
+    pub(super) accumulate: bool,
+    pub(super) input: &'a wgpu::Buffer,
+    pub(super) output: &'a wgpu::Buffer,
+}
+
+impl KernelBlurPass<'_> {
+    pub(super) fn encode(&self, backend: &WgpuBackend, encoder: &mut wgpu::CommandEncoder) {
+        #[repr(C)]
+        #[derive(Copy, Clone, bytemuck::Pod, bytemuck::Zeroable)]
+        struct KernelBlurParams {
+            width: u32,
+            height: u32,
+            radius: u32,
+            vertical: u32,
+            accumulate: u32,
+            _pad: [u32; 3],
+        }
+        let (width, height) = self.size;
+        let params = KernelBlurParams {
+            width,
+            height,
+            radius: (self.kernel.len() / 2) as u32,
+            vertical: u32::from(self.vertical),
+            accumulate: u32::from(self.accumulate),
+            _pad: [0; 3],
+        };
+        ComputePass {
+            label: self.label,
+            shader: wgsl!("gaussian_blur"),
+            params: &backend.uniform_buffer("blur_params", &params),
+            inputs: &[
+                self.input,
+                &backend.storage_buffer("blur_kernel", self.kernel.as_flattened()),
+            ],
+            outputs: &[self.output],
+            workgroups: tile_workgroups(self.size),
+        }
+        .encode(backend, encoder);
     }
 }
 

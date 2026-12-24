@@ -166,34 +166,38 @@ pub fn chromatic_adaptation_matrix_f64(src_white: [f64; 3], dst_white: [f64; 3])
     von_kries(src_white, dst_white, &FWD, &INV)
 }
 
+/// Cone matrix `M16` of CIECAM16: XYZ → cone response.
+pub const CAT16: [[f64; 3]; 3] = [
+    [0.401288, 0.650173, -0.051461],
+    [-0.250268, 1.204414, 0.045854],
+    [-0.002079, 0.048952, 0.953127],
+];
+
+/// Inverse of [`CAT16`].
+pub const CAT16_INVERSE: [[f64; 3]; 3] = [
+    [1.8620678550872327, -1.0112546305316843, 0.14918677544445175],
+    [
+        0.3875265432361372,
+        0.6214474419314753,
+        -0.008973985167612516,
+    ],
+    [
+        -0.015841498849333863,
+        -0.03412293802851557,
+        1.0499644368778496,
+    ],
+];
+
 /// CAT16 (Li et al. 2017) von Kries chromatic adaptation. Same form as
-/// `chromatic_adaptation_matrix_f64` (CAT02) but with the CIECAM16 cone
-/// matrix `M16`, which avoids CAT02's cone-primary instabilities around
+/// `chromatic_adaptation_matrix_f64` (CAT02) but with the cone
+/// matrix [`CAT16`], which avoids CAT02's cone-primary instabilities around
 /// blue/violet. Matches colour-science's
 /// `matrix_chromatic_adaptation_VonKries(..., transform="CAT16")`.
 pub fn chromatic_adaptation_matrix_cat16_f64(
     src_white: [f64; 3],
     dst_white: [f64; 3],
 ) -> [[f64; 3]; 3] {
-    const FWD: [[f64; 3]; 3] = [
-        [0.401288, 0.650173, -0.051461],
-        [-0.250268, 1.204414, 0.045854],
-        [-0.002079, 0.048952, 0.953127],
-    ];
-    const INV: [[f64; 3]; 3] = [
-        [1.8620678550872327, -1.0112546305316843, 0.14918677544445175],
-        [
-            0.3875265432361372,
-            0.6214474419314753,
-            -0.008973985167612516,
-        ],
-        [
-            -0.015841498849333863,
-            -0.03412293802851557,
-            1.0499644368778496,
-        ],
-    ];
-    von_kries(src_white, dst_white, &FWD, &INV)
+    von_kries(src_white, dst_white, &CAT16, &CAT16_INVERSE)
 }
 
 /// Shared von Kries adaptation: `inv · diag(dst_lms/src_lms) · fwd`, where

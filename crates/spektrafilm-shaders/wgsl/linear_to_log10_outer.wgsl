@@ -6,21 +6,6 @@ struct Params {
     _pad: vec3<u32>,
 }
 
-@group(0) @binding(0) var<uniform> params: Params;
-@group(0) @binding(1) var<storage, read_write> data: array<f32>;
-
-// The backend lowers this value when the device allows fewer invocations.
-override WORKGROUP_SIZE: u32 = 1024u;
-
-@compute @workgroup_size(WORKGROUP_SIZE)
-fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
-    let idx = gid.x;
-    if idx >= params.n_pixels {
-        return;
-    }
-    let base = idx * 3u;
-    let log10_inv = 1.0 / log(10.0);
-    data[base] = log(max(data[base], 0.0) + 1e-10) * log10_inv;
-    data[base + 1u] = log(max(data[base + 1u], 0.0) + 1e-10) * log10_inv;
-    data[base + 2u] = log(max(data[base + 2u], 0.0) + 1e-10) * log10_inv;
+fn convert(pixel: vec3<f32>) -> vec3<f32> {
+    return log(max(pixel, vec3<f32>(0.0)) + 1e-10) * (1.0 / log(10.0));
 }

@@ -78,19 +78,30 @@ impl SpectraLut {
 /// normalized so that the reference illuminant midgray produces balanced
 /// exposure on the green channel (matching Python's `raw / raw_midgray[1]`).
 pub fn compute_tc_lut(spectra_lut: &SpectraLut, sensitivity: &[[f64; 3]]) -> TcLut {
-    let size = spectra_lut.size;
-    let n_wl = spectra_lut.n_wavelengths.min(sensitivity.len());
+    integrate_spectra(spectra_lut, sensitivity, |spectrum, wl| spectrum[wl] as f64)
+}
+
+/// Sum of `light * sensitivity` over the wavelengths, for each spectrum of `lut`.
+/// `light` gives the light of a spectrum at a wavelength index.
+fn integrate_spectra(
+    lut: &SpectraLut,
+    sensitivity: &[[f64; 3]],
+    light: impl Fn(&[f32], usize) -> f64,
+) -> TcLut {
+    let size = lut.size;
+    let n_wl = lut.n_wavelengths.min(sensitivity.len());
     let channels = 3;
 
     let mut data = vec![0.0f64; size * size * channels];
 
     for i in 0..size {
         for j in 0..size {
-            let spectrum = spectra_lut.spectrum(i, j);
+            let spectrum = lut.spectrum(i, j);
             let mut raw = [0.0f64; 3];
             for wl in 0..n_wl {
+                let light = light(spectrum, wl);
                 for c in 0..3 {
-                    raw[c] += spectrum[wl] as f64 * sensitivity[wl][c];
+                    raw[c] += light * sensitivity[wl][c];
                 }
             }
             let base = (i * size + j) * channels;
@@ -116,36 +127,10 @@ pub fn compute_reflectance_tc_lut(
     sensitivity: &[[f64; 3]],
     illuminant: &[f64],
 ) -> TcLut {
-    let size = reflectance_lut.size;
-    let n_wl = reflectance_lut
-        .n_wavelengths
-        .min(sensitivity.len())
-        .min(illuminant.len());
-    let channels = 3;
-    let mut data = vec![0.0f64; size * size * channels];
-
-    for i in 0..size {
-        for j in 0..size {
-            let spectrum = reflectance_lut.spectrum(i, j);
-            let mut raw = [0.0f64; 3];
-            for wl in 0..n_wl {
-                let lit = spectrum[wl] as f64 * illuminant[wl];
-                for c in 0..3 {
-                    raw[c] += lit * sensitivity[wl][c];
-                }
-            }
-            let base = (i * size + j) * channels;
-            data[base] = raw[0];
-            data[base + 1] = raw[1];
-            data[base + 2] = raw[2];
-        }
-    }
-
-    TcLut {
-        size,
-        channels,
-        data,
-    }
+    let sensitivity = &sensitivity[..sensitivity.len().min(illuminant.len())];
+    integrate_spectra(reflectance_lut, sensitivity, |spectrum, wl| {
+        spectrum[wl] as f64 * illuminant[wl]
+    })
 }
 
 /// Compute the TC LUT with spectral bandpass window (erf4 model).

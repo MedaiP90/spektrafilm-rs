@@ -1,8 +1,8 @@
-// One axis of a separable blur that has its own kernel for each channel.
+// One axis of a separable blur that has a kernel for each channel.
 //
-// A mixture of Gaussians is a sequence of these blurs: the horizontal pass
-// writes to a scratch image, and the vertical pass adds its result to the sum.
-// The vertical kernel includes the weight of the Gaussian in the mixture.
+// The horizontal pass writes to a scratch image, and the vertical pass writes the
+// result. A mixture of Gaussians is a sequence of these blurs: the vertical pass
+// then adds to the sum, and its kernel includes the weight of the Gaussian.
 // Samples outside the image repeat the edge pixel.
 
 struct Params {

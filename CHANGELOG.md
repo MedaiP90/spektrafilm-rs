@@ -90,6 +90,12 @@ version 0.1.2, commit `9dd59b0`.
   - `stages::printing::{expose_calibrated, process_with_calibration}` take `PrintInputs`.
   - `diffusion::apply_halation_um` takes `Halation`, and `grain::apply_grain_to_density` takes `Grain`. `HalationParams::to_model` and `GrainParams::to_model` make them.
   - `couplers::apply_density_correction` takes `DensityCorrection`, and `couplers::compute_exposure_correction` takes `CouplerDiffusion`.
+- Some public functions with the same work are now one function:
+
+  | Before | Now |
+  |---|---|
+  | `density_curves::normalize_density_curves_f64` | `density_curves::normalize_density_curves`, for `f32` and `f64` |
+  | `density_curves::max_density_f64` | `density_curves::max_density`, for `f32` and `f64` |
 
 ### Changes in the image
 

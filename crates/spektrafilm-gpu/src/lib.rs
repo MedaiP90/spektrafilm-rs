@@ -296,6 +296,9 @@ pub struct DirCouplersGpuParams<'a> {
     pub gamma_factor: f64,
 }
 
+/// A narrower grain blur has no visible effect.
+pub const MIN_GRAIN_BLUR_PX: f32 = 0.4;
+
 /// Grain parameters for the GPU-resident Poisson-binomial particle model.
 /// Mirrors `apply_grain_to_density`: per-channel n_particles_per_pixel
 /// already divided by `n_sub_layers`, density_max already includes

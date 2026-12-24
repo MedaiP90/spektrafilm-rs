@@ -91,60 +91,32 @@ pub fn fill_monotone_slopes_1d(values: &[f64], slopes: &mut [f64]) {
     slopes[size - 1] = right;
 }
 
+/// Slopes along one axis of the LUT. `stride` is the distance in `lut` between two
+/// neighbors on that axis.
+fn axis_slopes(lut: &[f64], size: usize, stride: usize) -> Vec<f64> {
+    let mut axis_slopes = vec![0.0f64; lut.len()];
+    let mut line = vec![0.0f64; size];
+    let mut slopes = vec![0.0f64; size];
+    let is_first_on_axis = |index: &usize| (index / stride).is_multiple_of(size);
+    for start in (0..lut.len()).filter(is_first_on_axis) {
+        for (i, value) in line.iter_mut().enumerate() {
+            *value = lut[start + i * stride];
+        }
+        fill_monotone_slopes_1d(&line, &mut slopes);
+        for (i, &slope) in slopes.iter().enumerate() {
+            axis_slopes[start + i * stride] = slope;
+        }
+    }
+    axis_slopes
+}
+
 /// Precompute axis slopes + per-cell bounds for a `size^3 × 3` LUT.
 /// Mirrors Python `prepare_lut_pchip_3d`.
 pub fn prepare_pchip_3d(lut: Vec<f64>, size: usize) -> PreparedPchip3d {
     assert_eq!(lut.len(), size * size * size * 3, "lut length mismatch");
-    let total = size * size * size * 3;
-    let mut slope_x = vec![0.0f64; total];
-    let mut slope_y = vec![0.0f64; total];
-    let mut slope_z = vec![0.0f64; total];
-
-    let mut line = vec![0.0f64; size];
-    let mut slopes = vec![0.0f64; size];
-
-    // Slope along x (axis 0): for each (j, k, c) sweep i.
-    for j in 0..size {
-        for k in 0..size {
-            for c in 0..3 {
-                for i in 0..size {
-                    line[i] = lut[idx4(size, i, j, k, c)];
-                }
-                fill_monotone_slopes_1d(&line, &mut slopes);
-                for i in 0..size {
-                    slope_x[idx4(size, i, j, k, c)] = slopes[i];
-                }
-            }
-        }
-    }
-    // Slope along y (axis 1).
-    for i in 0..size {
-        for k in 0..size {
-            for c in 0..3 {
-                for j in 0..size {
-                    line[j] = lut[idx4(size, i, j, k, c)];
-                }
-                fill_monotone_slopes_1d(&line, &mut slopes);
-                for j in 0..size {
-                    slope_y[idx4(size, i, j, k, c)] = slopes[j];
-                }
-            }
-        }
-    }
-    // Slope along z (axis 2).
-    for i in 0..size {
-        for j in 0..size {
-            for c in 0..3 {
-                for k in 0..size {
-                    line[k] = lut[idx4(size, i, j, k, c)];
-                }
-                fill_monotone_slopes_1d(&line, &mut slopes);
-                for k in 0..size {
-                    slope_z[idx4(size, i, j, k, c)] = slopes[k];
-                }
-            }
-        }
-    }
+    let slope_x = axis_slopes(&lut, size, size * size * 3);
+    let slope_y = axis_slopes(&lut, size, size * 3);
+    let slope_z = axis_slopes(&lut, size, 3);
 
     // Per-cell min/max across the 8 corner values per channel.
     let size_m1 = size.saturating_sub(1).max(1);

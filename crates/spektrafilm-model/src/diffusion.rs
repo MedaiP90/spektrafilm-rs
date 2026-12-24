@@ -1,11 +1,11 @@
 // Halation, optical diffusion, and blur effects.
 
-use std::fmt;
-
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 use spektrafilm_gpu::ComputeBackend;
-use spektrafilm_math::gaussian::{exponential_filter_channel, gaussian_blur_channel};
+use spektrafilm_math::gaussian::{
+    EXPONENTIAL_GAUSSIAN_FIT, exponential_filter_channel, gaussian_blur_channel,
+};
 use spektrafilm_math::image::ImageBuf;
 use spektrafilm_math::interp::interp_clamped;
 use spektrafilm_math::precision::{Scalar, ZERO, from_f32, from_f64};
@@ -252,12 +252,7 @@ impl DiffusionFilterFamily {
     ];
 }
 
-/// Writes the name that the parameter files use.
-impl fmt::Display for DiffusionFilterFamily {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        self.serialize(formatter)
-    }
-}
+crate::display_serde_name!(DiffusionFilterFamily);
 
 /// Diffusion-filter parameters (mirrors core's `DiffusionFilterParams`
 /// without the dependency-inverting type coupling). All values f64.
@@ -507,6 +502,39 @@ fn exp_sum(r: &[f64], lambdas_px: &[f64], weights: &[f64]) -> Vec<f64> {
     total
 }
 
+/// The exponentials of the three parts of the scatter: decay lengths in pixels, and
+/// weights inside each part.
+struct ScatterGroups {
+    core_px: Vec<f64>,
+    core_weights: Vec<f64>,
+    halo_px: Vec<f64>,
+    halo_weights: [Vec<f64>; 3],
+    bloom_px: Vec<f64>,
+    bloom_weights: Vec<f64>,
+}
+
+impl ScatterGroups {
+    /// `halo_warmth` includes the warmth of the filter family.
+    fn new(cfg: &FamilyShape, spatial_scale: f64, pixel_size_um: f64, halo_warmth: f64) -> Self {
+        let spatial_scale = spatial_scale.max(1e-6);
+        let to_px = |lengths_um: Vec<f64>| -> Vec<f64> {
+            let to_px = |length: f64| length * spatial_scale / pixel_size_um;
+            lengths_um.into_iter().map(to_px).collect()
+        };
+        let (core_um, core_weights) = expand_group(&cfg.core, false);
+        let (halo_um, halo_weights) = expand_group(&cfg.halo, false);
+        let (bloom_um, bloom_weights) = expand_group(&cfg.bloom, true);
+        Self {
+            core_px: to_px(core_um),
+            core_weights,
+            halo_px: to_px(halo_um),
+            halo_weights: halo_channel_weights(&halo_weights, halo_warmth),
+            bloom_px: to_px(bloom_um),
+            bloom_weights,
+        }
+    }
+}
+
 /// Core / per-channel halo / bloom radial contributions (family weights
 /// folded in). Mirrors `_radial_components`. `halo_warmth` is the effective
 /// warmth (family base already added by the caller).
@@ -517,31 +545,17 @@ fn radial_components(
     pixel_size_um: f64,
     halo_warmth: f64,
 ) -> (Vec<f64>, [Vec<f64>; 3], Vec<f64>) {
-    let spatial_scale = spatial_scale.max(1e-6);
-    let (core_l, core_w) = expand_group(&cfg.core, false);
-    let (halo_l, halo_w) = expand_group(&cfg.halo, false);
-    let (bloom_l, bloom_w) = expand_group(&cfg.bloom, true);
-    let halo_per_ch = halo_channel_weights(&halo_w, halo_warmth);
-
-    let to_px = |ls: &[f64]| -> Vec<f64> {
-        ls.iter()
-            .map(|&l| l * spatial_scale / pixel_size_um)
-            .collect()
-    };
-    let core_px = to_px(&core_l);
-    let halo_px = to_px(&halo_l);
-    let bloom_px = to_px(&bloom_l);
-
-    let mut core = exp_sum(r, &core_px, &core_w);
+    let groups = ScatterGroups::new(cfg, spatial_scale, pixel_size_um, halo_warmth);
+    let mut core = exp_sum(r, &groups.core_px, &groups.core_weights);
     for v in &mut core {
         *v *= cfg.w_c;
     }
-    let mut bloom = exp_sum(r, &bloom_px, &bloom_w);
+    let mut bloom = exp_sum(r, &groups.bloom_px, &groups.bloom_weights);
     for v in &mut bloom {
         *v *= cfg.w_b;
     }
     let halo = std::array::from_fn(|c| {
-        let mut h = exp_sum(r, &halo_px, &halo_per_ch[c]);
+        let mut h = exp_sum(r, &groups.halo_px, &groups.halo_weights[c]);
         for v in &mut h {
             *v *= cfg.w_h;
         }
@@ -602,6 +616,17 @@ pub fn apply_diffusion_filter(
     }
 }
 
+/// The scattered fraction of the light and the shape of the scatter. `None` if the
+/// filter has no effect.
+fn scatter_shape(df: &DiffusionFilter) -> Option<(f64, FamilyShape)> {
+    if df.strength <= 0.0 || df.spatial_scale <= 0.0 {
+        return None;
+    }
+    let base = family_shape(df.family);
+    let p_s = strength_to_scatter(df.strength, base.total_gain);
+    (p_s > 0.0).then(|| (p_s, resolve_family_cfg(base, df)))
+}
+
 /// Apply a lens diffusion-filter PSF to an RGB image. Port of Python's
 /// `apply_diffusion_filter_um`. Returns the input unchanged when the filter
 /// is effectively a no-op (strength/spatial_scale ≤ 0 or p_s ≤ 0).
@@ -611,15 +636,9 @@ pub fn apply_diffusion_filter_um(
     df: &DiffusionFilter,
     pixel_size_um: f64,
 ) -> ImageBuf {
-    if df.strength <= 0.0 || df.spatial_scale <= 0.0 {
+    let Some((p_s, cfg)) = scatter_shape(df) else {
         return image.clone();
-    }
-    let base = family_shape(df.family);
-    let p_s = strength_to_scatter(df.strength, base.total_gain);
-    if p_s <= 0.0 {
-        return image.clone();
-    }
-    let cfg = resolve_family_cfg(base, df);
+    };
 
     let w = image.width as usize;
     let h = image.height as usize;
@@ -766,9 +785,6 @@ fn upsample_bilinear(
 /// factor is `ceil(σ_max / SIGMA_CAP)` so every blur stays at or below it.
 const DIFFUSION_SIGMA_CAP: f64 = 32.0;
 
-/// 3-Gaussian fit of a 2D exponential (matches `exponential_filter_channel`).
-const DIFFUSION_EXP_FIT: [(f64, f64); 3] = [(0.1633, 0.5360), (0.6496, 1.5236), (0.1870, 2.7684)];
-
 /// Decompose the (resolved) diffusion PSF into Gaussian blur components.
 /// Returns parallel vectors of (full-resolution σ in px, per-channel
 /// coefficient); each PSF sub-component exponential contributes 3 Gaussians.
@@ -778,42 +794,50 @@ fn diffusion_components(
     df: &DiffusionFilter,
     pixel_size_um: f64,
 ) -> (Vec<f64>, Vec<[f64; 3]>) {
-    let spatial_scale = df.spatial_scale.max(1e-6);
-    let (core_l, core_w) = expand_group(&cfg.core, false);
-    let (halo_l, halo_w) = expand_group(&cfg.halo, false);
-    let (bloom_l, bloom_w) = expand_group(&cfg.bloom, true);
     let effective_warmth = cfg.halo_warmth_base + df.halo_warmth;
-    let halo_per_ch = halo_channel_weights(&halo_w, effective_warmth);
+    let groups = ScatterGroups::new(cfg, df.spatial_scale, pixel_size_um, effective_warmth);
 
-    let to_px = |l: f64| l * spatial_scale / pixel_size_um;
     let mut sigmas: Vec<f64> = Vec::new();
     let mut coeffs: Vec<[f64; 3]> = Vec::new();
-    let mut push = |lambda: f64, cc: [f64; 3]| {
-        let lpx = to_px(lambda);
-        for (amp, ratio) in DIFFUSION_EXP_FIT {
+    let mut push = |lpx: f64, cc: [f64; 3]| {
+        for (amp, ratio) in EXPONENTIAL_GAUSSIAN_FIT {
             sigmas.push(ratio * lpx);
             coeffs.push([cc[0] * amp, cc[1] * amp, cc[2] * amp]);
         }
     };
-    for (k, &lam) in core_l.iter().enumerate() {
-        let c = cfg.w_c * core_w[k];
-        push(lam, [c, c, c]);
+    for (k, &lpx) in groups.core_px.iter().enumerate() {
+        let c = cfg.w_c * groups.core_weights[k];
+        push(lpx, [c, c, c]);
     }
-    for (k, &lam) in bloom_l.iter().enumerate() {
-        let c = cfg.w_b * bloom_w[k];
-        push(lam, [c, c, c]);
+    for (k, &lpx) in groups.bloom_px.iter().enumerate() {
+        let c = cfg.w_b * groups.bloom_weights[k];
+        push(lpx, [c, c, c]);
     }
-    for (k, &lam) in halo_l.iter().enumerate() {
+    for (k, &lpx) in groups.halo_px.iter().enumerate() {
         push(
-            lam,
+            lpx,
             [
-                cfg.w_h * halo_per_ch[0][k],
-                cfg.w_h * halo_per_ch[1][k],
-                cfg.w_h * halo_per_ch[2][k],
+                cfg.w_h * groups.halo_weights[0][k],
+                cfg.w_h * groups.halo_weights[1][k],
+                cfg.w_h * groups.halo_weights[2][k],
             ],
         );
     }
     (sigmas, coeffs)
+}
+
+/// The components for an image that is `d` times smaller: `d`, the sigmas in pixels
+/// of the small image, and the coefficients. `d` keeps the largest sigma below the cap.
+fn working_components(
+    cfg: &FamilyShape,
+    df: &DiffusionFilter,
+    pixel_size_um: f64,
+) -> (usize, Vec<f32>, Vec<[f64; 3]>) {
+    let (sigmas, coeffs) = diffusion_components(cfg, df, pixel_size_um);
+    let sigma_max = sigmas.iter().cloned().fold(0.0f64, f64::max);
+    let d = ((sigma_max / DIFFUSION_SIGMA_CAP).ceil() as usize).max(1);
+    let working_sigmas = sigmas.iter().map(|&s| (s / d as f64) as f32).collect();
+    (d, working_sigmas, coeffs)
 }
 
 /// Build the GPU-resident diffusion plan (downsample factor, working dims,
@@ -827,25 +851,15 @@ pub fn diffusion_gpu_plan(
     width: u32,
     height: u32,
 ) -> Option<spektrafilm_gpu::DiffusionGpuPlan> {
-    if df.strength <= 0.0 || df.spatial_scale <= 0.0 {
-        return None;
-    }
-    let base = family_shape(df.family);
-    let p_s = strength_to_scatter(df.strength, base.total_gain);
-    if p_s <= 0.0 {
-        return None;
-    }
-    let cfg = resolve_family_cfg(base, df);
-    let (sigmas_full, coeffs) = diffusion_components(&cfg, df, pixel_size_um);
-    let sigma_max = sigmas_full.iter().cloned().fold(0.0f64, f64::max);
-    let d = ((sigma_max / DIFFUSION_SIGMA_CAP).ceil() as usize).max(1);
+    let (p_s, cfg) = scatter_shape(df)?;
+    let (d, sigmas, coeffs) = working_components(&cfg, df, pixel_size_um);
 
     Some(spektrafilm_gpu::DiffusionGpuPlan {
         d: d as u32,
         small_w: (width as usize).div_ceil(d) as u32,
         small_h: (height as usize).div_ceil(d) as u32,
         p_s: p_s as f32,
-        sigmas: sigmas_full.iter().map(|&s| (s / d as f64) as f32).collect(),
+        sigmas,
         coeffs: coeffs
             .iter()
             .map(|c| [c[0] as f32, c[1] as f32, c[2] as f32])
@@ -873,27 +887,16 @@ pub fn apply_diffusion_filter_blur(
     pixel_size_um: f64,
     backend: &dyn ComputeBackend,
 ) -> ImageBuf {
-    if df.strength <= 0.0 || df.spatial_scale <= 0.0 {
+    let Some((p_s, cfg)) = scatter_shape(df) else {
         return image.clone();
-    }
-    let base = family_shape(df.family);
-    let p_s = strength_to_scatter(df.strength, base.total_gain);
-    if p_s <= 0.0 {
-        return image.clone();
-    }
-    let cfg = resolve_family_cfg(base, df);
-    let (sigmas_full, coeffs) = diffusion_components(&cfg, df, pixel_size_um);
-
-    // Downsample factor so the largest σ at working resolution ≤ the cap.
-    let sigma_max = sigmas_full.iter().cloned().fold(0.0f64, f64::max);
-    let d = ((sigma_max / DIFFUSION_SIGMA_CAP).ceil() as usize).max(1);
+    };
+    let (d, sigmas_work, coeffs) = working_components(&cfg, df, pixel_size_um);
 
     let work = if d > 1 {
         downsample_area(image, d)
     } else {
         image.clone()
     };
-    let sigmas_work: Vec<f32> = sigmas_full.iter().map(|&s| (s / d as f64) as f32).collect();
     let blurs = backend.gaussian_blur_multi(&work, &sigmas_work);
 
     // Accumulate the scattered field at working resolution.

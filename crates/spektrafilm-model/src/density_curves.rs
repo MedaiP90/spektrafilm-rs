@@ -2,6 +2,8 @@
 ///
 /// Maps log exposure → density for each CMY channel using the
 /// per-profile density curve tables.
+use std::ops::Sub;
+
 use spektrafilm_math::image::ImageBuf;
 use spektrafilm_math::interp;
 
@@ -25,63 +27,40 @@ pub fn interpolate_exposure_to_density_f64(
     }
 }
 
-/// f64 variant — normalize density curves by subtracting the per-channel minimum.
-pub fn normalize_density_curves_f64(curves: &[[f64; 3]]) -> Vec<[f64; 3]> {
-    let mut min = [f64::INFINITY; 3];
-    for row in curves {
-        for c in 0..3 {
-            if row[c].is_finite() && row[c] < min[c] {
-                min[c] = row[c];
-            }
-        }
-    }
-    curves
-        .iter()
-        .map(|row| [row[0] - min[0], row[1] - min[1], row[2] - min[2]])
-        .collect()
-}
-
 /// Normalize density curves by subtracting the per-channel minimum.
-pub fn normalize_density_curves(curves: &[[f32; 3]]) -> Vec<[f32; 3]> {
-    let mut min = [f32::INFINITY; 3];
-    for row in curves {
-        for c in 0..3 {
-            if row[c].is_finite() && row[c] < min[c] {
-                min[c] = row[c];
-            }
-        }
-    }
+pub fn normalize_density_curves<T>(curves: &[[T; 3]]) -> Vec<[T; 3]>
+where
+    T: Copy + From<f32> + Into<f64> + PartialOrd + Sub<Output = T>,
+{
+    let min = channel_extreme(curves, f32::INFINITY, |value, min| value < min);
     curves
         .iter()
         .map(|row| [row[0] - min[0], row[1] - min[1], row[2] - min[2]])
         .collect()
 }
 
-/// Get max density per channel from curves.
-pub fn max_density(curves: &[[f32; 3]]) -> [f32; 3] {
-    let mut max = [f32::NEG_INFINITY; 3];
-    for row in curves {
-        for c in 0..3 {
-            if row[c].is_finite() && row[c] > max[c] {
-                max[c] = row[c];
-            }
-        }
-    }
-    max
+/// Get max density per channel from curves. The grain uses the f64 curves, as Python does.
+pub fn max_density<T>(curves: &[[T; 3]]) -> [T; 3]
+where
+    T: Copy + From<f32> + Into<f64> + PartialOrd,
+{
+    channel_extreme(curves, f32::NEG_INFINITY, |value, max| value > max)
 }
 
-/// Get max density per channel from f64 curves — Python parity for grain
-/// which reads the profile's f64 `density_curves` directly.
-pub fn max_density_f64(curves: &[[f64; 3]]) -> [f64; 3] {
-    let mut max = [f64::NEG_INFINITY; 3];
+/// The finite value of each channel that `is_better` than all others, or `start`.
+fn channel_extreme<T>(curves: &[[T; 3]], start: f32, is_better: fn(T, T) -> bool) -> [T; 3]
+where
+    T: Copy + From<f32> + Into<f64>,
+{
+    let mut extreme = [T::from(start); 3];
     for row in curves {
-        for c in 0..3 {
-            if row[c].is_finite() && row[c] > max[c] {
-                max[c] = row[c];
+        for (extreme, &value) in extreme.iter_mut().zip(row) {
+            if value.into().is_finite() && is_better(value, *extreme) {
+                *extreme = value;
             }
         }
     }
-    max
+    extreme
 }
 
 #[cfg(test)]

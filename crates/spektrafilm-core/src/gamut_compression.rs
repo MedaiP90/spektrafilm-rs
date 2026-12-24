@@ -18,7 +18,7 @@
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, OnceLock};
 
-use spektrafilm_math::colorspace::{self, ColorSpace};
+use spektrafilm_math::colorspace::{self, CAT16, CAT16_INVERSE, ColorSpace};
 use spektrafilm_math::matrix::matrix_vector_product;
 
 use crate::params::{OutputGamutAlgorithm, OutputGamutCompressParams};
@@ -439,24 +439,6 @@ impl OutputGamutCompress {
 // per-pixel path is the CIECAM16 forward/inverse + the Luo 2006 UCS transform.
 // XYZ here is at Y=1; CIECAM16 works in the Y=100 domain, hence the ×/÷100.
 // ─────────────────────────────────────────────────────────────────────────
-const CAM16_M16: [[f64; 3]; 3] = [
-    [0.401288, 0.650173, -0.051461],
-    [-0.250268, 1.204414, 0.045854],
-    [-0.002079, 0.048952, 0.953127],
-];
-const CAM16_M16I: [[f64; 3]; 3] = [
-    [1.8620678550872327, -1.0112546305316843, 0.14918677544445175],
-    [
-        0.3875265432361372,
-        0.6214474419314753,
-        -0.008973985167612516,
-    ],
-    [
-        -0.015841498849333863,
-        -0.03412293802851557,
-        1.0499644368778496,
-    ],
-];
 const CAM16_D_RGB: [f64; 3] = [1.0228770275436545, 0.9852074782801457, 0.9285450586783286];
 const CAM16_F_L: f64 = 0.6839903845696502;
 const CAM16_N: f64 = 0.2;
@@ -499,7 +481,7 @@ fn cam16_padc_inverse(rgb: [f64; 3]) -> [f64; 3] {
 /// XYZ (Y=1) → CAM16-UCS `(Jp, ap, bp)`.
 fn xyz_to_cam16ucs(xyz: [f64; 3]) -> [f64; 3] {
     let xyz100 = [xyz[0] * 100.0, xyz[1] * 100.0, xyz[2] * 100.0];
-    let rgb = matrix_vector_product(&CAM16_M16, xyz100);
+    let rgb = matrix_vector_product(&CAT16, xyz100);
     let rgb_c = [
         rgb[0] * CAM16_D_RGB[0],
         rgb[1] * CAM16_D_RGB[1],
@@ -562,7 +544,7 @@ fn cam16ucs_to_xyz(jab: [f64; 3]) -> [f64; 3] {
         rgb_c[1] / CAM16_D_RGB[1],
         rgb_c[2] / CAM16_D_RGB[2],
     ];
-    let xyz100 = matrix_vector_product(&CAM16_M16I, rgb);
+    let xyz100 = matrix_vector_product(&CAT16_INVERSE, rgb);
     [xyz100[0] / 100.0, xyz100[1] / 100.0, xyz100[2] / 100.0]
 }
 

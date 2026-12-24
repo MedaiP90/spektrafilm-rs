@@ -12,9 +12,6 @@ use crate::{
 /// Density added at a wavelength without data. `pow(10, -density)` is then 0.
 const OPAQUE_DENSITY: f32 = 1000.0;
 
-/// A narrower grain blur has no visible effect.
-pub(crate) const MIN_GRAIN_BLUR_PX: f32 = 0.4;
-
 /// FIR Gaussian-blur half-width `ceil(3σ)`, hard-capped so a pathological σ
 /// can never build a multi-thousand-tap kernel that hangs the GPU (a
 /// monster kernel froze the display once). Callers that need a blur wider
@@ -205,13 +202,12 @@ pub(crate) fn sanitize_spectral_density(density: &SpectralDensity<'_>) -> (Vec<f
     (flatten_without_nan(density.channels), base)
 }
 
-/// Radius and weights of the blur kernel of the shaders. The `2 * radius + 1`
-/// weights have a sum of 1.
-pub(crate) fn blur_kernel(sigma: f32) -> (u32, Vec<f32>) {
+/// Weights of the blur kernel of the shaders, from `-radius` to `radius`. They have a
+/// sum of 1.
+pub(crate) fn blur_weights(sigma: f32) -> Vec<f32> {
     let sigma = sigma.max(MIN_BLUR_SIGMA);
-    let kernel_radius = ((3.0 * sigma).ceil() as u32).min(MAX_BLUR_RADIUS);
     let two_sigma_sq = 2.0 * f64::from(sigma) * f64::from(sigma);
-    let radius = kernel_radius as i32;
+    let radius = ((3.0 * sigma).ceil() as u32).min(MAX_BLUR_RADIUS) as i32;
     let kernel: Vec<f64> = (-radius..=radius)
         .map(|offset| {
             let x = f64::from(offset);
@@ -219,8 +215,7 @@ pub(crate) fn blur_kernel(sigma: f32) -> (u32, Vec<f32>) {
         })
         .collect();
     let sum: f64 = kernel.iter().sum();
-    let weights = kernel.into_iter().map(|v| (v / sum) as f32).collect();
-    (kernel_radius, weights)
+    kernel.into_iter().map(|v| (v / sum) as f32).collect()
 }
 
 /// Detects whether a 1D sequence is uniformly spaced (within tight tolerance).

@@ -57,7 +57,7 @@ impl WgpuBackend {
         };
         ComputePass {
             label: "glare_noise",
-            shader: include_str!("../../../spektrafilm-shaders/wgsl/glare_gen.wgsl"),
+            shader: wgsl!("workgroup_size", "random", "glare_gen"),
             params: &self.uniform_buffer("glare_noise_params", &params),
             inputs: &[],
             outputs: &[amount],
@@ -88,7 +88,7 @@ impl WgpuBackend {
         };
         ComputePass {
             label: "glare_apply",
-            shader: include_str!("../../../spektrafilm-shaders/wgsl/glare_apply.wgsl"),
+            shader: wgsl!("workgroup_size", "glare_apply"),
             params: &self.uniform_buffer("glare_apply_params", &params),
             inputs: &[amount],
             outputs: &[&images.buf_b],

@@ -1,4 +1,4 @@
-use crate::precision::{Scalar, ZERO};
+use crate::precision::{Scalar, ZERO, from_f64};
 use rayon::prelude::*;
 
 /// Contiguous HxWx3 image buffer, row-major, channel-interleaved.
@@ -9,6 +9,10 @@ pub struct ImageBuf {
     pub width: u32,
     pub height: u32,
     pub data: Vec<Scalar>,
+}
+
+fn convert_pixel(px: &[Scalar], convert: impl Fn([f64; 3]) -> [f64; 3]) -> [Scalar; 3] {
+    convert([px[0] as f64, px[1] as f64, px[2] as f64]).map(from_f64)
 }
 
 impl ImageBuf {
@@ -62,6 +66,22 @@ impl ImageBuf {
 
     pub fn par_pixels_mut(&mut self) -> rayon::slice::ChunksExactMut<'_, Scalar> {
         self.data.par_chunks_exact_mut(3)
+    }
+
+    /// A new image with `convert` applied to each pixel in f64.
+    pub fn mapped_pixels(&self, convert: impl Fn([f64; 3]) -> [f64; 3] + Sync) -> ImageBuf {
+        let mut mapped = ImageBuf::new(self.width, self.height);
+        mapped
+            .par_pixels_mut()
+            .zip(self.data.par_chunks_exact(3))
+            .for_each(|(out, px)| out.copy_from_slice(&convert_pixel(px, &convert)));
+        mapped
+    }
+
+    /// Apply `convert` to each pixel in f64.
+    pub fn map_pixels(&mut self, convert: impl Fn([f64; 3]) -> [f64; 3] + Sync) {
+        self.par_pixels_mut()
+            .for_each(|px| px.copy_from_slice(&convert_pixel(px, &convert)));
     }
 
     pub fn rows(&self) -> impl Iterator<Item = &[Scalar]> {

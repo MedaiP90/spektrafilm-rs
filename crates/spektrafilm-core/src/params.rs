@@ -3,8 +3,6 @@
 //! Mirrors Python `params_schema.py`. Every field has a sensible default
 //! matching the Python implementation.
 
-use std::fmt;
-
 use serde::{Deserialize, Serialize};
 
 pub use spektrafilm_model::diffusion::DiffusionFilterFamily;
@@ -36,13 +34,6 @@ impl AutoExposureMethod {
     ];
 }
 
-/// Writes the name that the parameter files use.
-impl fmt::Display for AutoExposureMethod {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        self.serialize(formatter)
-    }
-}
-
 /// The method that converts RGB to film exposure.
 #[derive(Copy, Clone, Debug, Default, Eq, PartialEq, Deserialize, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -63,13 +54,6 @@ impl RgbToRawMethod {
     ];
 }
 
-/// Writes the name that the parameter files use.
-impl fmt::Display for RgbToRawMethod {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        self.serialize(formatter)
-    }
-}
-
 /// The compression of input colors that are out of the spectral locus.
 #[derive(Copy, Clone, Debug, Default, Eq, PartialEq, Deserialize, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -83,13 +67,6 @@ pub enum InputGamutAlgorithm {
 impl InputGamutAlgorithm {
     /// All algorithms, in the order for a menu.
     pub const ALL: [Self; 2] = [Self::Off, Self::Xy];
-}
-
-/// Writes the name that the parameter files use.
-impl fmt::Display for InputGamutAlgorithm {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        self.serialize(formatter)
-    }
 }
 
 /// The compression of scanned colors that are out of the output color space.
@@ -116,12 +93,12 @@ impl OutputGamutAlgorithm {
     ];
 }
 
-/// Writes the name that the parameter files use.
-impl fmt::Display for OutputGamutAlgorithm {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        self.serialize(formatter)
-    }
-}
+spektrafilm_model::display_serde_name!(
+    AutoExposureMethod,
+    RgbToRawMethod,
+    InputGamutAlgorithm,
+    OutputGamutAlgorithm,
+);
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DiffusionFilterParams {

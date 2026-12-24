@@ -34,7 +34,7 @@ impl WgpuBackend {
         let maximum = self.encode_maximum(encoder, &images.buf_b, n_values);
         ComputePass {
             label: "highlight_boost",
-            shader: include_str!("../../../spektrafilm-shaders/wgsl/highlight_boost.wgsl"),
+            shader: wgsl!("workgroup_size", "highlight_boost"),
             params: &self.uniform_buffer("highlight_boost_params", &params),
             inputs: &[&maximum],
             outputs: &[&images.buf_b],
@@ -59,7 +59,7 @@ impl WgpuBackend {
             );
             ComputePass {
                 label: "highlight_reduce",
-                shader: include_str!("../../../spektrafilm-shaders/wgsl/max_reduce.wgsl"),
+                shader: wgsl!("max_reduce"),
                 params: &self
                     .uniform_buffer("highlight_reduce_params", &CountParams::new(n_values)),
                 inputs: &[&values],

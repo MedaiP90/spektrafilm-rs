@@ -23,17 +23,10 @@ struct Params {
 }
 
 @group(0) @binding(0) var<uniform> params: Params;
-@group(0) @binding(1) var<storage, read> density_cmy: array<f32>;        // [H*W*3]
-@group(0) @binding(2) var<storage, read> channel_density: array<f32>;    // [N_WL*3]
-@group(0) @binding(3) var<storage, read> base_density: array<f32>;       // [N_WL]
-@group(0) @binding(4) var<storage, read> illuminant: array<f32>;         // [N_WL]
 @group(0) @binding(5) var<storage, read> cmf_x: array<f32>;             // [N_WL]
 @group(0) @binding(6) var<storage, read> cmf_y: array<f32>;             // [N_WL]
 @group(0) @binding(7) var<storage, read> cmf_z: array<f32>;             // [N_WL]
 @group(0) @binding(8) var<storage, read_write> output_rgb: array<f32>;  // [H*W*3]
-
-// The backend lowers this value when the device allows fewer invocations.
-override WORKGROUP_SIZE: u32 = 1024u;
 
 @compute @workgroup_size(WORKGROUP_SIZE)
 fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
@@ -44,24 +37,12 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     }
 
     let base = pixel_idx * 3u;
-    let cmy_r = density_cmy[base];
-    let cmy_g = density_cmy[base + 1u];
-    let cmy_b = density_cmy[base + 2u];
+    let cmy = vec3<f32>(density_cmy[base], density_cmy[base + 1u], density_cmy[base + 2u]);
 
     var xyz = vec3<f32>(0.0, 0.0, 0.0);
 
     for (var wl = 0u; wl < params.n_wavelengths; wl++) {
-        let cd_base = wl * 3u;
-        // Same NaN handling as print_spectral — guard inputs before pow/multiply.
-        let cd_r = channel_density[cd_base];
-        let cd_g = channel_density[cd_base + 1u];
-        let cd_b = channel_density[cd_base + 2u];
-        let bd = base_density[wl];
-        if cd_r != cd_r || cd_g != cd_g || cd_b != cd_b || bd != bd {
-            continue;
-        }
-        let d = cmy_r * cd_r + cmy_g * cd_g + cmy_b * cd_b + bd;
-        let light = pow(10.0, -d) * illuminant[wl];
+        let light = transmitted_light(cmy, wl);
         xyz.x += light * cmf_x[wl];
         xyz.y += light * cmf_y[wl];
         xyz.z += light * cmf_z[wl];

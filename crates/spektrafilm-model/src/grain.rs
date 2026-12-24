@@ -2,7 +2,7 @@
 // Poisson-binomial particle model with dye cloud blur and lognormal micro-structure.
 
 use rayon::prelude::*;
-use spektrafilm_gpu::ComputeBackend;
+use spektrafilm_gpu::{ComputeBackend, MIN_GRAIN_BLUR_PX};
 use spektrafilm_math::gaussian;
 use spektrafilm_math::image::ImageBuf;
 use spektrafilm_math::precision::{Scalar, ZERO, from_f64};
@@ -69,7 +69,7 @@ pub fn layer_particle_model(
         *slot = from_f64((developed as f64) * od_particle * sat_arr[i]);
     }
 
-    if blur_particle > 0.4 {
+    if blur_particle > MIN_GRAIN_BLUR_PX {
         // Match Python: `sigma = blur_particle * np.sqrt(od_particle)`
         // — keep the multiplication in f64 and narrow at the end.
         let sigma = (blur_particle as f64 * od_particle.sqrt()) as f32;
@@ -123,7 +123,7 @@ pub fn apply_grain_to_density(
 
     // Final blur — typically a few px sigma at 1–6 MP, big enough that the
     // GPU separable kernel wins.
-    if grain.blur > 0.4 {
+    if grain.blur > MIN_GRAIN_BLUR_PX {
         let t = Instant::now();
         out = backend.gaussian_blur(&out, grain.blur);
         print_stage_timing(stage_timings, "grain.final_blur", t);

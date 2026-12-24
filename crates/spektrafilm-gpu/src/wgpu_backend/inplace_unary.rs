@@ -10,7 +10,7 @@ impl WgpuBackend {
         self.encode_in_place(
             encoder,
             images,
-            include_str!("../../../spektrafilm-shaders/wgsl/log10_inplace.wgsl"),
+            wgsl!("workgroup_size", "convert_in_place", "log10_inplace"),
             &CountParams::new(images.n_pixels()),
         );
     }
@@ -32,7 +32,7 @@ impl WgpuBackend {
         self.encode_in_place(
             encoder,
             images,
-            include_str!("../../../spektrafilm-shaders/wgsl/log_to_linear_scaled.wgsl"),
+            wgsl!("workgroup_size", "convert_in_place", "log_to_linear_scaled"),
             &Params {
                 n_pixels: images.n_pixels(),
                 scale,
@@ -50,7 +50,11 @@ impl WgpuBackend {
         self.encode_in_place(
             encoder,
             images,
-            include_str!("../../../spektrafilm-shaders/wgsl/linear_to_log10_outer.wgsl"),
+            wgsl!(
+                "workgroup_size",
+                "convert_in_place",
+                "linear_to_log10_outer"
+            ),
             &CountParams::new(images.n_pixels()),
         );
     }
@@ -72,7 +76,7 @@ impl WgpuBackend {
         self.encode_in_place(
             encoder,
             images,
-            include_str!("../../../spektrafilm-shaders/wgsl/post_scan.wgsl"),
+            wgsl!("workgroup_size", "convert_in_place", "post_scan"),
             &Params {
                 n_pixels: images.n_pixels(),
                 output_cctf_encoding: u32::from(output_cctf_encoding),

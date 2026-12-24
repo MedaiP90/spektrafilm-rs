@@ -18,6 +18,27 @@ use spektrafilm_math::matrix::matrix_vector_product;
 use spektrafilm_math::spectral::{Illuminant, MID_GRAY, TcLut, find_illuminant};
 use spektrafilm_math::timing::{print_stage_timing, stage_timings_enabled};
 
+/// Resize `image` by `factor` (bicubic), as Python's
+/// `ResizingService.crop_and_rescale` does. `None` if the size does not change.
+pub fn resized(image: &ImageBuf, factor: f32) -> Option<ImageBuf> {
+    use rayon::prelude::*;
+    use spektrafilm_math::precision::{Scalar, from_f32, to_f32};
+    if factor <= 0.0 || (factor - 1.0).abs() < 1e-6 {
+        return None;
+    }
+    let new_w = (((image.width as f32) * factor).round() as u32).max(1);
+    let new_h = (((image.height as f32) * factor).round() as u32).max(1);
+    if new_w == image.width && new_h == image.height {
+        return None;
+    }
+    let f32buf: Vec<f32> = image.data.par_iter().map(|&v| to_f32(v)).collect();
+    let src = image::ImageBuffer::<image::Rgb<f32>, _>::from_raw(image.width, image.height, f32buf)
+        .expect("ImageBuf dims match its data length");
+    let dst = image::imageops::resize(&src, new_w, new_h, image::imageops::FilterType::CatmullRom);
+    let data: Vec<Scalar> = dst.into_raw().into_par_iter().map(from_f32).collect();
+    Some(ImageBuf::from_data(new_w, new_h, data))
+}
+
 /// Diagnostic helper: when env var `$var` is set, dump the image's f64
 /// pixel data to that path as a raw little-endian f64 blob. Used to
 /// bisect the Python ↔ Rust drift one stage at a time without
@@ -668,34 +689,19 @@ impl Pipeline {
         }
     }
 
-    /// Resize the working image by `io.upscale_factor` (bicubic), mirroring
-    /// Python's `ResizingService.crop_and_rescale`. No-op at factor 1.0.
-    /// Lets callers trade resolution for speed (the whole pipeline, and the
-    /// diffusion-filter kernel, scale with the image).
+    /// Resize the working image by `io.upscale_factor`. This lets callers trade
+    /// resolution for speed (the whole pipeline, and the diffusion-filter kernel,
+    /// scale with the image).
     fn rescale_working(&self, image: ImageBuf) -> ImageBuf {
-        use spektrafilm_math::precision::{Scalar, from_f32, to_f32};
-        let uf = self.params.io.upscale_factor;
-        if uf <= 0.0 || (uf - 1.0).abs() < 1e-6 {
+        let Some(resized) = resized(&image, self.params.io.upscale_factor) else {
             return image;
-        }
-        let new_w = (((image.width as f32) * uf).round() as u32).max(1);
-        let new_h = (((image.height as f32) * uf).round() as u32).max(1);
-        if new_w == image.width && new_h == image.height {
-            return image;
-        }
-        let f32buf: Vec<f32> = image.data.iter().map(|&v| to_f32(v)).collect();
-        let src =
-            image::ImageBuffer::<image::Rgb<f32>, _>::from_raw(image.width, image.height, f32buf)
-                .expect("ImageBuf dims match its data length");
-        let dst =
-            image::imageops::resize(&src, new_w, new_h, image::imageops::FilterType::CatmullRom);
-        let data: Vec<Scalar> = dst.into_raw().into_iter().map(from_f32).collect();
+        };
         tracing::info!(
             from = format!("{}x{}", image.width, image.height),
-            to = format!("{new_w}x{new_h}"),
+            to = format!("{}x{}", resized.width, resized.height),
             "pipeline: rescaled working image"
         );
-        ImageBuf::from_data(new_w, new_h, data)
+        resized
     }
 
     /// After the GPU fast path returns linear RGB, apply sRGB encoding + clip

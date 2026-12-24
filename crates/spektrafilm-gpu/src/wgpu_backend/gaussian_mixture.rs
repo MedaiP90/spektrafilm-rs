@@ -9,6 +9,7 @@ use spektrafilm_math::precision::to_f32;
 use super::WgpuBackend;
 use super::chain_images::ChainImages;
 use super::compute_pass::{ComputePass, vec4};
+use super::gaussian_blur::KernelBlurPass;
 
 /// Workgroup size of `recursive_gaussian_blur.wgsl`, in image lines.
 const LINES_PER_WORKGROUP: u32 = 64;
@@ -48,21 +49,10 @@ pub(super) struct MixtureBuffers<'a> {
     pub(super) blurred: &'a wgpu::Buffer,
 }
 
-/// Factors of `target = keep * target + gain * blurred`, for each channel.
+/// Factors of `target = keep * target + gain * source`, for each channel.
 pub(super) struct Blend {
     pub(super) keep: [f32; 3],
     pub(super) gain: [f32; 3],
-}
-
-#[repr(C)]
-#[derive(Copy, Clone, bytemuck::Pod, bytemuck::Zeroable)]
-struct KernelBlurParams {
-    width: u32,
-    height: u32,
-    radius: u32,
-    vertical: u32,
-    accumulate: u32,
-    _pad: [u32; 3],
 }
 
 #[repr(C)]
@@ -168,40 +158,25 @@ impl WgpuBackend {
         weight: [f32; 3],
         accumulate: bool,
     ) {
-        let mut encode_axis = |vertical, accumulate, kernel: &[[f32; 4]], input, output| {
-            let params = KernelBlurParams {
-                width: images.width,
-                height: images.height,
-                radius: (kernel.len() / 2) as u32,
-                vertical,
-                accumulate,
-                _pad: [0; 3],
-            };
-            ComputePass {
-                label: "mixture_kernel_blur",
-                shader: include_str!(
-                    "../../../spektrafilm-shaders/wgsl/gaussian_mixture_blur.wgsl"
-                ),
-                params: &self.uniform_buffer("mixture_kernel_params", &params),
-                inputs: &[
-                    input,
-                    &self.storage_buffer("mixture_kernel", kernel.as_flattened()),
-                ],
-                outputs: &[output],
-                workgroups: images.tile_workgroups(),
-            }
-            .encode(self, encoder);
+        let horizontal = KernelBlurPass {
+            label: "mixture_kernel_blur",
+            size: images.size(),
+            kernel: &weighted_kernel(kernels, [1.0; 3]),
+            vertical: false,
+            accumulate: false,
+            input: buffers.source,
+            output: buffers.scratch,
         };
-        let horizontal = weighted_kernel(kernels, [1.0; 3]);
-        let vertical = weighted_kernel(kernels, weight);
-        encode_axis(0, 0, &horizontal, buffers.source, buffers.scratch);
-        encode_axis(
-            1,
-            u32::from(accumulate),
-            &vertical,
-            buffers.scratch,
-            buffers.blurred,
-        );
+        horizontal.encode(self, encoder);
+        let vertical = KernelBlurPass {
+            kernel: &weighted_kernel(kernels, weight),
+            vertical: true,
+            accumulate,
+            input: buffers.scratch,
+            output: buffers.blurred,
+            ..horizontal
+        };
+        vertical.encode(self, encoder);
     }
 
     fn encode_recursive_blur(
@@ -240,9 +215,7 @@ impl WgpuBackend {
             params.vertical = vertical;
             ComputePass {
                 label: "mixture_recursive_blur",
-                shader: include_str!(
-                    "../../../spektrafilm-shaders/wgsl/recursive_gaussian_blur.wgsl"
-                ),
+                shader: wgsl!("recursive_gaussian_blur"),
                 params: &self.uniform_buffer("mixture_recursive_params", &params),
                 inputs: &[buffers.source],
                 outputs: &[buffers.scratch, buffers.blurred],
@@ -269,7 +242,7 @@ impl WgpuBackend {
         };
         ComputePass {
             label: "blend",
-            shader: include_str!("../../../spektrafilm-shaders/wgsl/blend_per_channel.wgsl"),
+            shader: wgsl!("workgroup_size", "blend_per_channel"),
             params: &self.uniform_buffer("blend_params", &params),
             inputs: &[source],
             outputs: &[target],

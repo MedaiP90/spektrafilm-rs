@@ -10,8 +10,9 @@ use spektrafilm_math::pchip3d::prepare_pchip_3d;
 use spektrafilm_math::precision::{from_f64, srgb_encode};
 use spektrafilm_math::spectral;
 use spektrafilm_math::vforce::exp10;
+use spektrafilm_model::density_curves::max_density;
 
-use crate::color_reference::{ColorReference, nanmax_per_channel};
+use crate::color_reference::{ColorReference, scan_normalization, shared_wavelengths};
 use crate::gamut_compression::OutputGamutCompress;
 use crate::params::{GlareParams, RuntimeParams};
 use crate::profile::Profile;
@@ -30,7 +31,7 @@ fn scanner_lut_range(profile: &Profile, params: &RuntimeParams) -> LutRange {
             std::array::from_fn(|c| min[c].min(row[c]))
         })
     };
-    let mut dx = nanmax_per_channel(&curves);
+    let mut dx = max_density(&curves);
     for c in 0..3 {
         if !dm[c].is_finite() {
             dm[c] = 0.0;
@@ -120,16 +121,8 @@ pub fn scan(
         ..
     } = *inputs;
     let channel_density = profile.channel_density_f64();
-    let n_wl = illuminant
-        .len()
-        .min(channel_density.len())
-        .min(spectral::N_WAVELENGTHS);
-
-    // Compute normalization in f64 — Python parity (81-element sum).
-    // Use f64 CMF_Y for the same precision reason.
-    let normalization: f64 = (0..n_wl)
-        .map(|i| illuminant[i] * spectral::CMF_Y_F64[i])
-        .sum();
+    let n_wl = shared_wavelengths(illuminant, &channel_density);
+    let normalization = scan_normalization(illuminant, &channel_density);
     let spectral_scan = SpectralScan {
         medium: SpectralDensity {
             channels: &channel_density,
@@ -174,12 +167,12 @@ pub fn scan(
 /// slightly off 1.0, which xy_to_xyY then corrects — replaying that
 /// chain is bit-exact.
 fn viewing_white(illuminant: &[f64], n_wl: usize, normalization: f64) -> [f64; 3] {
-    let mut xyz = [0.0f64; 3];
-    for i in 0..n_wl {
-        xyz[0] += illuminant[i] * spectral::CMF_X_F64[i];
-        xyz[1] += illuminant[i] * spectral::CMF_Y_F64[i];
-        xyz[2] += illuminant[i] * spectral::CMF_Z_F64[i];
-    }
+    let cmfs = [
+        &spectral::CMF_X_F64,
+        &spectral::CMF_Y_F64,
+        &spectral::CMF_Z_F64,
+    ];
+    let xyz = spectral::integrate_xyz(&illuminant[..n_wl], cmfs);
     let [x, y, z] = xyz.map(|v| v / normalization);
     // XYZ_to_xy then xy_to_xyz roundtrip (renormalizes Y to exactly 1).
     let sum = x + y + z;
@@ -256,10 +249,7 @@ fn compress_gamut(rgb: &mut ImageBuf, gamut: &OutputGamutCompress) {
     if !gamut.is_active() {
         return;
     }
-    rgb.data.par_chunks_exact_mut(3).for_each(|px| {
-        let out = gamut.compress([px[0] as f64, px[1] as f64, px[2] as f64]);
-        px.copy_from_slice(&out.map(from_f64));
-    });
+    rgb.map_pixels(|px| gamut.compress(px));
 }
 
 /// CCTF encoding (if `encode` is true) + clip.
@@ -278,9 +268,9 @@ fn encode_and_clip(rgb: &mut ImageBuf, output_color_space: ColorSpace, encode: b
     let one = from_f64(1.0);
     if encode {
         let matrix = rgb_to_rgb_identity_matrix(output_color_space);
-        rgb.data.par_chunks_exact_mut(3).for_each(|px| {
-            let out = matrix_vector_product(&matrix, [px[0] as f64, px[1] as f64, px[2] as f64]);
-            px.copy_from_slice(&out.map(|v| srgb_encode(from_f64(v).clamp(zero, one))));
+        rgb.map_pixels(|px| {
+            let encoded = |v| srgb_encode(from_f64(v).clamp(zero, one)) as f64;
+            matrix_vector_product(&matrix, px).map(encoded)
         });
     } else {
         rgb.data
@@ -296,12 +286,8 @@ pub(crate) fn glare_illuminant_xyz(
     n_wl: usize,
     normalization: f64,
 ) -> [f64; 3] {
-    let mut xyz = [0.0f64; 3];
-    for i in 0..n_wl {
-        xyz[0] += illuminant[i] * spectral::CMF_X[i] as f64;
-        xyz[1] += illuminant[i] * spectral::CMF_Y[i] as f64;
-        xyz[2] += illuminant[i] * spectral::CMF_Z[i] as f64;
-    }
+    let cmfs = [&spectral::CMF_X, &spectral::CMF_Y, &spectral::CMF_Z];
+    let xyz = spectral::integrate_xyz(&illuminant[..n_wl], cmfs);
     xyz.map(|v| v / normalization)
 }
 

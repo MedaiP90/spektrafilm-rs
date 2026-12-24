@@ -14,7 +14,7 @@ use std::borrow::Cow;
 use std::time::Instant;
 
 use spektrafilm_model::couplers::DensityCorrection;
-use spektrafilm_model::density_curves::{max_density_f64, normalize_density_curves_f64};
+use spektrafilm_model::density_curves::{max_density, normalize_density_curves};
 
 use crate::params::{FilmRenderingParams, RuntimeParams};
 use crate::profile::Profile;
@@ -28,18 +28,7 @@ pub fn pixel_size_um(film_format_mm: f32, width: u32, height: u32) -> f32 {
 
 /// Per-pixel `raw = m · rgb` for the Mallett2019 path (f64 matmul, rayon-parallel).
 fn apply_mallett_matrix(image: &ImageBuf, m: &[[f64; 3]; 3]) -> ImageBuf {
-    let mut out = ImageBuf::new(image.width, image.height);
-    out.data
-        .par_chunks_exact_mut(3)
-        .zip(image.data.par_chunks_exact(3))
-        .for_each(|(dst, src)| {
-            let rgb = [src[0] as f64, src[1] as f64, src[2] as f64];
-            let v = matrix_vector_product(m, rgb);
-            dst[0] = from_f64(v[0]);
-            dst[1] = from_f64(v[1]);
-            dst[2] = from_f64(v[2]);
-        });
-    out
+    image.mapped_pixels(|rgb| matrix_vector_product(m, rgb))
 }
 
 /// Multiply all values by `factor`. Makes no copy if `factor` is exactly 1.
@@ -204,7 +193,7 @@ pub fn develop(
     let pix_um = pixel_size_um(params.camera.film_format_mm, log_raw.width, log_raw.height);
     // f64 chain for Python parity — curves are f64 in the profile JSON.
     // Filming.develop uses NORMALIZED curves (Python `develop` subtracts nanmin).
-    let norm_curves = normalize_density_curves_f64(&film.density_curves_f64());
+    let norm_curves = normalize_density_curves(&film.density_curves_f64());
     let t = Instant::now();
     let mut density_cmy = backend.density_curve_interp(
         log_raw,
@@ -234,7 +223,7 @@ pub fn develop(
             &density_cmy,
             pix_um,
             &grain.to_model(),
-            max_density_f64(&norm_curves),
+            max_density(&norm_curves),
             backend,
         );
         print_stage_timing(stage_timings, "filming_develop.grain", t);
