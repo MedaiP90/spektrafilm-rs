@@ -224,7 +224,9 @@ fn assert_gpu_matches_cpu(test: &str, input: &ImageBuf, adjust: impl Fn(&mut Run
             // `process` continues on the CPU after a GPU failure, which hides the failure.
             let output = pipeline
                 .process_resident_borrowed(input, &gpu)
-                .unwrap_or_else(|| panic!("{film}, {output_space}: the {} render failed", gpu.name()));
+                .unwrap_or_else(|| {
+                    panic!("{film}, {output_space}: the {} render failed", gpu.name())
+                });
 
             let Difference { mean, max } = Difference::between(&output, &expected);
             println!("{film}, {output_space}: GPU mean {mean:.4}, maximum {max:.4} levels");
@@ -254,7 +256,10 @@ fn gpu_matches_cpu_with_halation() {
 #[test]
 fn gpu_matches_cpu_with_coupler_diffusion() {
     let input = enlarge(&read_image("input.f32"), BLUR_TEST_SCALE);
-    let default_size_um = RuntimeParams::default().film_render.dir_couplers.diffusion_size_um;
+    let default_size_um = RuntimeParams::default()
+        .film_render
+        .dir_couplers
+        .diffusion_size_um;
     assert_gpu_matches_cpu("gpu_matches_cpu_with_coupler_diffusion", &input, |params| {
         params.camera.film_format_mm = BLUR_TEST_FILM_FORMAT_MM;
         params.film_render.dir_couplers.diffusion_size_um = default_size_um;
@@ -264,12 +269,16 @@ fn gpu_matches_cpu_with_coupler_diffusion() {
 #[test]
 fn gpu_matches_cpu_with_lens_blur_and_sharpening() {
     let input = enlarge(&read_image("input.f32"), BLUR_TEST_SCALE);
-    assert_gpu_matches_cpu("gpu_matches_cpu_with_lens_blur_and_sharpening", &input, |params| {
-        params.camera.film_format_mm = BLUR_TEST_FILM_FORMAT_MM;
-        params.camera.lens_blur_um = 15.0;
-        params.scanner.lens_blur = 1.5;
-        params.scanner.unsharp_mask = [1.0, 0.7];
-    });
+    assert_gpu_matches_cpu(
+        "gpu_matches_cpu_with_lens_blur_and_sharpening",
+        &input,
+        |params| {
+            params.camera.film_format_mm = BLUR_TEST_FILM_FORMAT_MM;
+            params.camera.lens_blur_um = 15.0;
+            params.scanner.lens_blur = 1.5;
+            params.scanner.unsharp_mask = [1.0, 0.7];
+        },
+    );
 }
 
 /// The default limits of wgpu are lower than the limits that `WgpuBackend::new` requests.
@@ -298,10 +307,17 @@ fn application_device_gives_the_same_image() {
             params.print_render = defaults.print_render;
             params.scanner = defaults.scanner;
         });
-        let expected = pipeline.process_resident_borrowed(&input, &own_device).unwrap();
-        let output = pipeline.process_resident_borrowed(&input, &application_device).unwrap();
+        let expected = pipeline
+            .process_resident_borrowed(&input, &own_device)
+            .unwrap();
+        let output = pipeline
+            .process_resident_borrowed(&input, &application_device)
+            .unwrap();
 
         let Difference { max, .. } = Difference::between(&output, &expected);
-        assert!(max <= SAME_GPU_MAX_LIMIT, "{film}: maximum difference {max:.4} levels");
+        assert!(
+            max <= SAME_GPU_MAX_LIMIT,
+            "{film}: maximum difference {max:.4} levels"
+        );
     }
 }

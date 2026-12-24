@@ -605,10 +605,7 @@ mod parity_tests {
             ColorSpace::Aces2065_1,
         ] {
             let adapt = chromatic_adaptation_matrix_f64(color_space.white_xyz(), srgb.white_xyz());
-            let calculated = matmul3(
-                srgb.xyz_to_rgb(),
-                matmul3(adapt, color_space.rgb_to_xyz()),
-            );
+            let calculated = matmul3(srgb.xyz_to_rgb(), matmul3(adapt, color_space.rgb_to_xyz()));
             let python = input_cs_to_srgb(color_space);
             for i in 0..3 {
                 for j in 0..3 {

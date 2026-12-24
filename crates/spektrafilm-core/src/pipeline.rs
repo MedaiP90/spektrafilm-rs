@@ -373,7 +373,8 @@ impl Pipeline {
                         params.io.input_gamut_compress.knee,
                     )?;
                     let tc_lut = if input_gamut.is_active() {
-                        let (rx, ry) = spektrafilm_math::spectral::illuminant_to_xy(ref_illuminant.spd);
+                        let (rx, ry) =
+                            spektrafilm_math::spectral::illuminant_to_xy(ref_illuminant.spd);
                         input_gamut.remap(&tc_lut, [rx, ry])
                     } else {
                         tc_lut
@@ -394,9 +395,8 @@ impl Pipeline {
                         params.io.input_gamut_compress.knee,
                     )?;
                     let tc_lut = if input_gamut.is_active() {
-                        let (rx, ry) = spektrafilm_math::spectral::illuminant_to_xy(
-                            front_illuminant.spd,
-                        );
+                        let (rx, ry) =
+                            spektrafilm_math::spectral::illuminant_to_xy(front_illuminant.spd);
                         input_gamut.remap(&tc_lut, [rx, ry])
                     } else {
                         tc_lut
@@ -686,7 +686,10 @@ impl Pipeline {
         if self.tc_lut.is_none() && self.mallett_core.is_none() {
             return None;
         }
-        tracing::info!(backend = backend.name(), "pipeline: borrowed resident start");
+        tracing::info!(
+            backend = backend.name(),
+            "pipeline: borrowed resident start"
+        );
         let color_ref = self.color_reference();
         let out = self.try_gpu_resident(image, backend, &color_ref)?;
         if backend.resident_chain_applies_post_scan() {
@@ -746,8 +749,7 @@ impl Pipeline {
         if self.params.camera.auto_exposure {
             // Borrow back the f32 matrix shape that the CPU metering
             // function expects.
-            let rgb_to_xyz_f32 =
-                stages::filming::metering_matrix(self.input_color_space);
+            let rgb_to_xyz_f32 = stages::filming::metering_matrix(self.input_color_space);
             let ae_ev = stages::filming::measure_autoexposure_ev(
                 image,
                 &rgb_to_xyz_f32,
@@ -944,10 +946,7 @@ impl Pipeline {
                     h.scatter_tail_weight[2] as f32,
                 ],
                 halation_a_tot: a_tot,
-                halation_first_sigma_px: to_px(
-                    h.halation_first_sigma_um,
-                    h.halation_spatial_scale,
-                ),
+                halation_first_sigma_px: to_px(h.halation_first_sigma_um, h.halation_spatial_scale),
                 halation_n_bounces: h.halation_n_bounces,
                 halation_bounce_decay: h.halation_bounce_decay as f32,
                 halation_renormalize: h.halation_renormalize,
@@ -1324,7 +1323,10 @@ mod tests {
         let mut profiles = Vec::new();
         for entry in std::fs::read_dir(data_dir().join("profiles")).unwrap() {
             let path = entry.unwrap().path();
-            if path.extension().is_some_and(|extension| extension == "json") {
+            if path
+                .extension()
+                .is_some_and(|extension| extension == "json")
+            {
                 profiles.push(crate::profile::load_profile(&path).unwrap());
             }
         }

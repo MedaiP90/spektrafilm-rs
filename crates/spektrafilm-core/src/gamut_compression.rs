@@ -843,7 +843,10 @@ mod tests {
                 fresh.compress(SATURATED_GREEN),
                 "{color_space:?} must use its own table"
             );
-            assert_ne!(cached.cmax, srgb.cmax, "{color_space:?} must not use the sRGB table");
+            assert_ne!(
+                cached.cmax, srgb.cmax,
+                "{color_space:?} must not use the sRGB table"
+            );
         }
     }
 

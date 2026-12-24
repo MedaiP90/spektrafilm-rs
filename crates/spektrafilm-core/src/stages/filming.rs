@@ -512,7 +512,9 @@ pub fn develop(
 
 /// The RGB → XYZ matrix of `color_space`, in the precision of the exposure meter.
 pub fn metering_matrix(color_space: ColorSpace) -> [[f32; 3]; 3] {
-    color_space.rgb_to_xyz().map(|row| row.map(|value| value as f32))
+    color_space
+        .rgb_to_xyz()
+        .map(|row| row.map(|value| value as f32))
 }
 
 #[cfg(test)]

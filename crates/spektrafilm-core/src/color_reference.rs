@@ -329,11 +329,7 @@ fn scan_reference_y(
 /// paths. Mirrors `_correction_fucntion`: the sRGB-decoded white/black
 /// target levels map onto `y_white`/`y_black`, and a one-sided correction
 /// pins the unused level to its reference luminance.
-fn build_remap(
-    y_white: f64,
-    y_black: f64,
-    params: &RuntimeParams,
-) -> (f64, f64, f64) {
+fn build_remap(y_white: f64, y_black: f64, params: &RuntimeParams) -> (f64, f64, f64) {
     let white_corr = params.scanner.white_correction;
     let black_corr = params.scanner.black_correction;
     let mut white_level = remove_srgb_cctf(params.scanner.white_level as f64);

@@ -172,7 +172,11 @@ fn cmd_process(
     // Load profiles
     let t = Instant::now();
     // A film scan has no paper: the film profile takes its place.
-    let paper_name = if scan_film { Some(film_name) } else { paper_name };
+    let paper_name = if scan_film {
+        Some(film_name)
+    } else {
+        paper_name
+    };
     let (film, print, _) = load_film_and_print(data_dir, film_name, paper_name)?;
     eprintln!("Profiles loaded: {} ms", t.elapsed().as_millis());
 
@@ -431,8 +435,8 @@ fn load_raw(path: &Path) -> Result<ImageBuf> {
 fn rawler_intermediate_to_image_buf(
     intermediate: rawler::imgop::develop::Intermediate,
 ) -> Result<ImageBuf> {
-    use rayon::prelude::*;
     use rawler::imgop::develop::Intermediate;
+    use rayon::prelude::*;
 
     let floor = |v: f32| spektrafilm_math::precision::from_f32(v.max(0.0));
     match intermediate {

@@ -406,7 +406,10 @@ impl App {
         if self.pipeline_cache_key.as_deref() == Some(key.as_str())
             && let Some(pipeline) = self.pipeline_cache.as_ref()
         {
-            return Ok((pipeline.clone().with_params(params.clone())?, t.elapsed().as_secs_f32() * 1000.0));
+            return Ok((
+                pipeline.clone().with_params(params.clone())?,
+                t.elapsed().as_secs_f32() * 1000.0,
+            ));
         }
 
         let film = profile::load_profile_by_name(&self.data_dir, film_name)
@@ -465,11 +468,12 @@ impl App {
                     let t_total = Instant::now();
                     let working_factor = params.io.upscale_factor;
                     let t_scale = Instant::now();
-                    let scaled_image = if working_factor <= 0.0 || (working_factor - 1.0).abs() < 1e-6 {
-                        None
-                    } else {
-                        Some(rescale_preview_input_fast(image.clone(), working_factor))
-                    };
+                    let scaled_image =
+                        if working_factor <= 0.0 || (working_factor - 1.0).abs() < 1e-6 {
+                            None
+                        } else {
+                            Some(rescale_preview_input_fast(image.clone(), working_factor))
+                        };
                     let scale_ms = t_scale.elapsed().as_secs_f32() * 1000.0;
                     params.io.upscale_factor = 1.0;
                     let pipeline = pipeline_template.with_params(params)?;
@@ -481,7 +485,9 @@ impl App {
                         }
                         None => pipeline
                             .process_resident_borrowed(image.as_ref(), backend.as_ref())
-                            .unwrap_or_else(|| pipeline.process((*image).clone(), backend.as_ref())),
+                            .unwrap_or_else(|| {
+                                pipeline.process((*image).clone(), backend.as_ref())
+                            }),
                     };
                     let render_ms = t.elapsed().as_secs_f32() * 1000.0;
                     let t_preview = Instant::now();
@@ -1451,10 +1457,7 @@ impl App {
             "clone/scale:   {:>6.1} / {:>5.1} ms",
             self.last_input_clone_ms, self.last_scale_ms
         ));
-        ui.monospace(format!(
-            "preview pack:  {:>6.1} ms",
-            self.last_preview_ms
-        ));
+        ui.monospace(format!("preview pack:  {:>6.1} ms", self.last_preview_ms));
         ui.monospace(format!(
             "worker total:  {:>6.1} ms",
             self.last_worker_total_ms
@@ -1713,11 +1716,7 @@ fn fps_label(ms: f32) -> &'static str {
     }
 }
 
-fn preview_pipeline_cache_key(
-    film_name: &str,
-    print_name: &str,
-    params: &RuntimeParams,
-) -> String {
+fn preview_pipeline_cache_key(film_name: &str, print_name: &str, params: &RuntimeParams) -> String {
     serde_json::json!({
         "film": film_name,
         "print": print_name,
@@ -1771,12 +1770,8 @@ fn rescale_preview_input_fast(image: Arc<ImageBuf>, factor: f32) -> ImageBuf {
     }
 
     let f32buf: Vec<f32> = image.data.par_iter().map(|&v| to_f32(v)).collect();
-    let src = image::ImageBuffer::<image::Rgb<f32>, _>::from_raw(
-        image.width,
-        image.height,
-        f32buf,
-    )
-    .expect("ImageBuf dims match its data length");
+    let src = image::ImageBuffer::<image::Rgb<f32>, _>::from_raw(image.width, image.height, f32buf)
+        .expect("ImageBuf dims match its data length");
     let dst = image::imageops::resize(&src, new_w, new_h, image::imageops::FilterType::CatmullRom);
     let data: Vec<Scalar> = dst.into_raw().into_par_iter().map(from_f32).collect();
     ImageBuf::from_data(new_w, new_h, data)

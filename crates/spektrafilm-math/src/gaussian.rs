@@ -204,14 +204,17 @@ impl RecursiveCoefficients {
         let q = if sigma >= from_f64(2.5) {
             from_f64(0.98711) * sigma - from_f64(0.96330)
         } else {
-            from_f64(3.97156) - from_f64(4.14554) * (from_f64(1.0) - from_f64(0.26891) * sigma).sqrt()
+            from_f64(3.97156)
+                - from_f64(4.14554) * (from_f64(1.0) - from_f64(0.26891) * sigma).sqrt()
         };
 
         let q2 = q * q;
         let q3 = q2 * q;
 
-        let b0 =
-            from_f64(1.57825) + from_f64(2.44413) * q + from_f64(1.4281) * q2 + from_f64(0.422205) * q3;
+        let b0 = from_f64(1.57825)
+            + from_f64(2.44413) * q
+            + from_f64(1.4281) * q2
+            + from_f64(0.422205) * q3;
         let b1 = (from_f64(2.44413) * q + from_f64(2.85619) * q2 + from_f64(1.26661) * q3) / b0;
         let b2 = -(from_f64(1.4281) * q2 + from_f64(1.26661) * q3) / b0;
         let b3 = (from_f64(0.422205) * q3) / b0;
