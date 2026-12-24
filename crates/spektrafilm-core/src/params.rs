@@ -1,15 +1,134 @@
-/// Runtime parameters for the film simulation pipeline.
-///
-/// Mirrors Python `params_schema.py`. Every field has a sensible default
-/// matching the Python implementation.
+//! Runtime parameters for the film simulation pipeline.
+//!
+//! Mirrors Python `params_schema.py`. Every field has a sensible default
+//! matching the Python implementation.
+
+use std::fmt;
+
 use serde::{Deserialize, Serialize};
+
+pub use spektrafilm_model::diffusion::DiffusionFilterFamily;
+
+/// The part of the image that the automatic exposure measures.
+#[derive(Copy, Clone, Debug, Default, Eq, PartialEq, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AutoExposureMethod {
+    Average,
+    Median,
+    #[default]
+    CenterWeighted,
+    Partial,
+    Matrix,
+    MultiZone,
+    HighlightWeighted,
+}
+
+impl AutoExposureMethod {
+    /// All methods, in the order for a menu.
+    pub const ALL: [Self; 7] = [
+        Self::Average,
+        Self::Median,
+        Self::CenterWeighted,
+        Self::Partial,
+        Self::Matrix,
+        Self::MultiZone,
+        Self::HighlightWeighted,
+    ];
+}
+
+/// Writes the name that the parameter files use.
+impl fmt::Display for AutoExposureMethod {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        self.serialize(formatter)
+    }
+}
+
+/// The method that converts RGB to film exposure.
+#[derive(Copy, Clone, Debug, Default, Eq, PartialEq, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RgbToRawMethod {
+    #[default]
+    Hanatos2025,
+    /// Needs a table that `EmbeddedSource` does not have.
+    Arctic2026alpha02,
+    Mallett2019,
+}
+
+impl RgbToRawMethod {
+    /// All methods, in the order for a menu.
+    pub const ALL: [Self; 3] = [
+        Self::Hanatos2025,
+        Self::Arctic2026alpha02,
+        Self::Mallett2019,
+    ];
+}
+
+/// Writes the name that the parameter files use.
+impl fmt::Display for RgbToRawMethod {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        self.serialize(formatter)
+    }
+}
+
+/// The compression of input colors that are out of the spectral locus.
+#[derive(Copy, Clone, Debug, Default, Eq, PartialEq, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum InputGamutAlgorithm {
+    Off,
+    /// Radial compression toward the white point in CIE xy.
+    #[default]
+    Xy,
+}
+
+impl InputGamutAlgorithm {
+    /// All algorithms, in the order for a menu.
+    pub const ALL: [Self; 2] = [Self::Off, Self::Xy];
+}
+
+/// Writes the name that the parameter files use.
+impl fmt::Display for InputGamutAlgorithm {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        self.serialize(formatter)
+    }
+}
+
+/// The compression of scanned colors that are out of the output color space.
+#[derive(Copy, Clone, Debug, Default, Eq, PartialEq, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum OutputGamutAlgorithm {
+    Off,
+    Oklch,
+    Oklrab,
+    #[default]
+    Cam16ucs,
+    /// Compression of each RGB channel, without a perceptual color space.
+    AcesRgc,
+}
+
+impl OutputGamutAlgorithm {
+    /// All algorithms, in the order for a menu.
+    pub const ALL: [Self; 5] = [
+        Self::Off,
+        Self::Oklch,
+        Self::Oklrab,
+        Self::Cam16ucs,
+        Self::AcesRgc,
+    ];
+}
+
+/// Writes the name that the parameter files use.
+impl fmt::Display for OutputGamutAlgorithm {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        self.serialize(formatter)
+    }
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DiffusionFilterParams {
     #[serde(default)]
     pub active: bool,
-    #[serde(default = "default_bpm")]
-    pub filter_family: String,
+    #[serde(default)]
+    pub filter_family: DiffusionFilterFamily,
     #[serde(default = "default_half")]
     pub strength: f32,
     #[serde(default = "default_one")]
@@ -31,11 +150,10 @@ pub struct DiffusionFilterParams {
 }
 
 impl DiffusionFilterParams {
-    /// Borrowed view as the model crate's `DiffusionFilter` (f64), for the
-    /// CPU diffusion-filter apply. `family` borrows `self.filter_family`.
-    pub fn to_model(&self) -> spektrafilm_model::diffusion::DiffusionFilter<'_> {
+    /// The parameters as the model crate's `DiffusionFilter` (f64).
+    pub fn to_model(&self) -> spektrafilm_model::diffusion::DiffusionFilter {
         spektrafilm_model::diffusion::DiffusionFilter {
-            family: &self.filter_family,
+            family: self.filter_family,
             strength: self.strength as f64,
             spatial_scale: self.spatial_scale as f64,
             halo_warmth: self.halo_warmth as f64,
@@ -53,7 +171,7 @@ impl Default for DiffusionFilterParams {
     fn default() -> Self {
         Self {
             active: false,
-            filter_family: "black_pro_mist".into(),
+            filter_family: DiffusionFilterFamily::default(),
             strength: 0.5,
             spatial_scale: 1.0,
             halo_warmth: 0.0,
@@ -73,8 +191,8 @@ pub struct CameraParams {
     pub exposure_compensation_ev: f32,
     #[serde(default = "default_true")]
     pub auto_exposure: bool,
-    #[serde(default = "default_center_weighted")]
-    pub auto_exposure_method: String,
+    #[serde(default)]
+    pub auto_exposure_method: AutoExposureMethod,
     #[serde(default)]
     pub lens_blur_um: f32,
     #[serde(default = "default_35")]
@@ -92,7 +210,7 @@ impl Default for CameraParams {
         Self {
             exposure_compensation_ev: 0.0,
             auto_exposure: true,
-            auto_exposure_method: "center_weighted".into(),
+            auto_exposure_method: AutoExposureMethod::default(),
             lens_blur_um: 0.0,
             film_format_mm: 35.0,
             filter_uv: [0.0, 410.0, 8.0],
@@ -621,8 +739,8 @@ impl Default for IoParams {
 /// `algorithm = "off"` passes input chromaticities through unchanged.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct InputGamutCompressParams {
-    #[serde(default = "default_xy")]
-    pub algorithm: String,
+    #[serde(default)]
+    pub algorithm: InputGamutAlgorithm,
     #[serde(default = "default_gamut_knee")]
     pub knee: [f32; 3],
 }
@@ -630,7 +748,7 @@ pub struct InputGamutCompressParams {
 impl Default for InputGamutCompressParams {
     fn default() -> Self {
         Self {
-            algorithm: "xy".into(),
+            algorithm: InputGamutAlgorithm::default(),
             knee: [0.0, 1.0, 6.0],
         }
     }
@@ -642,8 +760,8 @@ impl Default for InputGamutCompressParams {
 /// unchanged.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct OutputGamutCompressParams {
-    #[serde(default = "default_cam16ucs")]
-    pub algorithm: String,
+    #[serde(default)]
+    pub algorithm: OutputGamutAlgorithm,
     #[serde(default = "default_gamut_knee")]
     pub knee: [f32; 3],
     #[serde(default = "default_gamut_lightness")]
@@ -653,19 +771,13 @@ pub struct OutputGamutCompressParams {
 impl Default for OutputGamutCompressParams {
     fn default() -> Self {
         Self {
-            algorithm: "cam16ucs".into(),
+            algorithm: OutputGamutAlgorithm::default(),
             knee: [0.0, 1.0, 6.0],
             lightness_compression: Some([0.7, 1.0, 2.2]),
         }
     }
 }
 
-fn default_xy() -> String {
-    "xy".into()
-}
-fn default_cam16ucs() -> String {
-    "cam16ucs".into()
-}
 fn default_gamut_knee() -> [f32; 3] {
     [0.0, 1.0, 6.0]
 }
@@ -675,8 +787,8 @@ fn default_gamut_lightness() -> Option<[f32; 3]> {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SettingsParams {
-    #[serde(default = "default_hanatos")]
-    pub rgb_to_raw_method: String,
+    #[serde(default)]
+    pub rgb_to_raw_method: RgbToRawMethod,
     #[serde(default = "default_true")]
     pub apply_hanatos2025_adaptation_window: bool,
     #[serde(default)]
@@ -708,7 +820,7 @@ pub struct SettingsParams {
 impl Default for SettingsParams {
     fn default() -> Self {
         Self {
-            rgb_to_raw_method: "hanatos2025".into(),
+            rgb_to_raw_method: RgbToRawMethod::default(),
             apply_hanatos2025_adaptation_window: true,
             apply_hanatos2025_adaptation_surface: false,
             spectral_gaussian_blur: 0.0,
@@ -842,9 +954,6 @@ impl RuntimeParams {
 }
 
 // Default value helpers
-fn default_bpm() -> String {
-    "black_pro_mist".into()
-}
 fn default_half() -> f32 {
     0.5
 }
@@ -853,9 +962,6 @@ fn default_one() -> f32 {
 }
 fn default_true() -> bool {
     true
-}
-fn default_center_weighted() -> String {
-    "center_weighted".into()
 }
 fn default_35() -> f32 {
     35.0
@@ -920,9 +1026,6 @@ fn default_crop_center() -> [f32; 2] {
 fn default_crop_size() -> [f32; 2] {
     [0.1, 0.1]
 }
-fn default_hanatos() -> String {
-    "hanatos2025".into()
-}
 fn default_17() -> u32 {
     17
 }
@@ -947,6 +1050,114 @@ mod tests {
         assert_eq!(
             changed.ignored_non_default_names(),
             ["settings.preview_mode"]
+        );
+    }
+
+    /// Load each name through `field_json`, and compare it with the enum. Then make sure
+    /// that the error for an unknown name shows this name and each permitted name.
+    fn assert_names_load<T: PartialEq + std::fmt::Debug + std::fmt::Display>(
+        names: &[&str],
+        all: &[T],
+        field_json: impl Fn(&str) -> String,
+        read: impl Fn(&RuntimeParams) -> T,
+    ) {
+        let loaded: Vec<T> = names
+            .iter()
+            .map(|name| read(&serde_json::from_str(&field_json(name)).unwrap()))
+            .collect();
+        assert_eq!(loaded, all);
+        let displayed: Vec<String> = all.iter().map(ToString::to_string).collect();
+        assert_eq!(displayed, names);
+
+        let error = serde_json::from_str::<RuntimeParams>(&field_json("bogus"))
+            .unwrap_err()
+            .to_string();
+        for name in names.iter().chain(&["bogus"]) {
+            assert!(error.contains(&format!("`{name}`")), "{name}: {error}");
+        }
+        // The error lists all variants, so this finds a variant that `ALL` does not have.
+        assert_eq!(error.matches('`').count(), 2 * (names.len() + 1), "{error}");
+    }
+
+    #[test]
+    fn auto_exposure_methods_keep_their_json_names() {
+        assert_names_load(
+            &[
+                "average",
+                "median",
+                "center_weighted",
+                "partial",
+                "matrix",
+                "multi_zone",
+                "highlight_weighted",
+            ],
+            &AutoExposureMethod::ALL,
+            |name| format!(r#"{{"camera":{{"auto_exposure_method":"{name}"}}}}"#),
+            |params| params.camera.auto_exposure_method,
+        );
+    }
+
+    #[test]
+    fn rgb_to_raw_methods_keep_their_json_names() {
+        assert_names_load(
+            &["hanatos2025", "arctic2026alpha02", "mallett2019"],
+            &RgbToRawMethod::ALL,
+            |name| format!(r#"{{"settings":{{"rgb_to_raw_method":"{name}"}}}}"#),
+            |params| params.settings.rgb_to_raw_method,
+        );
+    }
+
+    #[test]
+    fn diffusion_filter_families_keep_their_json_names() {
+        assert_names_load(
+            &["black_pro_mist", "glimmerglass", "pro_mist", "cinebloom"],
+            &DiffusionFilterFamily::ALL,
+            |name| format!(r#"{{"camera":{{"diffusion_filter":{{"filter_family":"{name}"}}}}}}"#),
+            |params| params.camera.diffusion_filter.filter_family,
+        );
+    }
+
+    #[test]
+    fn input_gamut_algorithms_keep_their_json_names() {
+        assert_names_load(
+            &["off", "xy"],
+            &InputGamutAlgorithm::ALL,
+            |name| format!(r#"{{"io":{{"input_gamut_compress":{{"algorithm":"{name}"}}}}}}"#),
+            |params| params.io.input_gamut_compress.algorithm,
+        );
+    }
+
+    #[test]
+    fn output_gamut_algorithms_keep_their_json_names() {
+        assert_names_load(
+            &["off", "oklch", "oklrab", "cam16ucs", "aces_rgc"],
+            &OutputGamutAlgorithm::ALL,
+            |name| format!(r#"{{"io":{{"output_gamut_compress":{{"algorithm":"{name}"}}}}}}"#),
+            |params| params.io.output_gamut_compress.algorithm,
+        );
+    }
+
+    /// An omitted field must have the same default as before the enums.
+    #[test]
+    fn omitted_settings_have_the_default_names() {
+        let json = r#"{"camera":{"diffusion_filter":{}},"settings":{},
+            "io":{"input_gamut_compress":{},"output_gamut_compress":{}}}"#;
+        let params: RuntimeParams = serde_json::from_str(json).unwrap();
+        assert_eq!(
+            [
+                params.camera.auto_exposure_method.to_string(),
+                params.camera.diffusion_filter.filter_family.to_string(),
+                params.settings.rgb_to_raw_method.to_string(),
+                params.io.input_gamut_compress.algorithm.to_string(),
+                params.io.output_gamut_compress.algorithm.to_string(),
+            ],
+            [
+                "center_weighted",
+                "black_pro_mist",
+                "hanatos2025",
+                "xy",
+                "cam16ucs"
+            ]
         );
     }
 }

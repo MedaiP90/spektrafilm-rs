@@ -45,7 +45,7 @@ fn dump_if_env(var: &str, image: &ImageBuf) {
 use crate::color_reference::{ColorReference, ColorReferenceInputs};
 use crate::data_source::{DataSource, DirSource};
 use crate::enlarger;
-use crate::params::{EnlargerParams, RuntimeParams};
+use crate::params::{EnlargerParams, RgbToRawMethod, RuntimeParams};
 use crate::profile::Profile;
 use crate::spectral_service;
 use crate::stages;
@@ -174,8 +174,8 @@ impl Upsampler {
         source: &dyn DataSource,
     ) -> Result<Self, String> {
         let reference_illuminant = find_illuminant(&film.info.reference_illuminant)?;
-        match params.settings.rgb_to_raw_method.as_str() {
-            "hanatos2025" => Ok(Self {
+        match params.settings.rgb_to_raw_method {
+            RgbToRawMethod::Hanatos2025 => Ok(Self {
                 tc_lut: Some(load_hanatos_tc_lut(
                     film,
                     params,
@@ -185,7 +185,7 @@ impl Upsampler {
                 mallett_core: None,
                 front_illuminant: reference_illuminant,
             }),
-            "arctic2026alpha02" => {
+            RgbToRawMethod::Arctic2026alpha02 => {
                 let front_illuminant = find_illuminant("D65")?;
                 let tc_lut = load_arctic_tc_lut(
                     film,
@@ -200,7 +200,7 @@ impl Upsampler {
                     front_illuminant,
                 })
             }
-            "mallett2019" => Ok(Self {
+            RgbToRawMethod::Mallett2019 => Ok(Self {
                 tc_lut: None,
                 mallett_core: Some(crate::mallett::compute_core_matrix(
                     &film.sensitivity_f64(),
@@ -208,7 +208,6 @@ impl Upsampler {
                 )),
                 front_illuminant: reference_illuminant,
             }),
-            other => Err(format!("unsupported rgb_to_raw_method: {other:?}")),
         }
     }
 
@@ -501,7 +500,7 @@ impl Pipeline {
         );
 
         tracing::info!(
-            method = params.settings.rgb_to_raw_method,
+            method = %params.settings.rgb_to_raw_method,
             lut_size = upsampler.tc_lut.as_ref().map_or(0, |l| l.size),
             film = film.info.stock.as_deref().unwrap_or("unknown"),
             print_exposure_factor = print_exposure_factor,

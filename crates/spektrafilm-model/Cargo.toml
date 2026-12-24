@@ -18,3 +18,4 @@ rayon.workspace = true
 rand.workspace = true
 rand_distr.workspace = true
 rand_mt = "5"
+serde.workspace = true

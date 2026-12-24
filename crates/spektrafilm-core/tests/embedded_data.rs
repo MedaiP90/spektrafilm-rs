@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 
 use spektrafilm_core::data_source::{DataSource, DirSource, EmbeddedSource};
 use spektrafilm_core::neutral_filters::NeutralFilters;
-use spektrafilm_core::params::RuntimeParams;
+use spektrafilm_core::params::{RgbToRawMethod, RuntimeParams};
 use spektrafilm_core::pipeline::Pipeline;
 use spektrafilm_core::profile::load_profile_from;
 use spektrafilm_gpu::cpu_backend::CpuBackend;
@@ -92,7 +92,7 @@ fn embedded_neutral_filter_database_is_not_empty() {
 #[test]
 fn arctic_upsampling_gives_a_clear_error_with_embedded_data() {
     let mut params = RuntimeParams::default();
-    params.settings.rgb_to_raw_method = "arctic2026alpha02".into();
+    params.settings.rgb_to_raw_method = RgbToRawMethod::Arctic2026alpha02;
 
     let error = pipeline(&EmbeddedSource, params).err().unwrap();
 

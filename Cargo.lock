@@ -3641,6 +3641,7 @@ dependencies = [
  "rand_distr",
  "rand_mt",
  "rayon",
+ "serde",
  "spektrafilm-gpu",
  "spektrafilm-math",
 ]

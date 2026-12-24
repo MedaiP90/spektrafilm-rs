@@ -1,6 +1,9 @@
 // Halation, optical diffusion, and blur effects.
 
+use std::fmt;
+
 use rayon::prelude::*;
+use serde::{Deserialize, Serialize};
 use spektrafilm_gpu::ComputeBackend;
 use spektrafilm_math::gaussian::{exponential_filter_channel, gaussian_blur_channel};
 use spektrafilm_math::image::ImageBuf;
@@ -228,10 +231,38 @@ struct FamilyShape {
     total_gain: f64,
 }
 
-/// Borrowed diffusion-filter parameters (mirrors core's `DiffusionFilterParams`
+/// The commercial lens filter that the diffusion filter simulates.
+#[derive(Copy, Clone, Debug, Default, Eq, PartialEq, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DiffusionFilterFamily {
+    #[default]
+    BlackProMist,
+    Glimmerglass,
+    ProMist,
+    Cinebloom,
+}
+
+impl DiffusionFilterFamily {
+    /// All families, in the order for a menu.
+    pub const ALL: [Self; 4] = [
+        Self::BlackProMist,
+        Self::Glimmerglass,
+        Self::ProMist,
+        Self::Cinebloom,
+    ];
+}
+
+/// Writes the name that the parameter files use.
+impl fmt::Display for DiffusionFilterFamily {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        self.serialize(formatter)
+    }
+}
+
+/// Diffusion-filter parameters (mirrors core's `DiffusionFilterParams`
 /// without the dependency-inverting type coupling). All values f64.
-pub struct DiffusionFilter<'a> {
-    pub family: &'a str,
+pub struct DiffusionFilter {
+    pub family: DiffusionFilterFamily,
     pub strength: f64,
     pub spatial_scale: f64,
     pub halo_warmth: f64,
@@ -251,9 +282,9 @@ const HALO_CHANNEL_WARMTH_AXIS: [f64; 3] = [1.30, 0.15, -1.45];
 const STRENGTH_BREAKPOINTS: [f64; 5] = [0.125, 0.25, 0.5, 1.0, 2.0];
 const STRENGTH_TOTAL_FRACTION: [f64; 5] = [0.10, 0.20, 0.35, 0.55, 0.75];
 
-fn family_shape(family: &str) -> Option<FamilyShape> {
-    let s = match family {
-        "glimmerglass" => FamilyShape {
+fn family_shape(family: DiffusionFilterFamily) -> FamilyShape {
+    match family {
+        DiffusionFilterFamily::Glimmerglass => FamilyShape {
             core: GroupCfg {
                 lambda_um: 10.0,
                 spread: 1.5,
@@ -278,7 +309,7 @@ fn family_shape(family: &str) -> Option<FamilyShape> {
             halo_warmth_base: 0.0,
             total_gain: 0.65,
         },
-        "black_pro_mist" => FamilyShape {
+        DiffusionFilterFamily::BlackProMist => FamilyShape {
             core: GroupCfg {
                 lambda_um: 16.0,
                 spread: 1.5,
@@ -303,7 +334,7 @@ fn family_shape(family: &str) -> Option<FamilyShape> {
             halo_warmth_base: 0.65,
             total_gain: 0.75,
         },
-        "pro_mist" => FamilyShape {
+        DiffusionFilterFamily::ProMist => FamilyShape {
             core: GroupCfg {
                 lambda_um: 14.0,
                 spread: 1.5,
@@ -328,7 +359,7 @@ fn family_shape(family: &str) -> Option<FamilyShape> {
             halo_warmth_base: 0.40,
             total_gain: 1.05,
         },
-        "cinebloom" => FamilyShape {
+        DiffusionFilterFamily::Cinebloom => FamilyShape {
             core: GroupCfg {
                 lambda_um: 20.0,
                 spread: 1.5,
@@ -353,9 +384,7 @@ fn family_shape(family: &str) -> Option<FamilyShape> {
             halo_warmth_base: 0.85,
             total_gain: 1.00,
         },
-        _ => return None,
-    };
-    Some(s)
+    }
 }
 
 /// Apply per-group intensity (weight) and size (lambda) multipliers, then
@@ -575,8 +604,8 @@ pub fn apply_diffusion_filter(
 
 /// Apply a lens diffusion-filter PSF to an RGB image. Port of Python's
 /// `apply_diffusion_filter_um`. Returns the input unchanged when the filter
-/// is effectively a no-op (strength/spatial_scale ≤ 0, p_s ≤ 0, or an
-/// unknown family). `pixel_size_um` is the image-plane sampling pitch.
+/// is effectively a no-op (strength/spatial_scale ≤ 0 or p_s ≤ 0).
+/// `pixel_size_um` is the image-plane sampling pitch.
 pub fn apply_diffusion_filter_um(
     image: &ImageBuf,
     df: &DiffusionFilter,
@@ -585,9 +614,7 @@ pub fn apply_diffusion_filter_um(
     if df.strength <= 0.0 || df.spatial_scale <= 0.0 {
         return image.clone();
     }
-    let Some(base) = family_shape(df.family) else {
-        return image.clone();
-    };
+    let base = family_shape(df.family);
     let p_s = strength_to_scatter(df.strength, base.total_gain);
     if p_s <= 0.0 {
         return image.clone();
@@ -792,7 +819,7 @@ fn diffusion_components(
 /// Build the GPU-resident diffusion plan (downsample factor, working dims,
 /// p_s, and the working-resolution σ + per-channel coefficient lists) for a
 /// `width × height` image. Returns `None` when the filter is a no-op
-/// (inactive / p_s ≤ 0 / unknown family). The GPU resident chain consumes
+/// (inactive / p_s ≤ 0). The GPU resident chain consumes
 /// this; the math mirrors `apply_diffusion_filter_blur` exactly.
 pub fn diffusion_gpu_plan(
     df: &DiffusionFilter,
@@ -803,7 +830,7 @@ pub fn diffusion_gpu_plan(
     if df.strength <= 0.0 || df.spatial_scale <= 0.0 {
         return None;
     }
-    let base = family_shape(df.family)?;
+    let base = family_shape(df.family);
     let p_s = strength_to_scatter(df.strength, base.total_gain);
     if p_s <= 0.0 {
         return None;
@@ -849,9 +876,7 @@ pub fn apply_diffusion_filter_blur(
     if df.strength <= 0.0 || df.spatial_scale <= 0.0 {
         return image.clone();
     }
-    let Some(base) = family_shape(df.family) else {
-        return image.clone();
-    };
+    let base = family_shape(df.family);
     let p_s = strength_to_scatter(df.strength, base.total_gain);
     if p_s <= 0.0 {
         return image.clone();

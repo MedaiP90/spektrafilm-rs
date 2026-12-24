@@ -1,6 +1,10 @@
 //! The controls panel: one method for each section, in the order on the screen.
 
 use eframe::egui;
+use spektrafilm_core::params::{
+    AutoExposureMethod, DiffusionFilterFamily, InputGamutAlgorithm, OutputGamutAlgorithm,
+    RgbToRawMethod,
+};
 use spektrafilm_core::profile;
 
 use crate::App;
@@ -174,19 +178,11 @@ impl App {
                 if self.params.camera.auto_exposure {
                     let method = &mut self.params.camera.auto_exposure_method;
                     egui::ComboBox::from_label("Metering")
-                        .selected_text(method.clone())
+                        .selected_text(method.to_string())
                         .show_ui(ui, |ui| {
-                            for opt in [
-                                "average",
-                                "median",
-                                "center_weighted",
-                                "partial",
-                                "matrix",
-                                "multi_zone",
-                                "highlight_weighted",
-                            ] {
+                            for opt in AutoExposureMethod::ALL {
                                 changed |=
-                                    ui.selectable_value(method, opt.to_string(), opt).changed();
+                                    ui.selectable_value(method, opt, opt.to_string()).changed();
                             }
                         });
                 }
@@ -307,11 +303,11 @@ impl App {
                 let mut changed = false;
                 changed |= ui.checkbox(&mut df.active, "Active").changed();
                 egui::ComboBox::from_label("Family")
-                    .selected_text(df.filter_family.clone())
+                    .selected_text(df.filter_family.to_string())
                     .show_ui(ui, |ui| {
-                        for fam in ["black_pro_mist", "glimmerglass", "pro_mist", "cinebloom"] {
+                        for fam in DiffusionFilterFamily::ALL {
                             changed |= ui
-                                .selectable_value(&mut df.filter_family, fam.to_string(), fam)
+                                .selectable_value(&mut df.filter_family, fam, fam.to_string())
                                 .changed();
                         }
                     });
@@ -503,10 +499,10 @@ impl App {
                 // default, oklch the lighter perceptual option. Enabling either
                 // drops the preview off the GPU-resident fast path.
                 egui::ComboBox::from_label("Gamut compression")
-                    .selected_text(algo.clone())
+                    .selected_text(algo.to_string())
                     .show_ui(ui, |ui| {
-                        for opt in ["off", "oklch", "oklrab", "cam16ucs", "aces_rgc"] {
-                            changed |= ui.selectable_value(algo, opt.to_string(), opt).changed();
+                        for opt in OutputGamutAlgorithm::ALL {
+                            changed |= ui.selectable_value(algo, opt, opt.to_string()).changed();
                         }
                     });
                 // Input gamut compression — baked into the tc_lut at build time,
@@ -514,10 +510,10 @@ impl App {
                 // ACES-RGC-style radial compression toward the spectral locus.
                 let in_algo = &mut self.params.io.input_gamut_compress.algorithm;
                 egui::ComboBox::from_label("Input gamut compression")
-                    .selected_text(in_algo.clone())
+                    .selected_text(in_algo.to_string())
                     .show_ui(ui, |ui| {
-                        for opt in ["off", "xy"] {
-                            changed |= ui.selectable_value(in_algo, opt.to_string(), opt).changed();
+                        for opt in InputGamutAlgorithm::ALL {
+                            changed |= ui.selectable_value(in_algo, opt, opt.to_string()).changed();
                         }
                     });
                 // CAT16 (vs CAT02) for the input chromatic adaptation feeding
@@ -533,10 +529,10 @@ impl App {
                 // reflectance LUT; mallett2019 is a faster matrix basis.
                 let method = &mut self.params.settings.rgb_to_raw_method;
                 egui::ComboBox::from_label("RGB→raw upsampling")
-                    .selected_text(method.clone())
+                    .selected_text(method.to_string())
                     .show_ui(ui, |ui| {
-                        for opt in ["hanatos2025", "arctic2026alpha02", "mallett2019"] {
-                            changed |= ui.selectable_value(method, opt.to_string(), opt).changed();
+                        for opt in RgbToRawMethod::ALL {
+                            changed |= ui.selectable_value(method, opt, opt.to_string()).changed();
                         }
                     });
                 if changed {

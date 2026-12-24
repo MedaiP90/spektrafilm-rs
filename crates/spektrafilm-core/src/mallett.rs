@@ -19,7 +19,7 @@
 //! so only the illuminant's spectral *shape* matters.
 //!
 //! An alternative to the default `hanatos2025` spectral LUT path; selected by
-//! `settings.rgb_to_raw_method == "mallett2019"`.
+//! `settings.rgb_to_raw_method` is `RgbToRawMethod::Mallett2019`.
 
 use spektrafilm_math::colorspace::ColorSpace;
 use spektrafilm_math::matrix::matrix_product;
@@ -677,7 +677,7 @@ mod parity_tests {
         let film = crate::profile::load_profile_by_name(&dir, "kodak_portra_400").unwrap();
         let print = crate::profile::load_profile_by_name(&dir, "kodak_portra_endura").unwrap();
         let mut params = crate::params::RuntimeParams::default();
-        params.settings.rgb_to_raw_method = "mallett2019".into();
+        params.settings.rgb_to_raw_method = crate::params::RgbToRawMethod::Mallett2019;
         params.camera.auto_exposure = false;
         params.film_render.grain.active = false;
 
@@ -714,7 +714,7 @@ mod parity_tests {
         let film = crate::profile::load_profile_by_name(&dir, "kodak_portra_400").unwrap();
         let print = crate::profile::load_profile_by_name(&dir, "kodak_portra_endura").unwrap();
         let mut params = crate::params::RuntimeParams::default();
-        params.settings.rgb_to_raw_method = "mallett2019".into();
+        params.settings.rgb_to_raw_method = crate::params::RgbToRawMethod::Mallett2019;
         params.camera.auto_exposure = false;
         // Nonzero EV so the resident path's exposure fold into the mallett
         // matrix is exercised, not just the identity case.
@@ -722,7 +722,7 @@ mod parity_tests {
         params.film_render.grain.active = false;
         // Output gamut compression forces the per-stage path — keep it off
         // so this test exercises the GPU-resident chain.
-        params.io.output_gamut_compress.algorithm = "off".into();
+        params.io.output_gamut_compress.algorithm = crate::params::OutputGamutAlgorithm::Off;
 
         let pipeline =
             crate::pipeline::Pipeline::new_with_spectral(film, print, params, &dir).unwrap();
@@ -760,20 +760,5 @@ mod parity_tests {
             max_at.1,
             max_at.2
         );
-    }
-
-    /// An unknown upsampler method is rejected at calibration (mirrors upstream).
-    #[test]
-    fn unknown_rgb_to_raw_method_errors() {
-        let dir = data_dir();
-        let film = crate::profile::load_profile_by_name(&dir, "kodak_portra_400").unwrap();
-        let print = crate::profile::load_profile_by_name(&dir, "kodak_portra_endura").unwrap();
-        let mut params = crate::params::RuntimeParams::default();
-        params.settings.rgb_to_raw_method = "bogus".into();
-        let err = match crate::pipeline::Pipeline::new_with_spectral(film, print, params, &dir) {
-            Err(e) => e,
-            Ok(_) => panic!("expected an error for an unknown method"),
-        };
-        assert!(err.contains("unsupported rgb_to_raw_method"), "{err}");
     }
 }

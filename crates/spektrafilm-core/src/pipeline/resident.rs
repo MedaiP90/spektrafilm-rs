@@ -122,7 +122,7 @@ impl Pipeline {
             let auto_exposure_ev = stages::filming::measure_autoexposure_ev(
                 image,
                 &stages::filming::metering_matrix(self.input_color_space),
-                &camera.auto_exposure_method,
+                camera.auto_exposure_method,
             );
             scale *= 2.0f64.powf(auto_exposure_ev as f64);
         }

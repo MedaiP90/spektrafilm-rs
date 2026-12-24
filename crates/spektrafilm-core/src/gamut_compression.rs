@@ -12,8 +12,8 @@
 //!
 //! Ported (sRGB, Display P3, and Adobe RGB output): `oklch`, `oklrab`,
 //! upstream's default `cam16ucs` (full CIECAM16), and `aces_rgc` (per-channel).
-//! `jzazbz` remains a follow-up. Gated behind
-//! `io.output_gamut_compress` (default off → no change).
+//! Upstream also has `jzazbz`, which is not ported. Gated behind
+//! `io.output_gamut_compress`.
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, OnceLock};
@@ -21,7 +21,7 @@ use std::sync::{Arc, Mutex, OnceLock};
 use spektrafilm_math::colorspace::{self, ColorSpace};
 use spektrafilm_math::matrix::matrix_vector_product;
 
-use crate::params::OutputGamutCompressParams;
+use crate::params::{OutputGamutAlgorithm, OutputGamutCompressParams};
 
 // sRGB linear RGB ↔ XYZ (colour-science's rounded sRGB matrices, D65; no CAT
 // since the conversion uses the colourspace's own whitepoint).
@@ -271,10 +271,9 @@ impl OutputGamutCompress {
 
     /// Build from params for the given output color space. `off` is a silent
     /// identity. `oklch`/`oklrab`/`cam16ucs` build their `C_max` table for sRGB,
-    /// Display P3, and Adobe RGB output. The unported `jzazbz`, an unknown
-    /// algorithm, or a different output space all log an error and fall back to
-    /// identity (so colors pass through uncompressed rather than silently
-    /// appearing to be handled).
+    /// Display P3, and Adobe RGB output. For a different output space, they log an
+    /// error and fall back to identity (so colors pass through uncompressed
+    /// rather than silently appearing to be handled).
     pub fn build(params: &OutputGamutCompressParams, output_color_space: ColorSpace) -> Self {
         let knee = (
             params.knee[0] as f64,
@@ -284,41 +283,23 @@ impl OutputGamutCompress {
         let lightness = params
             .lightness_compression
             .map(|l| (l[0] as f64, l[1] as f64, l[2] as f64));
-        // aces_rgc is per-channel in RGB (no perceptual space / table / lightness).
-        if params.algorithm == "aces_rgc" {
-            return Self {
-                kind: Kind::AcesRgc,
-                knee,
-                lightness: None,
-                l_white: 1.0,
-                l_min: 0.0,
-                l_max: 1.0,
-                cmax: Arc::new(Vec::new()),
-            };
-        }
-        let space = match params.algorithm.as_str() {
-            "off" => return Self::identity(),
-            "oklch" => Space::Oklch,
-            "oklrab" => Space::Oklrab,
-            "cam16ucs" => Space::Cam16ucs,
-            other @ "jzazbz" => {
-                tracing::error!(
-                    algorithm = other,
-                    "output gamut compression: jzazbz not yet ported; disabling"
-                );
-                return Self::identity();
+        let space = match params.algorithm {
+            OutputGamutAlgorithm::Off => return Self::identity(),
+            // Per-channel in RGB (no perceptual space / table / lightness).
+            OutputGamutAlgorithm::AcesRgc => {
+                return Self {
+                    kind: Kind::AcesRgc,
+                    knee,
+                    ..Self::identity()
+                };
             }
-            other => {
-                tracing::error!(
-                    algorithm = other,
-                    "output gamut compression: unknown algorithm; disabling"
-                );
-                return Self::identity();
-            }
+            OutputGamutAlgorithm::Oklch => Space::Oklch,
+            OutputGamutAlgorithm::Oklrab => Space::Oklrab,
+            OutputGamutAlgorithm::Cam16ucs => Space::Cam16ucs,
         };
         let Some(cube) = Cube::of(output_color_space) else {
             tracing::error!(
-                algorithm = params.algorithm,
+                algorithm = %params.algorithm,
                 output = ?output_color_space,
                 "output gamut compression: only sRGB, Display P3, and Adobe RGB (1998) output are supported; disabling"
             );
@@ -662,9 +643,9 @@ fn build_cmax_table(space: Space, cube: Cube) -> Vec<f64> {
 mod tests {
     use super::*;
 
-    fn build_for(algorithm: &str) -> OutputGamutCompress {
+    fn build_for(algorithm: OutputGamutAlgorithm) -> OutputGamutCompress {
         let params = OutputGamutCompressParams {
-            algorithm: algorithm.into(),
+            algorithm,
             knee: [0.0, 1.0, 6.0],
             lightness_compression: Some([0.7, 1.0, 2.2]),
         };
@@ -678,7 +659,7 @@ mod tests {
     // ~3e-15 (forward) with a ~4e-15 roundtrip. The reference rows below pin
     // that in CI without depending on the generated dumps.
 
-    fn check_reference(algo: &str, cases: &[([f64; 3], [f64; 3])]) {
+    fn check_reference(algo: OutputGamutAlgorithm, cases: &[([f64; 3], [f64; 3])]) {
         let comp = build_for(algo);
         for (rgb, want) in cases {
             let got = comp.compress(*rgb);
@@ -701,7 +682,7 @@ mod tests {
     #[test]
     fn oklch_matches_python_reference() {
         check_reference(
-            "oklch",
+            OutputGamutAlgorithm::Oklch,
             &[
                 (
                     [0.5, 0.4, 0.3],
@@ -724,7 +705,7 @@ mod tests {
     #[test]
     fn cam16ucs_matches_python_reference() {
         check_reference(
-            "cam16ucs",
+            OutputGamutAlgorithm::Cam16ucs,
             &[
                 (
                     [0.5, 0.4, 0.3],
@@ -754,7 +735,7 @@ mod tests {
     #[test]
     fn oklrab_matches_python_reference() {
         check_reference(
-            "oklrab",
+            OutputGamutAlgorithm::Oklrab,
             &[
                 (
                     [0.5, 0.4, 0.3],
@@ -781,7 +762,7 @@ mod tests {
     #[test]
     fn aces_rgc_matches_python_reference() {
         check_reference(
-            "aces_rgc",
+            OutputGamutAlgorithm::AcesRgc,
             &[
                 (
                     [0.5, 0.4, 0.3],
@@ -799,11 +780,11 @@ mod tests {
         );
     }
 
-    /// `off` (and unported algorithms) must be a true identity no-op.
+    /// `off` must be a true identity no-op.
     #[test]
     fn off_is_identity() {
         let params = OutputGamutCompressParams {
-            algorithm: "off".into(),
+            algorithm: OutputGamutAlgorithm::Off,
             ..Default::default()
         };
         let comp = OutputGamutCompress::build(&params, ColorSpace::Srgb);

@@ -8,6 +8,8 @@ use spektrafilm_math::image::ImageBuf;
 use spektrafilm_math::precision::to_f32;
 use spektrafilm_math::spectral::MID_GRAY;
 
+use crate::params::AutoExposureMethod;
+
 /// Longest edge of the image that the meter reads, in pixels.
 const MAX_PREVIEW_SIZE: usize = 256;
 
@@ -29,11 +31,12 @@ pub fn metering_matrix(color_space: ColorSpace) -> [[f32; 3]; 3] {
 /// image gives a different pixel set and shifts the resulting EV by
 /// tenths of a stop.
 ///
-/// `method` selects the metering pattern: `average`, `median`,
-/// `center_weighted`, `partial`, `matrix`, `multi_zone`,
-/// `highlight_weighted`. Anything else meters a flat 1.0 (0 EV), matching
-/// the Python `else` branch.
-pub fn measure_autoexposure_ev(image: &ImageBuf, rgb_to_xyz: &[[f32; 3]; 3], method: &str) -> f32 {
+/// `method` selects the metering pattern.
+pub fn measure_autoexposure_ev(
+    image: &ImageBuf,
+    rgb_to_xyz: &[[f32; 3]; 3],
+    method: AutoExposureMethod,
+) -> f32 {
     let grid = downsample_luminance(image, rgb_to_xyz);
     let metered = meter_luminance(&grid, method);
     let exposure = (metered / MID_GRAY) as f32;
@@ -44,7 +47,7 @@ pub fn measure_autoexposure_ev(image: &ImageBuf, rgb_to_xyz: &[[f32; 3]; 3], met
     tracing::info!(
         sw = grid.width,
         sh = grid.height,
-        method = method,
+        method = %method,
         metered = metered,
         exposure_div_184 = exposure,
         ev = ev,
@@ -55,18 +58,15 @@ pub fn measure_autoexposure_ev(image: &ImageBuf, rgb_to_xyz: &[[f32; 3]; 3], met
 
 /// Meter the grid with the named pattern, returning the mean luminance the
 /// autoexposure should map to mid-grey (0.184).
-fn meter_luminance(grid: &LuminanceGrid, method: &str) -> f64 {
+fn meter_luminance(grid: &LuminanceGrid, method: AutoExposureMethod) -> f64 {
     match method {
-        "average" => grid.average(),
-        "median" => grid.median(),
-        "center_weighted" => grid.center_weighted(),
-        "partial" => grid.partial(),
-        "matrix" => grid.matrix(),
-        "multi_zone" => grid.multi_zone(),
-        "highlight_weighted" => grid.highlight_weighted(),
-        // Python's `else` branch sets `exposure = 1.0` (already post-`/0.184`),
-        // i.e. 0 EV. Returning the mid-grey target makes that division cancel.
-        _ => MID_GRAY,
+        AutoExposureMethod::Average => grid.average(),
+        AutoExposureMethod::Median => grid.median(),
+        AutoExposureMethod::CenterWeighted => grid.center_weighted(),
+        AutoExposureMethod::Partial => grid.partial(),
+        AutoExposureMethod::Matrix => grid.matrix(),
+        AutoExposureMethod::MultiZone => grid.multi_zone(),
+        AutoExposureMethod::HighlightWeighted => grid.highlight_weighted(),
     }
 }
 
@@ -299,13 +299,13 @@ mod tests {
         let img = synthetic_image();
         let rgb_to_xyz = metering_matrix(ColorSpace::Srgb);
         let cases = [
-            ("average", -1.427705567203),
-            ("median", -1.308011314552),
-            ("center_weighted", -1.427664142652),
-            ("partial", -1.425832251352),
-            ("matrix", -1.427803049578),
-            ("multi_zone", -1.439398829551),
-            ("highlight_weighted", -1.783882472180),
+            (AutoExposureMethod::Average, -1.427705567203),
+            (AutoExposureMethod::Median, -1.308011314552),
+            (AutoExposureMethod::CenterWeighted, -1.427664142652),
+            (AutoExposureMethod::Partial, -1.425832251352),
+            (AutoExposureMethod::Matrix, -1.427803049578),
+            (AutoExposureMethod::MultiZone, -1.439398829551),
+            (AutoExposureMethod::HighlightWeighted, -1.783882472180),
         ];
         for (method, expected) in cases {
             let ev = measure_autoexposure_ev(&img, &rgb_to_xyz, method);
@@ -314,15 +314,5 @@ mod tests {
                 "method {method}: got {ev}, expected {expected}",
             );
         }
-    }
-
-    /// An unknown method name meters a flat 1.0 → 0 EV, matching the Python
-    /// `else` branch (`exposure = 1.0`).
-    #[test]
-    fn autoexposure_unknown_method_is_zero_ev() {
-        let img = synthetic_image();
-        let rgb_to_xyz = metering_matrix(ColorSpace::Srgb);
-        let ev = measure_autoexposure_ev(&img, &rgb_to_xyz, "bogus");
-        assert_eq!(ev, 0.0);
     }
 }

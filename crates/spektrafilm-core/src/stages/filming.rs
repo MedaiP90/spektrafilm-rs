@@ -104,7 +104,7 @@ fn apply_camera_exposure<'a>(
         let auto_exposure_ev = measure_autoexposure_ev(
             image,
             &metering_matrix(input_color_space),
-            &camera.auto_exposure_method,
+            camera.auto_exposure_method,
         );
         rgb = scale_exposure(rgb, from_f32(2.0f32.powf(auto_exposure_ev)));
     }

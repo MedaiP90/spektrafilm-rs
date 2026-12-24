@@ -11,7 +11,7 @@
 use spektrafilm_math::spectral::{self, CMF_X_F64, CMF_Y_F64, CMF_Z_F64, TcLut};
 
 use crate::gamut_compression::reinhard_knee;
-use crate::params::InputGamutCompressParams;
+use crate::params::{InputGamutAlgorithm, InputGamutCompressParams};
 
 /// CIE 1931 2° visible spectral locus as a closed xy polygon, sampled at 5 nm
 /// from 380 to 700 nm (65 vertices + the first repeated). Mirrors upstream
@@ -81,7 +81,7 @@ fn compress_xy_radial(
     ]
 }
 
-/// Configured input gamut compressor. `build` resolves the algorithm string;
+/// Configured input gamut compressor. `build` makes it from the parameters;
 /// `is_active` reports whether a non-identity remap will be applied.
 pub struct InputGamutCompress {
     active: bool,
@@ -90,14 +90,12 @@ pub struct InputGamutCompress {
 }
 
 impl InputGamutCompress {
-    /// Resolve from the param algorithm string. `"off"` → inactive (identity);
-    /// `"xy"` → active radial compression. Any other value errors. The knee is
-    /// validated as in upstream `InputGamutCompressSpec.__post_init__`.
-    pub fn build(algorithm: &str, knee: [f32; 3]) -> Result<Self, String> {
+    /// Make the compressor for `algorithm`. The knee is validated as in upstream
+    /// `InputGamutCompressSpec.__post_init__`.
+    pub fn build(algorithm: InputGamutAlgorithm, knee: [f32; 3]) -> Result<Self, String> {
         let active = match algorithm {
-            "off" => false,
-            "xy" => true,
-            other => return Err(format!("unknown input gamut algorithm: {other}")),
+            InputGamutAlgorithm::Off => false,
+            InputGamutAlgorithm::Xy => true,
         };
         let [t, l, p] = knee;
         if !(0.0..1.0).contains(&t) {
@@ -196,13 +194,13 @@ fn bilinear_sample(lut: &TcLut, ci: f64, cj: f64) -> [f64; 3] {
 ///
 /// # Errors
 ///
-/// Returns an error if the algorithm or the knee is not valid.
+/// Returns an error if the knee is not valid.
 pub(crate) fn compress_tc_lut(
     tc_lut: TcLut,
     params: &InputGamutCompressParams,
     illuminant: &[f32],
 ) -> Result<TcLut, String> {
-    let input_gamut = InputGamutCompress::build(&params.algorithm, params.knee)?;
+    let input_gamut = InputGamutCompress::build(params.algorithm, params.knee)?;
     if !input_gamut.is_active() {
         return Ok(tc_lut);
     }
@@ -239,7 +237,7 @@ mod tests {
     /// mode="nearest")`.
     #[test]
     fn remap_matches_python_reference() {
-        let spec = InputGamutCompress::build("xy", [0.0, 1.0, 6.0]).unwrap();
+        let spec = InputGamutCompress::build(InputGamutAlgorithm::Xy, [0.0, 1.0, 6.0]).unwrap();
         let lut = synthetic_lut(64);
         let out = spec.remap(&lut, [0.3127, 0.3290]);
 
@@ -274,7 +272,7 @@ mod tests {
     /// An inactive ("off") compressor returns the LUT unchanged.
     #[test]
     fn off_is_identity() {
-        let spec = InputGamutCompress::build("off", [0.0, 1.0, 6.0]).unwrap();
+        let spec = InputGamutCompress::build(InputGamutAlgorithm::Off, [0.0, 1.0, 6.0]).unwrap();
         assert!(!spec.is_active());
         let lut = synthetic_lut(16);
         let out = spec.remap(&lut, [0.3127, 0.3290]);

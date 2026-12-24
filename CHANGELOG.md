@@ -8,6 +8,34 @@ version 0.1.2, commit `9dd59b0`.
 
 ### Changes that can break a caller
 
+- `measure_autoexposure_ev` takes the enum `AutoExposureMethod` in place of `&str`:
+
+  ```rust
+  use spektrafilm_core::params::AutoExposureMethod;
+
+  let ev = measure_autoexposure_ev(&image, &metering_matrix(color_space), AutoExposureMethod::CenterWeighted);
+  ```
+
+- These fields of `RuntimeParams` are enums in place of strings. The enums are in `spektrafilm_core::params`. Each enum has the constant `ALL` for menus, and `to_string` gives the name in the parameter files.
+
+  | Field | Enum |
+  |---|---|
+  | `camera.auto_exposure_method` | `AutoExposureMethod` |
+  | `camera.diffusion_filter.filter_family`, `enlarger.diffusion_filter.filter_family` | `DiffusionFilterFamily` |
+  | `settings.rgb_to_raw_method` | `RgbToRawMethod` |
+  | `io.input_gamut_compress.algorithm` | `InputGamutAlgorithm` |
+  | `io.output_gamut_compress.algorithm` | `OutputGamutAlgorithm` |
+
+  ```rust
+  use spektrafilm_core::params::{OutputGamutAlgorithm, RuntimeParams};
+
+  let mut params = RuntimeParams::default();
+  params.io.output_gamut_compress.algorithm = OutputGamutAlgorithm::Oklch;
+  ```
+
+- The names in the JSON parameter files did not change. But an unknown name in one of these fields is now an error when the file loads. The error shows the name and the permitted names. Before, an unknown metering method gave 0 EV, an unknown filter family disabled the diffusion filter, and an unknown output gamut algorithm (also `jzazbz`, which this port does not have) disabled the compression.
+- `InputGamutCompress::build` takes `InputGamutAlgorithm` in place of `&str`.
+- `diffusion::DiffusionFilter` has no lifetime parameter any more, and its field `family` is a `DiffusionFilterFamily`.
 - `HalationGpuParams`: `scatter_core_px`, `scatter_tail_px`, and `halation_first_sigma_px` now have one value for each channel. The fields `halation_amount` and `halation_strength_avg` do not exist any more, because no backend used them.
 - `GamutGpuParams` has two new fields, `rgb_to_xyz` and `xyz_to_rgb`, with the matrices of the output color space.
 - These items had no production use and do not exist any more:
